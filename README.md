@@ -63,6 +63,10 @@
      - `mixtral_llama4_gqa`（GQA + 交替 Dense/MoE）
      - `hybrid_kda_moe`（混合线性注意力/SSM + 全注意力 + MoE，显式分离 KV Cache 与固定尺寸 Recurrent State 账本）
 
+6. **R6/R7 — Whole-Step Single-Graph (`S=1`, 128-Slot Ring Doorbell) & End-to-End `vllm serve` + `MTP-4` (`xmesh/`, `kernels/`, `bridge/e2e/`)**
+   - **整步单图捕获与 128 槽环形门铃 (`xmesh/`, `kernels/`, `bridge/afd_v2_fused_bench.py`)**：将逐层 75 图收束为单微批整步单张 Graph，配合 `xmesh_prewarm_proxy_slot_tensors` 全槽预建与 `xmesh_prewarm_triton_kernels` 预热、Mapped-Host GPU 门铃及 `scope="sys"` 探测回退，消除异构端图捕获挂起。
+   - **端到端 `vllm serve` 双端图捕获 + `MTP-4` (`bridge/xmesh_afd_connector_v2.py`, `bridge/sitecustomize.py`, `bridge/e2e/`)**：移除图捕获内 `torch.tensor()` 同步、扩展静态 GPU 缓冲区与 `60s` 看门狗非零错码硬拦截，支持 `v0.32` / `v0.34` 双端 ABI、`MTP` 投机解码多步步长及 PD+AFD / 动态早溢出协同代理。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）
@@ -73,7 +77,7 @@ AFD/
 ├── README.md               # Project overview & quickstart
 ├── xmesh/                  # C++17 libibverbs RDMA + lock-free Graph Proxy & Python bindings
 ├── kernels/                # CUDAGraph/HIPGraph-safe static GPU pack/unpack & FP8 wire kernels
-├── bridge/                 # XMeshAFDConnector v1/v2, multi-arch adapters, EPLB, Watchdog & bench
+├── bridge/                 # XMeshAFDConnector v1/v2, multi-arch adapters, EPLB, Watchdog, bench & e2e/
 ├── overlay/                # Cross-vendor FP8 KV layout/dtype overlay & Gate 0 verifier
 ├── routing/                # Dynamic overflow proxy, DP-aware proxy & weighted LB
 ├── manifests/              # Parameterized Kubernetes YAML templates

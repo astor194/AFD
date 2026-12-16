@@ -24,6 +24,7 @@ Design invariants:
 from __future__ import annotations
 
 import ctypes
+import sys
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
@@ -447,6 +448,7 @@ if HAS_TRITON:
         tok_wire_stride,
         hidden_size,
         num_experts,
+        U_max,
         K: tl.constexpr,
         K_PAD: tl.constexpr,
         WIRE_DTYPE: tl.constexpr,
@@ -459,6 +461,8 @@ if HAS_TRITON:
             return
 
         u = tl.load(peer_offsets_ptr + pid_a) + pos
+        if u >= U_max:
+            return
         src_base = recv_buf_ptr + pid_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
         dst_x = unique_x_ptr + u.to(tl.int64) * hidden_size
 
@@ -517,6 +521,7 @@ if HAS_TRITON:
         out_slot_ptr,        # int32 [M_max]
         out_tmap_ptr,        # int32 [M_max]
         hidden_size,
+        M_max,
         K: tl.constexpr,
         NUM_BLK: tl.constexpr,
     ):
@@ -531,15 +536,108 @@ if HAS_TRITON:
                 w = tl.load(unique_w_ptr + u * K + kk)
                 base_off = tl.load(expert_offsets_ptr + ek)
                 dst_row = base_off + tl.atomic_add(expert_cursors_ptr + ek, 1)
-                tl.store(out_w_ptr + dst_row, w)
-                tl.store(out_slot_ptr + dst_row, ek)
-                tl.store(out_tmap_ptr + dst_row, u)
-                dst_x = out_x_ptr + dst_row.to(tl.int64) * hidden_size
-                for b_idx in range(0, NUM_BLK):
-                    offs = b_idx * 128 + tl.arange(0, 128)
-                    m = offs < hidden_size
-                    vals = tl.load(src_x + offs, mask=m)
-                    tl.store(dst_x + offs, vals, mask=m)
+                if dst_row < M_max:
+                    tl.store(out_w_ptr + dst_row, w)
+                    tl.store(out_slot_ptr + dst_row, ek)
+                    tl.store(out_tmap_ptr + dst_row, u)
+                    dst_x = out_x_ptr + dst_row.to(tl.int64) * hidden_size
+                    for b_idx in range(0, NUM_BLK):
+                        offs = b_idx * 128 + tl.arange(0, 128)
+                        m = offs < hidden_size
+                        vals = tl.load(src_x + offs, mask=m)
+                        tl.store(dst_x + offs, vals, mask=m)
+
+    @triton.jit
+    def _f_unpack_direct_triton_kernel(
+        recv_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        peer_offsets_ptr,    # int32 [A]
+        g2l_ptr,             # int32 [E]
+        unique_x_ptr,        # bfloat16 [U_max, H]
+        unique_e_ptr,        # int32 [U_max, K] (local slot or sentinel_slot)
+        unique_w_ptr,        # float32 [U_max, K]
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        num_experts,
+        sentinel_slot,
+        U_max,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+    ):
+        pid_a = tl.program_id(0)
+        pos = tl.program_id(1)
+        cnt_a = tl.load(peer_tokens_ptr + pid_a)
+        if pos >= cnt_a:
+            return
+        u = tl.load(peer_offsets_ptr + pid_a) + pos
+        if u >= U_max:
+            return
+
+        src_base = recv_buf_ptr + pid_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        dst_x = unique_x_ptr + u.to(tl.int64) * hidden_size
+
+        if WIRE_DTYPE == 0:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                src_u16 = (src_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                u16 = tl.load(src_u16 + tl.arange(0, 128), mask=m, other=0)
+                bf = u16.to(tl.bfloat16, bitcast=True)
+                tl.store(dst_x + offs, bf, mask=m)
+            act_bytes = hidden_size * 2
+        else:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                q_u8 = tl.load(src_base + offs, mask=m, other=0)
+                scale_ptr = (src_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                scale = tl.load(scale_ptr)
+                val_bf16 = (_triton_e4m3fn_u8_to_f32(q_u8) * scale).to(tl.bfloat16)
+                tl.store(dst_x + offs, val_bf16, mask=m)
+            act_bytes = hidden_size + NUM_BLK * 4
+
+        meta_i32 = (src_base + act_bytes).to(tl.pointer_type(tl.int32))
+        k_offs = tl.arange(0, K_PAD)
+        k_mask = k_offs < K
+        eids = tl.load(meta_i32 + 1 + k_offs, mask=k_mask, other=-1)
+        w_bits = tl.load(meta_i32 + 1 + K + k_offs, mask=k_mask, other=0)
+        ws = w_bits.to(tl.float32, bitcast=True)
+
+        valid = k_mask & (eids >= 0) & (eids < num_experts)
+        safe_eids = tl.where(valid, eids, 0)
+        local_slot = tl.load(g2l_ptr + safe_eids, mask=valid, other=-1)
+        local_slot = tl.where(valid & (local_slot >= 0), local_slot, sentinel_slot)
+
+        tl.store(unique_e_ptr + u * K + k_offs, local_slot, mask=k_mask)
+        tl.store(unique_w_ptr + u * K + k_offs, tl.where(local_slot != sentinel_slot, ws, 0.0), mask=k_mask)
+
+    @triton.jit
+    def _f_reduce_by_tmap_triton_kernel(
+        out_rows_ptr,        # bf16/fp32 [M_max, H]
+        row_tmap_ptr,        # int32 [M_max]
+        row_slot_ptr,        # int32 [M_max]
+        reduced_u_ptr,       # float32 [U_max, H] (must be zeroed before launch)
+        stride_row,
+        stride_u,
+        hidden_size,
+        U_max,
+        BLOCK_H: tl.constexpr,
+    ):
+        r = tl.program_id(0)
+        slot = tl.load(row_slot_ptr + r)
+        if slot < 0:
+            return
+        u = tl.load(row_tmap_ptr + r)
+        if u < 0 or u >= U_max:
+            return
+        pid_b = tl.program_id(1)
+        offs = pid_b * BLOCK_H + tl.arange(0, BLOCK_H)
+        m = offs < hidden_size
+        vals = tl.load(out_rows_ptr + r.to(tl.int64) * stride_row + offs, mask=m, other=0.0).to(tl.float32)
+        tl.atomic_add(reduced_u_ptr + u.to(tl.int64) * stride_u + offs, vals, mask=m)
 
     @triton.jit
     def _f_pack_combine_triton_kernel(
@@ -636,24 +734,100 @@ if HAS_TRITON:
         layer_id,
         wire_dtype,
         NUM_PEERS: tl.constexpr,
+        TOK_WIRE_STRIDE: tl.constexpr,
+        ZERO_PEER_TOKENS: tl.constexpr,
     ):
         db_u32_ptr = tl.load(db_addr_ptr).to(tl.int64).to(tl.pointer_type(tl.uint32))
-        tl.store(db_u32_ptr + 1, op_type.to(tl.uint32))
-        tl.store(db_u32_ptr + 2, mb_id.to(tl.uint32))
-        tl.store(db_u32_ptr + 3, layer_id.to(tl.uint32))
-        tl.store(db_u32_ptr + 4, wire_dtype.to(tl.uint32))
+        z = tl.full((), 0, tl.int32)
+        tl.store(db_u32_ptr + 1, (z + op_type).to(tl.uint32))
+        tl.store(db_u32_ptr + 2, (z + mb_id).to(tl.uint32))
+        tl.store(db_u32_ptr + 3, (z + layer_id).to(tl.uint32))
+        tl.store(db_u32_ptr + 4, (z + wire_dtype).to(tl.uint32))
         for p in range(0, NUM_PEERS):
             tok = tl.load(peer_tokens_ptr + p).to(tl.uint32)
             tl.store(db_u32_ptr + 5 + p, tok)
-            nb = tl.load(peer_nbytes_ptr + p).to(tl.uint64)
+            if TOK_WIRE_STRIDE > 0:
+                nb = tok.to(tl.uint64) * tl.full([], TOK_WIRE_STRIDE, tl.uint64)
+            else:
+                nb = tl.load(peer_nbytes_ptr + p).to(tl.uint64)
             nb_ptr = (db_u32_ptr + 70 + p * 2).to(tl.pointer_type(tl.uint64))
             tl.store(nb_ptr, nb)
+            if ZERO_PEER_TOKENS:
+                tl.store(peer_tokens_ptr + p, 0)
+        tl.debug_barrier()
+        next_seq = tl.atomic_add(seq_counter_ptr, 1, sem="relaxed") + 1
+        tl.atomic_xchg(db_u32_ptr, next_seq.to(tl.uint32), sem="release", scope="sys")
+
+    @triton.jit
+    def _gpu_wait_ready_triton_kernel(
+        rf_addr_ptr,         # int64 [1] holding mapped-host GPU ptr to xmesh_recv_ready_slot_t
+        expected_seq_ptr,    # int32 [1]
+        out_peer_tokens_ptr, # int32 [num_peers]
+        out_error_ptr,       # int32 [1]
+        out_layer_ptr,       # int32 [1]
+        NUM_PEERS: tl.constexpr,
+    ):
+        rf_u32_ptr = tl.load(rf_addr_ptr).to(tl.int64).to(tl.pointer_type(tl.uint32))
+        rf_i32_ptr = rf_u32_ptr.to(tl.pointer_type(tl.int32))
+        exp = tl.load(expected_seq_ptr).to(tl.uint32)
+        cur = tl.atomic_add(rf_u32_ptr, 0, sem="acquire", scope="sys")
+        err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire", scope="sys")
+        while (cur < exp) and (err == 0):
+            cur = tl.atomic_add(rf_u32_ptr, 0, sem="acquire", scope="sys")
+            err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire", scope="sys")
+        tl.debug_barrier()
+        err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire", scope="sys")
+        if err != 0:
+            tl.store(out_layer_ptr, 0)
+            tl.store(out_error_ptr, err)
+            for p in range(0, NUM_PEERS):
+                tl.store(out_peer_tokens_ptr + p, 0)
+        else:
+            tl.store(expected_seq_ptr, (exp + 1).to(tl.int32))
+            matched_layer = tl.atomic_add(rf_u32_ptr + 1, 0, sem="relaxed", scope="sys").to(tl.int32)
+            tl.store(out_layer_ptr, matched_layer)
+            tl.store(out_error_ptr, 0)
+            for p in range(0, NUM_PEERS):
+                tok_p = tl.atomic_add(rf_u32_ptr + 2 + p, 0, sem="relaxed", scope="sys").to(tl.int32)
+                tl.store(out_peer_tokens_ptr + p, tok_p)
+
+    @triton.jit
+    def _gpu_ring_doorbell_triton_kernel_noscope(
+        db_addr_ptr,         # int64 [1] holding mapped-host GPU ptr to xmesh_doorbell_slot_t
+        peer_tokens_ptr,     # int32 [num_peers]
+        peer_nbytes_ptr,     # int64 [num_peers] (ignored when TOK_WIRE_STRIDE > 0)
+        seq_counter_ptr,     # int32 [1] monotonically incremented on GPU
+        op_type,
+        mb_id,
+        layer_id,
+        wire_dtype,
+        NUM_PEERS: tl.constexpr,
+        TOK_WIRE_STRIDE: tl.constexpr,
+        ZERO_PEER_TOKENS: tl.constexpr,
+    ):
+        db_u32_ptr = tl.load(db_addr_ptr).to(tl.int64).to(tl.pointer_type(tl.uint32))
+        z = tl.full((), 0, tl.int32)
+        tl.store(db_u32_ptr + 1, (z + op_type).to(tl.uint32))
+        tl.store(db_u32_ptr + 2, (z + mb_id).to(tl.uint32))
+        tl.store(db_u32_ptr + 3, (z + layer_id).to(tl.uint32))
+        tl.store(db_u32_ptr + 4, (z + wire_dtype).to(tl.uint32))
+        for p in range(0, NUM_PEERS):
+            tok = tl.load(peer_tokens_ptr + p).to(tl.uint32)
+            tl.store(db_u32_ptr + 5 + p, tok)
+            if TOK_WIRE_STRIDE > 0:
+                nb = tok.to(tl.uint64) * tl.full([], TOK_WIRE_STRIDE, tl.uint64)
+            else:
+                nb = tl.load(peer_nbytes_ptr + p).to(tl.uint64)
+            nb_ptr = (db_u32_ptr + 70 + p * 2).to(tl.pointer_type(tl.uint64))
+            tl.store(nb_ptr, nb)
+            if ZERO_PEER_TOKENS:
+                tl.store(peer_tokens_ptr + p, 0)
         tl.debug_barrier()
         next_seq = tl.atomic_add(seq_counter_ptr, 1, sem="relaxed") + 1
         tl.atomic_xchg(db_u32_ptr, next_seq.to(tl.uint32), sem="release")
 
     @triton.jit
-    def _gpu_wait_ready_triton_kernel(
+    def _gpu_wait_ready_triton_kernel_noscope(
         rf_addr_ptr,         # int64 [1] holding mapped-host GPU ptr to xmesh_recv_ready_slot_t
         expected_seq_ptr,    # int32 [1]
         out_peer_tokens_ptr, # int32 [num_peers]
@@ -678,11 +852,45 @@ if HAS_TRITON:
                 tl.store(out_peer_tokens_ptr + p, 0)
         else:
             tl.store(expected_seq_ptr, (exp + 1).to(tl.int32))
-            matched_layer = tl.load(rf_u32_ptr + 1).to(tl.int32)
+            matched_layer = tl.atomic_add(rf_u32_ptr + 1, 0, sem="relaxed").to(tl.int32)
             tl.store(out_layer_ptr, matched_layer)
             tl.store(out_error_ptr, 0)
             for p in range(0, NUM_PEERS):
-                tl.store(out_peer_tokens_ptr + p, tl.load(rf_u32_ptr + 2 + p).to(tl.int32))
+                tok_p = tl.atomic_add(rf_u32_ptr + 2 + p, 0, sem="relaxed").to(tl.int32)
+                tl.store(out_peer_tokens_ptr + p, tok_p)
+
+    @triton.jit
+    def _scope_sys_probe_triton_kernel(ptr):
+        _ = tl.atomic_add(ptr, 0, sem="acquire", scope="sys")
+        tl.atomic_xchg(ptr, 0, sem="release", scope="sys")
+
+
+_TRITON_SCOPE_SYS_CACHE: Dict[Tuple[str, Optional[int]], bool] = {}
+
+
+def _check_triton_scope_sys(dev: Any) -> bool:
+    if not (HAS_TORCH and HAS_TRITON):
+        return False
+    key = (str(dev.type), dev.index)
+    cached = _TRITON_SCOPE_SYS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    is_capturing = getattr(torch.cuda, "is_current_stream_capturing", None)
+    if callable(is_capturing) and is_capturing():
+        return True
+    try:
+        probe = torch.zeros((1,), dtype=torch.uint32, device=dev)
+        _scope_sys_probe_triton_kernel[(1,)](probe, num_warps=1)
+        _TRITON_SCOPE_SYS_CACHE[key] = True
+        return True
+    except Exception as exc:
+        print(
+            f"[xmesh_graph_kernels] WARNING: Triton scope='sys' unsupported on {dev}, "
+            f"falling back to default-scope doorbell/wait kernels ({exc})",
+            file=sys.stderr,
+        )
+        _TRITON_SCOPE_SYS_CACHE[key] = False
+        return False
 
 
 # =============================================================================
@@ -720,6 +928,8 @@ def xmesh_a_pack_dispatch(
     out_peer_nbytes: Optional[Any] = None,
     out_tok_to_peer_pos: Optional[Any] = None,
     prefer_triton: bool = True,
+    skip_zero_peer_tokens: bool = False,
+    skip_nbytes_compute: bool = False,
 ) -> Tuple[Any, Any, Any]:
     """
     A-side static single-launch pack + optional Blockwise-128 FP8 e4m3fn quantization.
@@ -737,29 +947,30 @@ def xmesh_a_pack_dispatch(
 
     if HAS_TORCH and isinstance(hidden_states, torch.Tensor):
         dev = hidden_states.device
-        if out_peer_tokens is None:
-            out_peer_tokens = torch.zeros((F,), dtype=torch.int32, device=dev)
-        else:
-            out_peer_tokens.zero_()
-        if out_peer_nbytes is None:
-            out_peer_nbytes = torch.zeros((F,), dtype=torch.int64, device=dev)
-        else:
-            out_peer_nbytes.zero_()
-        if out_tok_to_peer_pos is None:
-            out_tok_to_peer_pos = torch.full((B_max, F), -1, dtype=torch.int32, device=dev)
-        else:
-            out_tok_to_peer_pos.fill_(-1)
-
-        if B_max == 0 or F == 0:
-            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
-
-        if (
+        use_triton = (
             prefer_triton
             and HAS_TRITON
             and dev.type == "cuda"
             and send_mb.is_contiguous()
             and hidden_states.is_contiguous()
-        ):
+        )
+        if out_peer_tokens is None:
+            out_peer_tokens = torch.zeros((F,), dtype=torch.int32, device=dev)
+        elif not (use_triton and skip_zero_peer_tokens):
+            out_peer_tokens.zero_()
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((F,), dtype=torch.int64, device=dev)
+        elif not (use_triton and skip_nbytes_compute):
+            out_peer_nbytes.zero_()
+        if out_tok_to_peer_pos is None:
+            out_tok_to_peer_pos = torch.full((B_max, F), -1, dtype=torch.int32, device=dev)
+        elif not use_triton:
+            out_tok_to_peer_pos.fill_(-1)
+
+        if B_max == 0 or F == 0:
+            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+        if use_triton:
             num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
             k_pad = _next_pow2(K)
             _a_pack_dispatch_triton_kernel[(B_max, F)](
@@ -780,8 +991,10 @@ def xmesh_a_pack_dispatch(
                 K_PAD=k_pad,
                 WIRE_DTYPE=wire_dtype,
                 NUM_BLK=num_blk,
+                num_warps=2,
             )
-            out_peer_nbytes.copy_(out_peer_tokens.to(torch.int64) * tok_wire_stride)
+            if not skip_nbytes_compute:
+                out_peer_nbytes.copy_(out_peer_tokens.to(torch.int64) * tok_wire_stride)
             return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
 
         # Pure PyTorch static fallback (ZERO torch.nonzero, ZERO .item, ZERO loops)
@@ -993,6 +1206,7 @@ def xmesh_f_unpack_permute(
             and HAS_TRITON
             and dev.type == "cuda"
             and recv_mb.is_contiguous()
+            and A > 0
         ):
             if scratch_expert_counts is None:
                 scratch_expert_counts = torch.zeros((E_local,), dtype=torch.int32, device=dev)
@@ -1005,7 +1219,7 @@ def xmesh_f_unpack_permute(
             else:
                 scratch_expert_cursors.zero_()
 
-            max_pos = max(1, slot_bytes // tok_wire_stride)
+            max_pos = max(1, min(U_max, slot_bytes // tok_wire_stride))
             num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
             k_pad = _next_pow2(K)
             _f_unpack_stage1_triton_kernel[(A, max_pos)](
@@ -1021,6 +1235,7 @@ def xmesh_f_unpack_permute(
                 tok_wire_stride,
                 H,
                 E,
+                U_max,
                 K=K,
                 K_PAD=k_pad,
                 WIRE_DTYPE=wire_dtype,
@@ -1041,6 +1256,7 @@ def xmesh_f_unpack_permute(
                 out_row_expert_slot,
                 out_row_token_map,
                 H,
+                M_max,
                 K=K,
                 NUM_BLK=num_blk,
             )
@@ -1235,6 +1451,207 @@ def xmesh_f_unpack_permute(
     }
 
 
+def xmesh_f_unpack_direct(
+    recv_ring_buf: Any,
+    peer_tokens: Any,
+    global_to_local_slot: Any,
+    *,
+    mb_id: int = 0,
+    op_type: int = XMESH_OP_DISPATCH,
+    hidden_size: int,
+    top_k: int,
+    num_local_experts: int,
+    max_unique_tokens: int,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    out_unique_x: Optional[Any] = None,
+    out_unique_e: Optional[Any] = None,
+    out_unique_w: Optional[Any] = None,
+    out_peer_offsets: Optional[Any] = None,
+    out_num_unique: Optional[Any] = None,
+    prefer_triton: bool = True,
+) -> Dict[str, Any]:
+    """
+    F-side direct static unpack into [U_max, H] + [U_max, K] without stage-2 expansion.
+    Non-local / tail slots are set to `num_local_experts` (sentinel for `expert_map[-1] = -1`)
+    and `weight = 0.0`, enabling zero-copy direct execution of K-way NVFP4 MoE kernels.
+    """
+    recv_mb = _resolve_recv_view(recv_ring_buf, op_type, mb_id)
+    A = int(recv_mb.shape[0])
+    slot_bytes = int(recv_mb.shape[1])
+    H = int(hidden_size)
+    K = int(top_k)
+    E = int(global_to_local_slot.shape[0])
+    sentinel_slot = int(num_local_experts)
+    U_max = int(max_unique_tokens)
+    meta_ints = 1 + 2 * K
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints)
+
+    if HAS_TORCH and isinstance(recv_mb, torch.Tensor):
+        dev = recv_mb.device
+        if out_unique_x is None:
+            out_unique_x = torch.zeros((U_max, H), dtype=torch.bfloat16, device=dev)
+        if out_unique_e is None:
+            out_unique_e = torch.full((U_max, K), sentinel_slot, dtype=torch.int32, device=dev)
+        else:
+            out_unique_e.fill_(sentinel_slot)
+        if out_unique_w is None:
+            out_unique_w = torch.zeros((U_max, K), dtype=torch.float32, device=dev)
+        else:
+            out_unique_w.zero_()
+        if out_peer_offsets is None:
+            out_peer_offsets = torch.zeros((A,), dtype=torch.int32, device=dev)
+        if out_num_unique is None:
+            out_num_unique = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+        pt_i32 = peer_tokens.to(torch.int32)
+        psum_a = torch.cumsum(pt_i32, dim=0)
+        out_peer_offsets.copy_(psum_a - pt_i32)
+        out_num_unique.copy_(psum_a[-1:].to(torch.int32))
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and recv_mb.is_contiguous()
+            and A > 0
+        ):
+            max_pos = max(1, min(U_max, slot_bytes // tok_wire_stride))
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            k_pad = _next_pow2(K)
+            _f_unpack_direct_triton_kernel[(A, max_pos)](
+                recv_mb,
+                pt_i32,
+                out_peer_offsets,
+                global_to_local_slot.to(torch.int32).contiguous(),
+                out_unique_x,
+                out_unique_e,
+                out_unique_w,
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                E,
+                sentinel_slot,
+                U_max,
+                K=K,
+                K_PAD=k_pad,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+            )
+            return {
+                "unique_x": out_unique_x,
+                "unique_e": out_unique_e,
+                "unique_w": out_unique_w,
+                "peer_offsets": out_peer_offsets,
+                "num_unique": out_num_unique,
+            }
+
+        # Pure PyTorch static fallback
+        max_pos = min(U_max, slot_bytes // tok_wire_stride)
+        act_bytes = get_wire_act_bytes_per_token(wire_dtype, H)
+        pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).view(1, max_pos).expand(A, max_pos)
+        valid_ap = pos_grid < pt_i32.view(A, 1)
+        u_grid = out_peer_offsets.view(A, 1) + pos_grid
+        safe_u = torch.where(valid_ap & (u_grid < U_max), u_grid, torch.full_like(u_grid, U_max)).reshape(-1).to(torch.int64)
+
+        raw_ap = recv_mb[:, : max_pos * tok_wire_stride].view(A, max_pos, tok_wire_stride).reshape(A * max_pos, tok_wire_stride)
+        act_ap_u8 = raw_ap[:, :act_bytes].contiguous()
+        meta_ap_i32 = raw_ap[:, act_bytes:].contiguous().view(torch.int32).view(A * max_pos, meta_ints)
+
+        if wire_dtype == XMESH_WIRE_BF16:
+            x_ap = act_ap_u8.view(torch.bfloat16).view(A * max_pos, H)
+        else:
+            q_ap = act_ap_u8[:, :H]
+            sc_ap = act_ap_u8[:, H:].contiguous().view(torch.float32)
+            x_ap = dequantize_fp8_e4m3fn_blk128(q_ap, sc_ap).to(torch.bfloat16)
+
+        sink_x = torch.zeros((U_max + 1, H), dtype=torch.bfloat16, device=dev)
+        sink_e = torch.full((U_max + 1, K), sentinel_slot, dtype=torch.int32, device=dev)
+        sink_w = torch.zeros((U_max + 1, K), dtype=torch.float32, device=dev)
+
+        sink_x.index_copy_(0, safe_u, x_ap)
+        e_ap = meta_ap_i32[:, 1 : 1 + K]
+        w_ap = meta_ap_i32[:, 1 + K : 1 + 2 * K].contiguous().view(torch.float32)
+        valid_e = (e_ap >= 0) & (e_ap < E)
+        local_slot_ap = torch.where(
+            valid_e,
+            global_to_local_slot[e_ap.clamp(0, E - 1)],
+            torch.full_like(e_ap, -1),
+        )
+        mapped_e = torch.where(local_slot_ap >= 0, local_slot_ap, torch.full_like(local_slot_ap, sentinel_slot))
+        mapped_w = torch.where(local_slot_ap >= 0, w_ap, torch.zeros_like(w_ap))
+        sink_e.index_copy_(0, safe_u, mapped_e)
+        sink_w.index_copy_(0, safe_u, mapped_w)
+
+        out_unique_x.copy_(sink_x[:U_max])
+        out_unique_e.copy_(sink_e[:U_max])
+        out_unique_w.copy_(sink_w[:U_max])
+        return {
+            "unique_x": out_unique_x,
+            "unique_e": out_unique_e,
+            "unique_w": out_unique_w,
+            "peer_offsets": out_peer_offsets,
+            "num_unique": out_num_unique,
+        }
+
+    # NumPy CPU fallback
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    g2l_np = np.asarray(global_to_local_slot, dtype=np.int32)
+    act_bytes = get_wire_act_bytes_per_token(wire_dtype, H)
+
+    if out_unique_x is None:
+        out_unique_x = np.zeros((U_max, H), dtype=np.uint16)
+    else:
+        out_unique_x.fill(0)
+    if out_unique_e is None:
+        out_unique_e = np.full((U_max, K), sentinel_slot, dtype=np.int32)
+    else:
+        out_unique_e.fill(sentinel_slot)
+    if out_unique_w is None:
+        out_unique_w = np.zeros((U_max, K), dtype=np.float32)
+    else:
+        out_unique_w.fill(0.0)
+    if out_peer_offsets is None:
+        out_peer_offsets = np.zeros((A,), dtype=np.int32)
+    if out_num_unique is None:
+        out_num_unique = np.zeros((1,), dtype=np.int32)
+
+    psum_a = np.cumsum(pt_np, dtype=np.int32)
+    out_peer_offsets[:] = psum_a - pt_np
+    total_u = int(psum_a[-1]) if A > 0 else 0
+    out_num_unique[0] = total_u
+
+    for a in range(A):
+        cnt = int(pt_np[a])
+        base_u = int(out_peer_offsets[a])
+        for pos in range(cnt):
+            u = base_u + pos
+            if u >= U_max:
+                break
+            off = pos * tok_wire_stride
+            raw_act = recv_mb[a, off : off + act_bytes]
+            raw_meta = recv_mb[a, off + act_bytes : off + tok_wire_stride].view(np.int32)
+            if wire_dtype == XMESH_WIRE_BF16:
+                out_unique_x[u] = raw_act.view(np.uint16)
+            else:
+                q_u8 = raw_act[:H]
+                sc_f32 = raw_act[H:].view(np.float32)
+                out_unique_x[u] = _np_f32_to_bf16_u16(dequantize_fp8_e4m3fn_blk128(q_u8, sc_f32))
+            eids = raw_meta[1 : 1 + K]
+            ws = raw_meta[1 + K : 1 + 2 * K].view(np.float32)
+            v = (eids >= 0) & (eids < E)
+            lslots = np.where(v, g2l_np[np.clip(eids, 0, E - 1)], -1)
+            out_unique_e[u] = np.where(lslots >= 0, lslots, sentinel_slot)
+            out_unique_w[u] = np.where(lslots >= 0, ws, np.float32(0.0))
+
+    return {
+        "unique_x": out_unique_x,
+        "unique_e": out_unique_e,
+        "unique_w": out_unique_w,
+        "peer_offsets": out_peer_offsets,
+        "num_unique": out_num_unique,
+    }
+
+
 def xmesh_f_pack_combine(
     out_rows: Any,
     row_token_map: Any,
@@ -1271,13 +1688,6 @@ def xmesh_f_pack_combine(
         else:
             out_reduced_unique.zero_()
 
-        valid = (row_expert_slot >= 0) & (row_token_map >= 0) & (row_token_map < U_max)
-        safe_tmap = torch.where(valid, row_token_map, torch.full_like(row_token_map, U_max)).to(torch.int64)
-        sink_u = torch.zeros((U_max + 1, H), dtype=torch.float32, device=dev)
-        masked_rows = torch.where(valid.unsqueeze(-1), out_rows.to(torch.float32), torch.zeros((1, 1), dtype=torch.float32, device=dev))
-        sink_u.index_add_(0, safe_tmap, masked_rows)
-        out_reduced_unique.copy_(sink_u[:U_max])
-
         pt_i32 = peer_tokens.to(torch.int32)
         po_i32 = peer_offsets.to(torch.int32)
         out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
@@ -1289,9 +1699,23 @@ def xmesh_f_pack_combine(
             and send_mb.is_contiguous()
             and out_reduced_unique.is_contiguous()
         ):
-            max_pos = max(1, slot_bytes // tok_wire_stride)
+            if M_max > 0 and H > 0:
+                grid_h = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+                _f_reduce_by_tmap_triton_kernel[(M_max, grid_h)](
+                    out_rows,
+                    row_token_map,
+                    row_expert_slot,
+                    out_reduced_unique,
+                    out_rows.stride(0),
+                    out_reduced_unique.stride(0),
+                    H,
+                    U_max,
+                    BLOCK_H=XMESH_FP8_BLOCK_SIZE,
+                )
+            max_pos = max(1, min(U_max, slot_bytes // tok_wire_stride))
             num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
-            _f_pack_combine_triton_kernel[(A, max_pos)](
+            if A > 0:
+                _f_pack_combine_triton_kernel[(A, max_pos)](
                 out_reduced_unique,
                 send_mb,
                 pt_i32,
@@ -1304,6 +1728,13 @@ def xmesh_f_pack_combine(
                 NUM_BLK=num_blk,
             )
             return pt_i32, out_peer_nbytes
+
+        valid = (row_expert_slot >= 0) & (row_token_map >= 0) & (row_token_map < U_max)
+        safe_tmap = torch.where(valid, row_token_map, torch.full_like(row_token_map, U_max)).to(torch.int64)
+        sink_u = torch.zeros((U_max + 1, H), dtype=torch.float32, device=dev)
+        masked_rows = torch.where(valid.unsqueeze(-1), out_rows.to(torch.float32), torch.zeros((1, 1), dtype=torch.float32, device=dev))
+        sink_u.index_add_(0, safe_tmap, masked_rows)
+        out_reduced_unique.copy_(sink_u[:U_max])
 
         # Pure PyTorch static fallback
         if wire_dtype == XMESH_WIRE_BF16:
@@ -1361,6 +1792,99 @@ def xmesh_f_pack_combine(
             send_mb[a, off : off + tok_wire_stride] = u_bytes[base_u + pos]
         out_peer_nbytes[a] = cnt * tok_wire_stride
 
+    return pt_np, out_peer_nbytes
+
+
+def xmesh_f_pack_combine_direct(
+    reduced_unique: Any,
+    peer_tokens: Any,
+    peer_offsets: Any,
+    send_ring_buf: Any,
+    *,
+    mb_id: int = 0,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    out_peer_nbytes: Optional[Any] = None,
+    prefer_triton: bool = True,
+    skip_nbytes_compute: bool = False,
+) -> Tuple[Any, Any]:
+    """Pack already-reduced [U_max, H] expert outputs directly to send_ring_buf[mb_id]."""
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    A = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    U_max = int(reduced_unique.shape[0])
+    H = int(reduced_unique.shape[1])
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+
+    if HAS_TORCH and isinstance(reduced_unique, torch.Tensor):
+        dev = reduced_unique.device
+        pt_i32 = peer_tokens.to(torch.int32)
+        po_i32 = peer_offsets.to(torch.int32)
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
+        if not skip_nbytes_compute:
+            out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and reduced_unique.is_contiguous()
+            and A > 0
+        ):
+            max_pos = max(1, min(U_max, slot_bytes // tok_wire_stride))
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            _f_pack_combine_triton_kernel[(A, max_pos)](
+                reduced_unique,
+                send_mb,
+                pt_i32,
+                po_i32,
+                reduced_unique.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+                num_warps=2,
+            )
+            return pt_i32, out_peer_nbytes
+
+        if wire_dtype == XMESH_WIRE_BF16:
+            u_bytes = reduced_unique.to(torch.bfloat16).contiguous().view(torch.uint8).view(U_max, H * 2)
+        else:
+            q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(reduced_unique)
+            u_bytes = torch.cat([q_u8.view(U_max, H), sc_f32.contiguous().view(torch.uint8).view(U_max, -1)], dim=1)
+        max_pos = slot_bytes // tok_wire_stride
+        pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).view(1, max_pos).expand(A, max_pos)
+        valid_ap = pos_grid < pt_i32.view(A, 1)
+        u_grid = (po_i32.view(A, 1) + pos_grid).clamp(0, max(0, U_max - 1)).to(torch.int64)
+        gathered = u_bytes[u_grid.reshape(-1)].view(A, max_pos, tok_wire_stride)
+        gathered = torch.where(valid_ap.unsqueeze(-1), gathered, torch.zeros_like(gathered))
+        send_mb[:, : max_pos * tok_wire_stride].copy_(gathered.reshape(A, max_pos * tok_wire_stride))
+        return pt_i32, out_peer_nbytes
+
+    # NumPy CPU fallback
+    ru_np = np.asarray(reduced_unique)
+    if ru_np.dtype == np.uint16:
+        ru_f32 = _np_bf16_u16_to_f32(ru_np)
+    else:
+        ru_f32 = ru_np.astype(np.float32)
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    po_np = np.asarray(peer_offsets, dtype=np.int32)
+    if out_peer_nbytes is None:
+        out_peer_nbytes = np.zeros((A,), dtype=np.int64)
+    if wire_dtype == XMESH_WIRE_BF16:
+        u_bytes = _np_f32_to_bf16_u16(ru_f32).view(np.uint8).reshape(U_max, H * 2)
+    else:
+        q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(ru_f32)
+        u_bytes = np.concatenate([q_u8.reshape(U_max, H), sc_f32.view(np.uint8).reshape(U_max, -1)], axis=1)
+    for a in range(A):
+        cnt = int(pt_np[a])
+        base_u = int(po_np[a])
+        for pos in range(cnt):
+            off = pos * tok_wire_stride
+            send_mb[a, off : off + tok_wire_stride] = u_bytes[base_u + pos]
+        out_peer_nbytes[a] = cnt * tok_wire_stride
     return pt_np, out_peer_nbytes
 
 
@@ -1500,22 +2024,261 @@ def _try_stream_wait_value32(stream_ptr: int, dev_ptr: int, value: int, is_hip: 
     return False
 
 
+def _canonical_gpu_device(dev: Any) -> Any:
+    if HAS_TORCH and isinstance(dev, torch.device) and dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _is_graph_capturing() -> bool:
+    if not (HAS_TORCH and torch.cuda.is_available()):
+        return False
+    fn = getattr(torch.cuda, "is_current_stream_capturing", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def xmesh_prewarm_proxy_slot_tensors(proxy_or_slot: Any, device: Any) -> None:
+    """
+    Pre-allocate all per-slot mapped-host pointer and sequence tensors on GPU
+    BEFORE entering CUDA/HIP Graph capture (zero pageable H2D copies during capture).
+    """
+    if not (HAS_TORCH and hasattr(proxy_or_slot, "arrays")):
+        return
+    dev = _canonical_gpu_device(torch.device(device))
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return
+    if _is_graph_capturing():
+        raise RuntimeError("xmesh_prewarm_proxy_slot_tensors must be called BEFORE CUDA/HIP Graph capture.")
+    arrays = proxy_or_slot.arrays
+    total_slots = int(getattr(arrays, "num_slots", getattr(arrays, "total_slots", 0)))
+    if total_slots <= 0:
+        return
+
+    if HAS_TRITON:
+        _check_triton_scope_sys(dev)
+
+    db_gpu_base = int(getattr(arrays, "send_doorbells_gpu_ptr", 0))
+    if db_gpu_base != 0:
+        db_stride = ctypes.sizeof(type(arrays.send_doorbells[0]))
+        db_addrs = [db_gpu_base + s * db_stride for s in range(total_slots)]
+        db_addrs_t = torch.tensor(db_addrs, dtype=torch.int64, device=dev)
+        db_seqs = [int(arrays.send_doorbells[s].go_seq) for s in range(total_slots)]
+        db_seqs_t = torch.tensor(db_seqs, dtype=torch.int32, device=dev)
+        setattr(proxy_or_slot, f"_db_addrs_base_{dev.index}", db_addrs_t)
+        setattr(proxy_or_slot, f"_db_seq_base_{dev.index}", db_seqs_t)
+        addr_cache = getattr(proxy_or_slot, "_db_addr_tensors", None)
+        if addr_cache is None:
+            addr_cache = {}
+            setattr(proxy_or_slot, "_db_addr_tensors", addr_cache)
+        seq_cache = getattr(proxy_or_slot, "_db_seq_tensors", None)
+        if seq_cache is None:
+            seq_cache = {}
+            setattr(proxy_or_slot, "_db_seq_tensors", seq_cache)
+        for s in range(total_slots):
+            addr_cache[(dev, s)] = db_addrs_t[s : s + 1]
+            seq_cache[(dev, s)] = db_seqs_t[s : s + 1]
+
+    rf_gpu_base = int(getattr(arrays, "recv_flags_gpu_ptr", 0))
+    if rf_gpu_base != 0:
+        rf_stride = ctypes.sizeof(type(arrays.recv_flags[0]))
+        rf_addrs = [rf_gpu_base + s * rf_stride for s in range(total_slots)]
+        rf_addrs_t = torch.tensor(rf_addrs, dtype=torch.int64, device=dev)
+        rf_exps = [int(arrays.recv_flags[s].ready_seq) + 1 for s in range(total_slots)]
+        rf_exps_t = torch.tensor(rf_exps, dtype=torch.int32, device=dev)
+        setattr(proxy_or_slot, f"_rf_addrs_base_{dev.index}", rf_addrs_t)
+        setattr(proxy_or_slot, f"_rf_exp_base_{dev.index}", rf_exps_t)
+        addr_cache = getattr(proxy_or_slot, "_rf_addr_tensors", None)
+        if addr_cache is None:
+            addr_cache = {}
+            setattr(proxy_or_slot, "_rf_addr_tensors", addr_cache)
+        exp_cache = getattr(proxy_or_slot, "_rf_exp_tensors", None)
+        if exp_cache is None:
+            exp_cache = {}
+            setattr(proxy_or_slot, "_rf_exp_tensors", exp_cache)
+        for s in range(total_slots):
+            addr_cache[(dev, s)] = rf_addrs_t[s : s + 1]
+            exp_cache[(dev, s)] = rf_exps_t[s : s + 1]
+
+
+def xmesh_prewarm_triton_kernels(
+    *,
+    role: str,
+    device: Any,
+    num_peers: int,
+    hidden_size: int,
+    top_k: int,
+    num_experts: int,
+    num_local_experts: int = 1,
+    wire_dtype: int = XMESH_WIRE_FP8_BLK128,
+) -> None:
+    """
+    JIT-compile all XMesh Triton communication/doorbell/wait kernels on dummy GPU
+    buffers BEFORE entering CUDA/HIP Graph capture so capture never triggers
+    runtime Triton compilation or module loading.
+    """
+    if not (HAS_TORCH and HAS_TRITON):
+        return
+    dev = _canonical_gpu_device(torch.device(device))
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return
+    if _is_graph_capturing():
+        raise RuntimeError("xmesh_prewarm_triton_kernels must be called BEFORE CUDA/HIP Graph capture.")
+
+    meta_ints = 1 + 2 * int(top_k)
+    disp_stride = get_wire_token_stride(wire_dtype, hidden_size, meta_ints)
+    comb_stride = get_wire_token_stride(wire_dtype, hidden_size, 0)
+    slot_bytes = max(4096, disp_stride * 2, comb_stride * 2)
+    p_cnt = max(1, int(num_peers))
+
+    use_sys = _check_triton_scope_sys(dev)
+    db_kernel = _gpu_ring_doorbell_triton_kernel if use_sys else _gpu_ring_doorbell_triton_kernel_noscope
+    wr_kernel = _gpu_wait_ready_triton_kernel if use_sys else _gpu_wait_ready_triton_kernel_noscope
+
+    dummy_db = torch.zeros((256,), dtype=torch.uint32, device=dev)
+    dummy_db_addr = torch.tensor([dummy_db.data_ptr()], dtype=torch.int64, device=dev)
+    dummy_rf = torch.ones((128,), dtype=torch.uint32, device=dev)
+    dummy_rf_addr = torch.tensor([dummy_rf.data_ptr()], dtype=torch.int64, device=dev)
+    dummy_seq = torch.zeros((1,), dtype=torch.int32, device=dev)
+    dummy_exp = torch.ones((1,), dtype=torch.int32, device=dev)
+    dummy_pt = torch.zeros((p_cnt,), dtype=torch.int32, device=dev)
+    dummy_pnb = torch.zeros((p_cnt,), dtype=torch.int64, device=dev)
+    dummy_err = torch.zeros((1,), dtype=torch.int32, device=dev)
+    dummy_ml = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+    if role == "A":
+        dummy_x = torch.zeros((1, hidden_size), dtype=torch.bfloat16, device=dev)
+        dummy_ids = torch.full((1, top_k), -1, dtype=torch.int32, device=dev)
+        dummy_w = torch.zeros((1, top_k), dtype=torch.float32, device=dev)
+        dummy_e2f = torch.zeros((max(1, num_experts),), dtype=torch.int32, device=dev)
+        dummy_send = torch.zeros((1, p_cnt, slot_bytes), dtype=torch.uint8, device=dev)
+        dummy_recv = torch.zeros((2, 1, p_cnt, slot_bytes), dtype=torch.uint8, device=dev)
+        _, _, dummy_t2p = xmesh_a_pack_dispatch(
+            dummy_x, dummy_ids, dummy_w, dummy_e2f, dummy_send, mb_id=0, wire_dtype=wire_dtype
+        )
+        for z_init in (True, False):
+            xmesh_a_combine_scatter_add(
+                dummy_recv, dummy_pt, dummy_t2p, dummy_x, mb_id=0, wire_dtype=wire_dtype, zero_init=z_init
+            )
+        for z_pt in (True, False):
+            db_kernel[(1,)](
+                dummy_db_addr,
+                dummy_pt,
+                dummy_pnb,
+                dummy_seq,
+                0,
+                0,
+                0,
+                wire_dtype,
+                NUM_PEERS=p_cnt,
+                TOK_WIRE_STRIDE=disp_stride,
+                ZERO_PEER_TOKENS=z_pt,
+                num_warps=1,
+            )
+        wr_kernel[(1,)](
+            dummy_rf_addr,
+            dummy_exp,
+            dummy_pt,
+            dummy_err,
+            dummy_ml,
+            NUM_PEERS=p_cnt,
+            num_warps=1,
+        )
+    else:
+        dummy_recv = torch.zeros((2, 1, p_cnt, slot_bytes), dtype=torch.uint8, device=dev)
+        dummy_send = torch.zeros((1, p_cnt, slot_bytes), dtype=torch.uint8, device=dev)
+        dummy_g2l = torch.full((max(1, num_experts),), -1, dtype=torch.int32, device=dev)
+        dummy_po = torch.zeros((p_cnt,), dtype=torch.int32, device=dev)
+        dummy_ru = torch.zeros((1, hidden_size), dtype=torch.bfloat16, device=dev)
+        dummy_rt = torch.zeros((1,), dtype=torch.int32, device=dev)
+        dummy_re = torch.zeros((1,), dtype=torch.int32, device=dev)
+        xmesh_f_unpack_permute(
+            dummy_recv,
+            dummy_pt,
+            dummy_g2l,
+            mb_id=0,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            num_local_experts=max(1, num_local_experts),
+            max_expanded_rows=1,
+            wire_dtype=wire_dtype,
+            max_unique_tokens=1,
+        )
+        xmesh_f_unpack_direct(
+            dummy_recv,
+            dummy_pt,
+            dummy_g2l,
+            mb_id=0,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            num_local_experts=max(1, num_local_experts),
+            max_unique_tokens=1,
+            wire_dtype=wire_dtype,
+        )
+        xmesh_f_pack_combine(
+            dummy_ru,
+            dummy_rt,
+            dummy_re,
+            dummy_pt,
+            dummy_po,
+            dummy_send,
+            mb_id=0,
+            max_unique_tokens=1,
+            wire_dtype=wire_dtype,
+        )
+        xmesh_f_pack_combine_direct(
+            dummy_ru,
+            dummy_pt,
+            dummy_po,
+            dummy_send,
+            mb_id=0,
+            wire_dtype=wire_dtype,
+        )
+        for z_pt in (False, True):
+            db_kernel[(1,)](
+                dummy_db_addr,
+                dummy_pt,
+                dummy_pnb,
+                dummy_seq,
+                1,
+                0,
+                0,
+                wire_dtype,
+                NUM_PEERS=p_cnt,
+                TOK_WIRE_STRIDE=comb_stride,
+                ZERO_PEER_TOKENS=z_pt,
+                num_warps=1,
+            )
+        wr_kernel[(1,)](
+            dummy_rf_addr,
+            dummy_exp,
+            dummy_pt,
+            dummy_err,
+            dummy_ml,
+            NUM_PEERS=p_cnt,
+            num_warps=1,
+        )
+    torch.cuda.synchronize(dev)
+
+
 def xmesh_gpu_ring_doorbell(
     proxy_or_slot: Any,
     op_type: int,
     mb_id: int,
     layer_id: int,
     peer_tokens: Any,
-    peer_nbytes: Any,
+    peer_nbytes: Any = None,
     *,
     wire_dtype: int = XMESH_WIRE_BF16,
     seq_counter: Optional[Any] = None,
     prefer_triton: bool = True,
+    tok_wire_stride: int = 0,
+    zero_peer_tokens_after_read: bool = False,
 ) -> Optional[int]:
     """
     Graph-capturable lightweight doorbell trigger:
       - On CUDA/ROCm GPU with mapped-host GPU pointer + Triton: launches 1-thread
-        Triton kernel directly updating `xmesh_doorbell_slot_t` & bumping `go_seq`.
+        Triton kernel directly updating `xmesh_doorbell_slot_t` & bumping `go_seq`
+        with system-scope release semantics.
       - On CPU / Mock (GraphProxyHandle): calls `ring_doorbell(...)`.
     """
     if (
@@ -1527,36 +2290,75 @@ def xmesh_gpu_ring_doorbell(
         and hasattr(proxy_or_slot, "arrays")
         and getattr(proxy_or_slot.arrays, "send_doorbells_gpu_ptr", 0) != 0
     ):
-        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id)
+        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id, layer_id)
         db_stride = ctypes.sizeof(type(proxy_or_slot.arrays.send_doorbells[0]))
         slot_gpu_ptr = proxy_or_slot.arrays.send_doorbells_gpu_ptr + slot_idx * db_stride
-        dev = peer_tokens.device
+        dev = _canonical_gpu_device(peer_tokens.device)
         addr_cache = getattr(proxy_or_slot, "_db_addr_tensors", None)
         if addr_cache is None:
             addr_cache = {}
             setattr(proxy_or_slot, "_db_addr_tensors", addr_cache)
         addr_t = addr_cache.get((dev, slot_idx))
         if addr_t is None:
+            if _is_graph_capturing():
+                raise RuntimeError(
+                    f"xmesh_gpu_ring_doorbell cache miss for (dev={dev}, slot={slot_idx}) during CUDA/HIP Graph "
+                    f"capture; call xmesh_prewarm_proxy_slot_tensors(proxy, device) before capture."
+                )
             addr_t = torch.tensor([slot_gpu_ptr], dtype=torch.int64, device=dev)
             addr_cache[(dev, slot_idx)] = addr_t
         if seq_counter is None:
-            seq_counter = torch.zeros((1,), dtype=torch.int32, device=dev)
-        _gpu_ring_doorbell_triton_kernel[(1,)](
+            seq_cache = getattr(proxy_or_slot, "_db_seq_tensors", None)
+            if seq_cache is None:
+                seq_cache = {}
+                setattr(proxy_or_slot, "_db_seq_tensors", seq_cache)
+            seq_counter = seq_cache.get((dev, slot_idx))
+            if seq_counter is None:
+                if _is_graph_capturing():
+                    raise RuntimeError(
+                        f"xmesh_gpu_ring_doorbell seq_counter cache miss for (dev={dev}, slot={slot_idx}) during "
+                        f"CUDA/HIP Graph capture; call xmesh_prewarm_proxy_slot_tensors(proxy, device) before capture."
+                    )
+                init_seq = int(proxy_or_slot.arrays.send_doorbells[slot_idx].go_seq)
+                seq_counter = torch.tensor([init_seq], dtype=torch.int32, device=dev)
+                seq_cache[(dev, slot_idx)] = seq_counter
+        nbytes_arg = (
+            peer_nbytes.to(torch.int64).contiguous()
+            if peer_nbytes is not None
+            else peer_tokens.to(torch.int64)
+        )
+        db_kernel = (
+            _gpu_ring_doorbell_triton_kernel
+            if _check_triton_scope_sys(dev)
+            else _gpu_ring_doorbell_triton_kernel_noscope
+        )
+        db_kernel[(1,)](
             addr_t,
             peer_tokens.to(torch.int32).contiguous(),
-            peer_nbytes.to(torch.int64).contiguous(),
+            nbytes_arg,
             seq_counter,
             op_type,
             mb_id,
             layer_id,
             wire_dtype,
             NUM_PEERS=int(peer_tokens.shape[0]),
+            TOK_WIRE_STRIDE=int(tok_wire_stride),
+            ZERO_PEER_TOKENS=bool(zero_peer_tokens_after_read),
+            num_warps=1,
         )
         return None
 
     # CPU / Mock / Host path
     pt_list = peer_tokens.tolist() if hasattr(peer_tokens, "tolist") else list(peer_tokens)
-    nb_list = peer_nbytes.tolist() if hasattr(peer_nbytes, "tolist") else list(peer_nbytes)
+    if peer_nbytes is not None:
+        nb_list = peer_nbytes.tolist() if hasattr(peer_nbytes, "tolist") else list(peer_nbytes)
+    else:
+        nb_list = [int(t) * int(tok_wire_stride) for t in pt_list]
+    if zero_peer_tokens_after_read:
+        if HAS_TORCH and isinstance(peer_tokens, torch.Tensor):
+            peer_tokens.zero_()
+        elif isinstance(peer_tokens, np.ndarray):
+            peer_tokens.fill(0)
     if hasattr(proxy_or_slot, "ring_doorbell"):
         return int(proxy_or_slot.ring_doorbell(op_type, mb_id, layer_id, pt_list, nb_list, wire_dtype=wire_dtype))
     raise TypeError(f"unsupported proxy_or_slot type: {type(proxy_or_slot).__name__}")
@@ -1567,6 +2369,7 @@ def xmesh_gpu_wait_ready(
     op_type: int,
     mb_id: int,
     *,
+    layer_id: int = 0,
     expected_seq: Optional[Any] = None,
     out_peer_tokens: Optional[Any] = None,
     out_error_code: Optional[Any] = None,
@@ -1578,7 +2381,8 @@ def xmesh_gpu_wait_ready(
     """
     Graph-capturable lightweight wait primitive:
       - On GPU with mapped-host `recv_flags_gpu_ptr`: optionally issues `cuStreamWaitValue32` /
-        `hipStreamWaitValue32` or 1-thread Triton spin-poll kernel, returning `(0, out_peer_tokens, 0)`.
+        `hipStreamWaitValue32` or 1-thread Triton spin-poll kernel (system-scope acquire),
+        returning `(0, out_peer_tokens, 0)`.
       - On CPU / Mock (GraphProxyHandle): waits atomically via `wait_ready(...)` and writes
         `out_peer_tokens` / `out_error_code` / `out_matched_layer` if supplied.
     """
@@ -1590,16 +2394,29 @@ def xmesh_gpu_wait_ready(
         and hasattr(proxy_or_slot, "arrays")
         and getattr(proxy_or_slot.arrays, "recv_flags_gpu_ptr", 0) != 0
     ):
-        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id)
+        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id, layer_id)
         rf_stride = ctypes.sizeof(type(proxy_or_slot.arrays.recv_flags[0]))
         rf_gpu_ptr = proxy_or_slot.arrays.recv_flags_gpu_ptr + slot_idx * rf_stride
-        dev = out_peer_tokens.device
+        dev = _canonical_gpu_device(out_peer_tokens.device)
         if out_error_code is None:
             out_error_code = torch.zeros((1,), dtype=torch.int32, device=dev)
         if out_matched_layer is None:
             out_matched_layer = torch.zeros((1,), dtype=torch.int32, device=dev)
         if expected_seq is None:
-            expected_seq = torch.ones((1,), dtype=torch.int32, device=dev)
+            exp_cache = getattr(proxy_or_slot, "_rf_exp_tensors", None)
+            if exp_cache is None:
+                exp_cache = {}
+                setattr(proxy_or_slot, "_rf_exp_tensors", exp_cache)
+            expected_seq = exp_cache.get((dev, slot_idx))
+            if expected_seq is None:
+                if _is_graph_capturing():
+                    raise RuntimeError(
+                        f"xmesh_gpu_wait_ready expected_seq cache miss for (dev={dev}, slot={slot_idx}) during "
+                        f"CUDA/HIP Graph capture; call xmesh_prewarm_proxy_slot_tensors(proxy, device) before capture."
+                    )
+                init_exp = int(proxy_or_slot.arrays.recv_flags[slot_idx].ready_seq) + 1
+                expected_seq = torch.tensor([init_exp], dtype=torch.int32, device=dev)
+                exp_cache[(dev, slot_idx)] = expected_seq
 
         if use_stream_wait_value:
             is_hip = getattr(torch.version, "hip", None) is not None
@@ -1615,23 +2432,46 @@ def xmesh_gpu_wait_ready(
                 setattr(proxy_or_slot, "_rf_addr_tensors", addr_cache)
             addr_t = addr_cache.get((dev, slot_idx))
             if addr_t is None:
+                if _is_graph_capturing():
+                    raise RuntimeError(
+                        f"xmesh_gpu_wait_ready cache miss for (dev={dev}, slot={slot_idx}) during CUDA/HIP Graph "
+                        f"capture; call xmesh_prewarm_proxy_slot_tensors(proxy, device) before capture."
+                    )
                 addr_t = torch.tensor([rf_gpu_ptr], dtype=torch.int64, device=dev)
                 addr_cache[(dev, slot_idx)] = addr_t
-            _gpu_wait_ready_triton_kernel[(1,)](
+            wr_kernel = (
+                _gpu_wait_ready_triton_kernel
+                if _check_triton_scope_sys(dev)
+                else _gpu_wait_ready_triton_kernel_noscope
+            )
+            wr_kernel[(1,)](
                 addr_t,
                 expected_seq,
                 out_peer_tokens,
                 out_error_code,
                 out_matched_layer,
                 NUM_PEERS=int(out_peer_tokens.shape[0]),
+                num_warps=1,
             )
-            return 0, out_peer_tokens, 0
+            host_err = 0
+            if not _is_graph_capturing():
+                try:
+                    host_err = int(proxy_or_slot.arrays.recv_flags[slot_idx].error_code)
+                except Exception:
+                    host_err = 0
+                if host_err != 0:
+                    print(
+                        f"[xmesh_gpu_wait_ready] FAULT latched on op={op_type} mb={mb_id} "
+                        f"layer={layer_id} slot={slot_idx}: error_code={host_err}",
+                        file=sys.stderr,
+                    )
+            return 0, out_peer_tokens, host_err
 
     # CPU / Mock / Host path
     if hasattr(proxy_or_slot, "wait_ready"):
         exp_int = int(expected_seq) if isinstance(expected_seq, int) else None
         matched_layer, toks, err = proxy_or_slot.wait_ready(
-            op_type, mb_id, expected_seq=exp_int, timeout_ms=timeout_ms, raise_on_error=False
+            op_type, mb_id, expected_seq=exp_int, timeout_ms=timeout_ms, raise_on_error=False, layer_id=layer_id
         )
         if out_peer_tokens is not None:
             if HAS_TORCH and isinstance(out_peer_tokens, torch.Tensor):
@@ -1668,7 +2508,11 @@ __all__ = [
     "xmesh_a_combine_scatter_add",
     "xmesh_a_pack_dispatch",
     "xmesh_f_pack_combine",
+    "xmesh_f_pack_combine_direct",
+    "xmesh_f_unpack_direct",
     "xmesh_f_unpack_permute",
     "xmesh_gpu_ring_doorbell",
     "xmesh_gpu_wait_ready",
+    "xmesh_prewarm_proxy_slot_tensors",
+    "xmesh_prewarm_triton_kernels",
 ]

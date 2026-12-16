@@ -677,7 +677,7 @@ class TestRailAffinity(unittest.TestCase):
 
 class TestOptionalCompiledLib(unittest.TestCase):
     def test_compiled_so_if_present(self) -> None:
-        so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "xmesh", "libxmesh_ibverbs.so")
+        so_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "libxmesh_ibverbs.so")
         if not os.path.exists(so_path):
             self.skipTest("libxmesh_ibverbs.so not built on this dev host (expected on macOS)")
         devs = list_ib_devices(active_only=True, lib_path=so_path)
@@ -776,6 +776,36 @@ class TestV2GraphProxyAndWireDtype(unittest.TestCase):
     def test_graph_proxy_cpp_mock_and_py_mock(self) -> None:
         self._run_proxy_roundtrip_and_watchdog("cpp_mock")
         self._run_proxy_roundtrip_and_watchdog("py_mock")
+
+    def test_graph_proxy_75layer_s2_continuous_cpp_and_py_mock(self) -> None:
+        from xmesh_py import GraphProxyHandle, XMESH_DEFAULT_RING_SLOTS, XMESH_OP_DISPATCH, XMESH_WIRE_FP8_BLK128
+
+        for backend in ("cpp_mock", "py_mock"):
+            with GraphProxyHandle(
+                num_peers=8,
+                max_microbatches=2,
+                wire_dtype=XMESH_WIRE_FP8_BLK128,
+                watchdog_timeout_ms=50,
+                backend=backend,
+                mock_loopback=True,
+                register_gpu_mapped=False,
+                slots_per_mb=XMESH_DEFAULT_RING_SLOTS,
+            ) as proxy:
+                self.assertEqual(proxy.slots_per_mb, XMESH_DEFAULT_RING_SLOTS)
+                for step in range(1, 4):
+                    for l_idx in range(3, 78):
+                        for mb in range(2):
+                            toks = [step + l_idx + mb * 5 + p for p in range(8)]
+                            nbytes = [t * 6404 for t in toks]
+                            proxy.ring_doorbell(XMESH_OP_DISPATCH, mb, l_idx, toks, nbytes)
+                    for l_idx in range(3, 78):
+                        for mb in range(2):
+                            ml, rtoks, err = proxy.wait_ready(
+                                XMESH_OP_DISPATCH, mb, expected_seq=step, timeout_ms=1000, layer_id=l_idx
+                            )
+                            self.assertEqual(err, 0)
+                            self.assertEqual(ml, l_idx)
+                            self.assertEqual(rtoks, [step + l_idx + mb * 5 + p for p in range(8)])
 
     def test_fp8_blk128_bidirectional_dispatch_and_combine(self) -> None:
         """[X4] Verify XMeshCommunicator with wire_dtype='fp8_blk128' for both uint8 & auto-quantized BF16."""

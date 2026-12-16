@@ -290,10 +290,98 @@ static void test_watchdog_fast_fail_wakeup() {
     printf("[PASS] test_watchdog_fast_fail_wakeup\n");
 }
 
+static void test_graph_proxy_75layer_continuous_ring() {
+    printf("[RUN] test_graph_proxy_75layer_continuous_ring (75L x S=2 x 50 steps, slots_per_mb=128)\n");
+
+    xmesh_config_t cfg{};
+    cfg.local_global_rank = 0;
+    cfg.num_peers = 8;
+    cfg.num_rails = 1;
+    cfg.max_microbatches = 2;
+    cfg.slot_bytes = 65536;
+    cfg.rail_mode = XMESH_RAIL_AUTO;
+    cfg.stripe_threshold = 65536;
+
+    xmesh_ctx_t* ctx = nullptr;
+    int rc = xmesh_create_mock(&cfg, &ctx);
+    assert(rc == XMESH_OK && ctx != nullptr);
+
+    const int32_t slots_per_mb = XMESH_DEFAULT_RING_SLOTS;
+    xmesh_doorbell_slot_t* send_dbs = nullptr;
+    xmesh_recv_ready_slot_t* recv_flags = nullptr;
+    rc = xmesh_alloc_doorbell_arrays_ex(cfg.max_microbatches, slots_per_mb, &send_dbs, &recv_flags);
+    assert(rc == XMESH_OK && send_dbs != nullptr && recv_flags != nullptr);
+
+    rc = xmesh_graph_proxy_set_mock_loopback(ctx, 1);
+    assert(rc == XMESH_OK);
+
+    rc = xmesh_start_graph_proxy_ex(ctx, -1, send_dbs, recv_flags, slots_per_mb, 50);
+    assert(rc == XMESH_OK);
+
+    const uint32_t num_steps = 50;
+    const uint32_t first_layer = 3;
+    const uint32_t num_moe_layers = 75;
+    uint32_t peer_toks[8]{};
+    uint64_t peer_nbytes[8]{};
+
+    uint64_t t0 = now_ns();
+    for (uint32_t step = 1; step <= num_steps; ++step) {
+        // Burst all 75 layers x 2 microbatches without waiting in between (tests zero overwrite!)
+        for (uint32_t l_idx = first_layer; l_idx < first_layer + num_moe_layers; ++l_idx) {
+            for (int32_t mb = 0; mb < cfg.max_microbatches; ++mb) {
+                for (int p = 0; p < cfg.num_peers; ++p) {
+                    peer_toks[p] = (uint32_t)(step + l_idx + mb * 10 + p);
+                    peer_nbytes[p] = (uint64_t)peer_toks[p] * 6404ULL;
+                }
+                uint32_t go_seq = 0;
+                rc = xmesh_ring_doorbell_host_ex(
+                    send_dbs, cfg.max_microbatches, slots_per_mb, XMESH_OP_DISPATCH, mb,
+                    l_idx, XMESH_WIRE_FP8_BLK128, cfg.num_peers, peer_toks, peer_nbytes, &go_seq);
+                assert(rc == XMESH_OK && go_seq == step);
+            }
+        }
+        // Verify every single (mb, layer) received exact matched_layer_id & peer_tokens
+        for (uint32_t l_idx = first_layer; l_idx < first_layer + num_moe_layers; ++l_idx) {
+            for (int32_t mb = 0; mb < cfg.max_microbatches; ++mb) {
+                uint32_t r_seq = 0, m_ly = 0;
+                uint32_t r_toks[8]{};
+                int32_t r_err = 0;
+                rc = xmesh_wait_ready_host_ex(
+                    recv_flags, cfg.max_microbatches, slots_per_mb, XMESH_OP_DISPATCH, mb,
+                    l_idx, step, cfg.num_peers, 2000, 1000, &r_seq, &m_ly, r_toks, &r_err);
+                assert(rc == XMESH_OK && r_err == 0 && r_seq == step);
+                assert(m_ly == l_idx);
+                for (int p = 0; p < cfg.num_peers; ++p) {
+                    assert(r_toks[p] == (uint32_t)(step + l_idx + mb * 10 + p));
+                }
+            }
+        }
+    }
+    uint64_t t1 = now_ns();
+    uint64_t total_ops = (uint64_t)num_steps * num_moe_layers * (uint64_t)cfg.max_microbatches;
+    double elapsed_ms = (double)(t1 - t0) / 1e6;
+    double us_per_op = ((double)(t1 - t0) / 1e3) / (double)total_ops;
+
+    xmesh_v2_stats_t v2s{};
+    xmesh_get_v2_stats(ctx, &v2s);
+    assert(v2s.proxy_doorbell_ops == total_ops);
+    assert(v2s.proxy_ready_wakeups == total_ops);
+    assert(v2s.proxy_watchdog_trips == 0);
+
+    rc = xmesh_stop_graph_proxy(ctx);
+    assert(rc == XMESH_OK);
+    xmesh_free_doorbell_arrays(send_dbs, recv_flags);
+    xmesh_destroy(ctx);
+
+    printf("[PASS] test_graph_proxy_75layer_continuous_ring: %llu ops in %.2f ms (%.3f us/op)\n",
+           (unsigned long long)total_ops, elapsed_ms, us_per_op);
+}
+
 int main() {
     test_struct_layout_and_wire_bytes();
     test_graph_proxy_million_ops();
     test_watchdog_fast_fail_wakeup();
+    test_graph_proxy_75layer_continuous_ring();
     printf("ALL C++ XMESH V2 UNIT TESTS PASSED.\n");
     return 0;
 }

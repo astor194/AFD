@@ -48,7 +48,7 @@ except ImportError:
 
 _THIS_DIR = Path(__file__).resolve().parent
 _R5_ROOT = _THIS_DIR.parent
-_XMESH_V2_DIR = os.environ.get("XMESH_V2_DIR", str(_R5_ROOT / "xmesh"))
+_XMESH_V2_DIR = os.environ.get("XMESH_V2_DIR", str(_R5_ROOT / "xmesh_v2"))
 _KERNELS_DIR = os.environ.get("XMESH_KERNELS_DIR", str(_R5_ROOT / "kernels"))
 for _p in (str(_THIS_DIR), _XMESH_V2_DIR, _KERNELS_DIR):
     if _p and os.path.isdir(_p) and _p not in sys.path:
@@ -139,7 +139,7 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     wire_dtype: str = "fp8_blk128"
     enable_lookahead_t1: bool = True
     arch_name: str = "glm53_mla_dsa"
-    watchdog_timeout_ms: float = 50.0
+    watchdog_timeout_ms: float = 60000.0
     cpu_core_id: int = -1
     max_padded_rows: int = 8192
     enable_dynamic_eplb: bool = True
@@ -175,7 +175,7 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             wire_dtype=normalize_wire_dtype(r.get("wire_dtype", "fp8_blk128")),
             enable_lookahead_t1=bool(r.get("enable_lookahead_t1", True)),
             arch_name=str(r.get("arch_name", "glm53_mla_dsa")),
-            watchdog_timeout_ms=float(r.get("watchdog_timeout_ms", 50.0)),
+            watchdog_timeout_ms=float(r.get("watchdog_timeout_ms", 60000.0)),
             cpu_core_id=int(r.get("cpu_core_id", -1)),
             max_padded_rows=int(r.get("max_padded_rows", 8192)),
             enable_dynamic_eplb=bool(r.get("enable_dynamic_eplb", True)),
@@ -688,11 +688,18 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         self.wire_dtype: str = normalize_wire_dtype(
             wire_dtype if wire_dtype is not None else self.extra_v2.wire_dtype
         )
-        self.enable_lookahead_t1: bool = (
-            bool(enable_lookahead_t1)
-            if enable_lookahead_t1 is not None
-            else self.extra_v2.enable_lookahead_t1
-        )
+        # In live vLLM serve workers, GPUFFNModelRunner synchronously calls
+        # control_plane.recv_dp_metadata_list() on _ffn_sock, so do not start
+        # a competing LookaheadT1Coordinator receiver thread unless explicitly requested.
+        raw_extra = getattr(afd_config, "connector_extra_config", None) or {}
+        if enable_lookahead_t1 is not None:
+            self.enable_lookahead_t1 = bool(enable_lookahead_t1)
+        elif "enable_lookahead_t1" in raw_extra:
+            self.enable_lookahead_t1 = bool(raw_extra["enable_lookahead_t1"])
+        elif hasattr(vllm_config, "scheduler_config") and os.environ.get("XMESH_FORCE_LOOKAHEAD_T1") != "1":
+            self.enable_lookahead_t1 = False
+        else:
+            self.enable_lookahead_t1 = self.extra_v2.enable_lookahead_t1
 
         self.eplb_manager: EPLBSyncManager | None = eplb_sync_manager
         self.cell_watchdog: CellHealthWatchdog = cell_watchdog or CellHealthWatchdog(
@@ -719,6 +726,19 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         self._static_slot_bytes: int = 0
         self._static_t2p_pending: dict[tuple[int, int], Any] = {}
         self._static_pt_pending: dict[tuple[int, int], Any] = {}
+        self._static_a_pt_send: list[torch.Tensor] = []
+        self._static_a_pnb_send: list[torch.Tensor] = []
+        self._static_a_pt_recv: list[torch.Tensor] = []
+        self._static_a_err: list[torch.Tensor] = []
+        self._static_a_ml: list[torch.Tensor] = []
+        self._static_f_pt_recv: list[torch.Tensor] = []
+        self._static_f_pnb_send: list[torch.Tensor] = []
+        self._static_f_err: list[torch.Tensor] = []
+        self._static_f_ml: list[torch.Tensor] = []
+        self._static_f_scratch_per_stage: list[dict[str, Any]] = []
+        self._static_f_expert_map: torch.Tensor | None = None
+        self._static_f_u_cap: int = 0
+        self._static_f_m_cap: int = 0
         self._doorbell_slots: list[dict[str, Any]] = [
             {"go_seq": 0, "op_type": 0, "mb_id": mb, "layer_id": 0, "wire_dtype": WIRE_FP8_BLK128}
             for mb in range(max(1, self.extra_v2.max_microbatches) * 2)
@@ -806,11 +826,37 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
         # Start GraphProxyHandle when graph_mode is active on ibverbs backend (or explicitly requested)
         if self.graph_mode and self.extra.backend == "ibverbs":
+            from xmesh_py import XMESH_DEFAULT_RING_SLOTS
             self.graph_proxy = self._comm.start_graph_proxy(
                 cpu_core_id=self.extra_v2.cpu_core_id,
                 watchdog_timeout_ms=int(self.extra_v2.watchdog_timeout_ms),
                 register_gpu_mapped=(str(self.device) != "cpu"),
+                slots_per_mb=XMESH_DEFAULT_RING_SLOTS,
             )
+            if self.graph_proxy is not None and str(self.device) != "cpu":
+                arrays = getattr(self.graph_proxy, "arrays", None)
+                db_gpu = int(getattr(arrays, "send_doorbells_gpu_ptr", 0)) if arrays is not None else 0
+                rf_gpu = int(getattr(arrays, "recv_flags_gpu_ptr", 0)) if arrays is not None else 0
+                if db_gpu == 0 or rf_gpu == 0:
+                    raise RuntimeError(
+                        f"graph_mode=True requires GPU-mapped doorbell/recv_flags on {self.device}, "
+                        f"got send_doorbells_gpu_ptr={db_gpu}, recv_flags_gpu_ptr={rf_gpu}"
+                    )
+                if HAS_GRAPH_KERNELS and hasattr(_xgk, "xmesh_prewarm_proxy_slot_tensors"):
+                    _xgk.xmesh_prewarm_proxy_slot_tensors(self.graph_proxy, self.device)
+                if HAS_GRAPH_KERNELS and hasattr(_xgk, "xmesh_prewarm_triton_kernels"):
+                    wire_id = WIRE_FP8_BLK128 if self.wire_dtype == "fp8_blk128" else WIRE_BF16
+                    num_local_e = max(1, len(self._local_global_to_slot)) if self.is_ffn else 1
+                    _xgk.xmesh_prewarm_triton_kernels(
+                        role="F" if self.is_ffn else "A",
+                        device=self.device,
+                        num_peers=self.attn_size if self.is_ffn else self.ffn_size,
+                        hidden_size=self.hidden_size,
+                        top_k=self.top_k,
+                        num_experts=self.num_experts,
+                        num_local_experts=num_local_e,
+                        wire_dtype=wire_id,
+                    )
 
         # Initialize EPLBSyncManager if enabled and not injected
         if self.eplb_manager is None and self.extra_v2.enable_dynamic_eplb:
@@ -850,19 +896,30 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         slot_b = self._comm.slot_bytes if self._comm is not None else max(4096, ((max_tok * stride_disp + 4095) // 4096) * 4096)
         self._static_slot_bytes = slot_b
         if self.is_attn:
+            num_f = max(1, self.ffn_size)
             self._static_a_send_ring = torch.zeros(
-                (max_mb, max(1, self.ffn_size), slot_b), dtype=torch.uint8, device=dev
+                (max_mb, num_f, slot_b), dtype=torch.uint8, device=dev
             )
             self._static_a_recv_ring = torch.zeros(
-                (2, max_mb, max(1, self.ffn_size), slot_b), dtype=torch.uint8, device=dev
+                (2, max_mb, num_f, slot_b), dtype=torch.uint8, device=dev
             )
+            self._static_a_pt_send = [torch.zeros((num_f,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_a_pnb_send = [torch.zeros((num_f,), dtype=torch.int64, device=dev) for _ in range(max_mb)]
+            self._static_a_pt_recv = [torch.zeros((num_f,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_a_err = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_a_ml = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
         if self.is_ffn:
+            num_a = max(1, self.attn_size)
             self._static_f_recv_ring = torch.zeros(
-                (2, max_mb, max(1, self.attn_size), slot_b), dtype=torch.uint8, device=dev
+                (2, max_mb, num_a, slot_b), dtype=torch.uint8, device=dev
             )
             self._static_f_send_ring = torch.zeros(
-                (max_mb, max(1, self.attn_size), slot_b), dtype=torch.uint8, device=dev
+                (max_mb, num_a, slot_b), dtype=torch.uint8, device=dev
             )
+            self._static_f_pt_recv = [torch.zeros((num_a,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_f_pnb_send = [torch.zeros((num_a,), dtype=torch.int64, device=dev) for _ in range(max_mb)]
+            self._static_f_err = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_f_ml = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
             lut = torch.full((self.num_experts,), -1, dtype=torch.int32, device=dev)
             for gid, slot_idx in self._local_global_to_slot.items():
                 if 0 <= gid < self.num_experts:
@@ -870,16 +927,61 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             self._gpu_global_to_local_slot = lut
 
             m_max = max(max_tok * self.top_k, self.extra_v2.max_padded_rows)
+            u_cap = max(max_tok, min(max_tok * num_a, max(8192, max_tok)))
             num_local_e = max(1, len(self._local_global_to_slot))
+            self._static_f_u_cap = u_cap
+            self._static_f_m_cap = m_max
+            expert_map = torch.arange(num_local_e + 1, dtype=torch.int32, device=dev)
+            expert_map[-1] = -1
+            self._static_f_expert_map = expert_map
+            self._static_f_scratch_per_stage = [
+                {
+                    "x_padded": torch.zeros((m_max, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "out_rows": torch.zeros((m_max, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "row_weights": torch.zeros((m_max,), dtype=torch.float32, device=dev),
+                    "row_expert_slot": torch.full((m_max,), -1, dtype=torch.int32, device=dev),
+                    "row_token_map": torch.full((m_max,), -1, dtype=torch.int32, device=dev),
+                    "recv_count_psum": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
+                    "peer_offsets": torch.zeros((num_a,), dtype=torch.int32, device=dev),
+                    "num_unique": torch.zeros((1,), dtype=torch.int32, device=dev),
+                    "scratch_unique_x": torch.zeros((u_cap, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "scratch_unique_e": torch.full((u_cap, self.top_k), -1, dtype=torch.int32, device=dev),
+                    "scratch_unique_w": torch.zeros((u_cap, self.top_k), dtype=torch.float32, device=dev),
+                    "scratch_expert_counts": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
+                    "scratch_expert_offsets": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
+                    "scratch_expert_cursors": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
+                    "reduce_sink": torch.zeros((u_cap + 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                }
+                for _ in range(max_mb)
+            ]
+            s0 = self._static_f_scratch_per_stage[0]
             self._graph_ffn_bufs = _GraphFFNBuffers(
                 max_padded_rows=m_max,
-                x_padded=torch.zeros((m_max, self.hidden_size), dtype=torch.bfloat16, device=dev),
-                row_tok_map=torch.zeros((m_max,), dtype=torch.int64, device=dev),
-                row_weights=torch.zeros((m_max,), dtype=torch.float32, device=dev),
+                x_padded=s0["x_padded"],
+                row_tok_map=s0["row_token_map"].to(torch.int64),
+                row_weights=s0["row_weights"],
                 topk_ids_padded=torch.full((m_max, 1), -1, dtype=torch.int32, device=dev),
-                recv_count_psum=torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
+                recv_count_psum=s0["recv_count_psum"],
                 global_to_local_slot=lut,
             )
+
+    def _resolve_ffn_static_caps(self, stage_idx: int) -> tuple[int, int]:
+        max_cap_u = self._static_f_u_cap or max(1, self.extra_v2.max_tokens_per_peer * max(1, self.attn_size))
+        max_cap_m = self._static_f_m_cap or max(1, self.extra_v2.max_padded_rows)
+        dp_meta = self._stage_dp_metadata.get(stage_idx)
+        if dp_meta is not None:
+            vals = getattr(dp_meta, "num_tokens_across_dp_cpu", None)
+            if vals is not None:
+                dp_counts = [int(v) for v in (vals.tolist() if hasattr(vals, "tolist") else vals)]
+                dp_size = max(1, len(dp_counts))
+                tp_size = max(1, self.attn_size // dp_size) if self.attn_size >= dp_size else 1
+                total_dp = sum(((max(0, c) + tp_size - 1) // tp_size) * tp_size for c in dp_counts)
+                u_max = max(1, min(max_cap_u, total_dp))
+                m_max = max(1, min(max_cap_m, u_max * self.top_k))
+                return u_max, m_max
+        u_max = max(1, min(max_cap_u, self.extra_v2.max_tokens_per_peer))
+        m_max = max(1, min(max_cap_m, u_max * self.top_k))
+        return u_max, m_max
 
     def _handle_remote_epoch_update(self, route_epoch: int, e2f: list[int]) -> None:
         if self.eplb_manager is not None:
@@ -923,6 +1025,38 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 f_rank=self.role_rank if self.is_ffn else None,
             )
         return self.route_epoch
+
+    def _check_graph_proxy_fault(self) -> None:
+        """Fail fast on latched graph_proxy watchdog/IB errors outside Graph capture."""
+        if self.graph_proxy is None:
+            return
+        if HAS_TORCH and hasattr(torch, "cuda"):
+            is_cap = getattr(torch.cuda, "is_current_stream_capturing", None)
+            if callable(is_cap) and is_cap():
+                return
+        arrays = getattr(self.graph_proxy, "arrays", None)
+        recv_flags = getattr(arrays, "recv_flags", None)
+        if recv_flags is None:
+            return
+        err = self.cell_watchdog.check_recv_flags(recv_flags)
+        if err != 0:
+            ev = self.cell_watchdog.handle_fault(
+                failed_role="F" if self.is_attn else "A",
+                error_code=err,
+            )
+            raise RuntimeError(
+                f"XMesh graph_proxy fault latched (role={'A' if self.is_attn else 'F'} "
+                f"rank={self.role_rank}): cell={ev.cell_id} err={err} "
+                f"watchdog_timeout_ms={self.extra_v2.watchdog_timeout_ms}"
+            )
+
+    def send_dp_metadata_list(self, payload: AFDControlPayload) -> None:
+        self._check_graph_proxy_fault()
+        super().send_dp_metadata_list(payload)
+
+    def recv_dp_metadata_list(self) -> AFDControlPayload:
+        self._check_graph_proxy_fault()
+        return super().recv_dp_metadata_list()
 
     def schedule_lookahead_next_step(
         self,
@@ -1016,22 +1150,45 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 assert self._static_a_send_ring is not None
                 send_ring = self._static_a_send_ring
 
+            use_gpu_proxy = (
+                self.graph_proxy is not None
+                and has_comm_buf
+                and getattr(getattr(self.graph_proxy, "arrays", None), "send_doorbells_gpu_ptr", 0) != 0
+                and str(self.device) != "cpu"
+            )
+            if use_gpu_proxy and not self._static_a_pt_send:
+                self._init_static_graph_buffers()
+
+            hs_c = hidden_states.contiguous()
             pt, pnb, t2p = _xgk.xmesh_a_pack_dispatch(
-                hidden_states,
+                hs_c,
                 topk_ids_i32,
                 topk_w_f32,
                 self._expert_to_f_rank,
                 send_ring,
                 mb_id=stage_idx,
                 wire_dtype=wire_id,
+                out_peer_tokens=self._static_a_pt_send[stage_idx] if use_gpu_proxy else None,
+                out_peer_nbytes=self._static_a_pnb_send[stage_idx] if use_gpu_proxy else None,
+                skip_zero_peer_tokens=use_gpu_proxy,
+                skip_nbytes_compute=use_gpu_proxy,
             )
             self._static_t2p_pending[(stage_idx, layer_idx)] = t2p
             self._static_pt_pending[(stage_idx, layer_idx)] = pt
             self._attn_stage_layers[stage_idx].append(layer_idx)
 
             if self.graph_proxy is not None and has_comm_buf:
+                disp_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, self.meta_ints_per_token)
                 _xgk.xmesh_gpu_ring_doorbell(
-                    self.graph_proxy, 0, stage_idx, layer_idx, pt, pnb, wire_dtype=wire_id
+                    self.graph_proxy,
+                    0,
+                    stage_idx,
+                    layer_idx,
+                    pt,
+                    pnb,
+                    wire_dtype=wire_id,
+                    tok_wire_stride=disp_stride,
+                    zero_peer_tokens_after_read=use_gpu_proxy,
                 )
                 return
 
@@ -1135,16 +1292,32 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             pt = self._static_pt_pending.pop((stage_idx, layer_idx))
             has_comm_buf = getattr(comm, "_recv_gpu_buf", None) is not None or getattr(comm, "_recv_host_buf", None) is not None
             if self.graph_proxy is not None and has_comm_buf:
-                _matched_l, toks_list, err_c = _xgk.xmesh_gpu_wait_ready(
-                    self.graph_proxy, 1, stage_idx, timeout_ms=int(self.extra.timeout_s * 1000)
+                if not self._static_a_pt_recv:
+                    self._init_static_graph_buffers()
+                pt_recv = self._static_a_pt_recv[stage_idx]
+                err_t = self._static_a_err[stage_idx]
+                ml_t = self._static_a_ml[stage_idx]
+                _matched_l, toks_out, err_c = _xgk.xmesh_gpu_wait_ready(
+                    self.graph_proxy,
+                    1,
+                    stage_idx,
+                    layer_id=layer_idx,
+                    out_peer_tokens=pt_recv,
+                    out_error_code=err_t,
+                    out_matched_layer=ml_t,
+                    timeout_ms=int(self.extra.timeout_s * 1000),
                 )
                 if err_c != 0:
-                    self.cell_watchdog.handle_fault(failed_role="F", error_code=err_c)
+                    ev = self.cell_watchdog.handle_fault(failed_role="F", error_code=err_c)
+                    raise RuntimeError(
+                        f"XMesh A->F->A combine wait fault on stage={stage_idx} layer={layer_idx}: "
+                        f"cell={ev.cell_id} err={err_c} (watchdog_timeout_ms={self.extra_v2.watchdog_timeout_ms})"
+                    )
                 self.cell_watchdog.end_layer_heartbeat()
                 recv_buf = comm._recv_gpu_buf if comm._recv_gpu_buf is not None else comm._recv_host_buf
                 assert recv_buf is not None
                 recv_ring = recv_buf.view(2, comm.cfg.max_microbatches, comm.num_peers, comm.slot_bytes)
-                pt_t = torch.tensor(toks_list, dtype=torch.int32, device=ref_tensor.device)
+                pt_t = toks_out if isinstance(toks_out, torch.Tensor) else pt_recv
             else:
                 acts, _metas, toks = comm.wait_combine(
                     mb_id=stage_idx,
@@ -1165,7 +1338,6 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         self._wire_bytes_recv += nbytes
                 pt_t = pt
 
-            ref_tensor.zero_()
             return _xgk.xmesh_a_combine_scatter_add(
                 recv_ring,
                 pt_t,
@@ -1224,17 +1396,51 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         wire_id = WIRE_FP8_BLK128 if use_fp8_wire else WIRE_BF16
 
         if self.graph_mode and HAS_GRAPH_KERNELS and hasattr(_xgk, "xmesh_f_unpack_permute"):
+            if self._graph_ffn_bufs is None or self._gpu_global_to_local_slot is None or not self._static_f_scratch_per_stage:
+                self._init_static_graph_buffers()
+            assert self._graph_ffn_bufs is not None and self._gpu_global_to_local_slot is not None
+            st_bufs = self._static_f_scratch_per_stage[stage_idx % len(self._static_f_scratch_per_stage)]
+            num_local_e = max(1, len(self._local_global_to_slot))
+
             has_comm_buf = getattr(comm, "_recv_gpu_buf", None) is not None or getattr(comm, "_recv_host_buf", None) is not None
             if self.graph_proxy is not None and has_comm_buf:
-                matched_l, toks, err_c = _xgk.xmesh_gpu_wait_ready(
-                    self.graph_proxy, 0, stage_idx, timeout_ms=int(self.extra.timeout_s * 1000)
+                if explicit_layer is not None:
+                    wait_layer_id = explicit_layer
+                elif self._moe_layer_indices:
+                    cursor = self._ffn_stage_cursor[stage_idx]
+                    wait_layer_id = self._moe_layer_indices[cursor % len(self._moe_layer_indices)]
+                    self._ffn_stage_cursor[stage_idx] = cursor + 1
+                else:
+                    cursor = self._ffn_stage_cursor[stage_idx]
+                    wait_layer_id = cursor
+                    self._ffn_stage_cursor[stage_idx] = cursor + 1
+
+                pt_recv = self._static_f_pt_recv[stage_idx]
+                err_t = self._static_f_err[stage_idx]
+                ml_t = self._static_f_ml[stage_idx]
+                matched_l, toks_out, err_c = _xgk.xmesh_gpu_wait_ready(
+                    self.graph_proxy,
+                    0,
+                    stage_idx,
+                    layer_id=wait_layer_id,
+                    out_peer_tokens=pt_recv,
+                    out_error_code=err_t,
+                    out_matched_layer=ml_t,
+                    timeout_ms=int(self.extra.timeout_s * 1000),
                 )
                 if err_c != 0:
-                    self.cell_watchdog.handle_fault(failed_role="A", error_code=err_c)
-                layer_idx = explicit_layer if explicit_layer is not None else int(matched_l)
+                    ev = self.cell_watchdog.handle_fault(failed_role="A", error_code=err_c)
+                    raise RuntimeError(
+                        f"XMesh F wait_ready fault on stage={stage_idx} layer={wait_layer_id}: "
+                        f"cell={ev.cell_id} err={err_c} (watchdog_timeout_ms={self.extra_v2.watchdog_timeout_ms})"
+                    )
+                layer_idx = explicit_layer if explicit_layer is not None else wait_layer_id
                 recv_buf = comm._recv_gpu_buf if comm._recv_gpu_buf is not None else comm._recv_host_buf
                 assert recv_buf is not None
                 recv_ring = recv_buf.view(2, comm.cfg.max_microbatches, comm.num_peers, comm.slot_bytes)
+                pt_t = toks_out if isinstance(toks_out, torch.Tensor) else pt_recv
+                u_max, m_max = self._resolve_ffn_static_caps(stage_idx)
+                toks_meta: list[int] = [u_max]
             else:
                 acts, metas, toks = comm.wait_dispatch(
                     mb_id=stage_idx,
@@ -1255,8 +1461,6 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     layer_idx = cursor
                     self._ffn_stage_cursor[stage_idx] = cursor + 1
 
-                if self._static_f_recv_ring is None:
-                    self._init_static_graph_buffers()
                 assert self._static_f_recv_ring is not None
                 recv_ring = self._static_f_recv_ring
                 act_b = _xgk.get_wire_act_bytes_per_token(wire_id, self.hidden_size)
@@ -1270,14 +1474,11 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         row_u8 = torch.cat([act_u8, meta_u8], dim=1).reshape(-1)
                         recv_ring[0, stage_idx, a, : row_u8.numel()].copy_(row_u8)
                         self._wire_bytes_recv += cnt * stride_b
+                u_max = max(1, min(self._static_f_u_cap, sum(toks)))
+                m_max = max(1, min(self._static_f_m_cap, max(u_max * self.top_k, 64)))
+                pt_t = torch.tensor(toks, dtype=torch.int32, device=self.device)
+                toks_meta = toks
 
-            if self._graph_ffn_bufs is None or self._gpu_global_to_local_slot is None:
-                self._init_static_graph_buffers()
-            assert self._graph_ffn_bufs is not None and self._gpu_global_to_local_slot is not None
-            num_local_e = max(1, len(self._local_global_to_slot))
-            num_unique = sum(toks)
-            m_max = max(max(1, num_unique * self.top_k), min(self._graph_ffn_bufs.max_padded_rows, max(64, num_unique * self.top_k)))
-            pt_t = torch.tensor(toks, dtype=torch.int32, device=self.device)
             unpacked = _xgk.xmesh_f_unpack_permute(
                 recv_ring,
                 pt_t,
@@ -1289,24 +1490,37 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 num_local_experts=num_local_e,
                 max_expanded_rows=m_max,
                 wire_dtype=wire_id,
-                max_unique_tokens=max(1, num_unique),
+                max_unique_tokens=u_max,
+                out_x_padded=st_bufs["x_padded"][:m_max],
+                out_row_weights=st_bufs["row_weights"][:m_max],
+                out_row_expert_slot=st_bufs["row_expert_slot"][:m_max],
+                out_row_token_map=st_bufs["row_token_map"][:m_max],
+                out_recv_count_psum=st_bufs["recv_count_psum"],
+                out_peer_offsets=st_bufs["peer_offsets"],
+                out_num_unique=st_bufs["num_unique"],
+                scratch_unique_x=st_bufs["scratch_unique_x"][:u_max],
+                scratch_unique_e=st_bufs["scratch_unique_e"][:u_max],
+                scratch_unique_w=st_bufs["scratch_unique_w"][:u_max],
+                scratch_expert_counts=st_bufs["scratch_expert_counts"],
+                scratch_expert_offsets=st_bufs["scratch_expert_offsets"],
+                scratch_expert_cursors=st_bufs["scratch_expert_cursors"],
             )
             state = XMeshTransferStateV2(
                 stage_idx=stage_idx,
                 layer_idx=layer_idx,
-                peer_token_counts=toks,
+                peer_token_counts=toks_meta,
                 peer_local_tok_indices=[],
                 row_token_map=unpacked["row_token_map"],
                 row_topk_weights=unpacked["row_weights"],
                 recv_count_psum=unpacked["recv_count_psum"],
-                num_unique_tokens=num_unique,
+                num_unique_tokens=u_max,
                 expanded_x=unpacked["x_padded"],
                 row_expert_slot=unpacked["row_expert_slot"],
                 peer_offsets=unpacked["peer_offsets"],
                 peer_tokens_tensor=pt_t,
-                max_unique_tokens=max(1, num_unique),
+                max_unique_tokens=u_max,
             )
-            md = AFDTransferMetadata.create_ffn_metadata(layer_idx=layer_idx, stage_idx=stage_idx, seq_lens=toks)
+            md = AFDTransferMetadata.create_ffn_metadata(layer_idx=layer_idx, stage_idx=stage_idx, seq_lens=toks_meta)
             return AFDA2FTransferPayload(
                 hidden_states=unpacked["x_padded"],
                 context=AFDTransferContext(metadata=md, states=state),
@@ -1419,16 +1633,26 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         if not isinstance(state, XMeshTransferStateV2):
             return super().run_experts(payload, weights)
 
-        if state.num_unique_tokens == 0:
-            return torch.zeros((0, self.hidden_size), dtype=torch.bfloat16, device=self.device)
-
         rows_x = payload.hidden_states
-        out_rows = torch.zeros_like(rows_x)
+        m_cnt = int(rows_x.shape[0])
+        u_max = max(1, int(state.max_unique_tokens))
+        if self._static_f_scratch_per_stage:
+            st_bufs = self._static_f_scratch_per_stage[state.stage_idx % len(self._static_f_scratch_per_stage)]
+            out_rows = st_bufs["out_rows"][:m_cnt]
+            out_rows.zero_()
+            sink = st_bufs["reduce_sink"][: u_max + 1]
+            sink.zero_()
+        else:
+            out_rows = torch.zeros_like(rows_x)
+            sink = torch.zeros((u_max + 1, self.hidden_size), dtype=out_rows.dtype, device=out_rows.device)
 
         if HAS_NVFP4_EXPERTS and NvFp4ExpertWeights is not None and isinstance(weights, NvFp4ExpertWeights):
             num_local_e = weights.num_experts
-            expert_map = torch.arange(num_local_e + 1, dtype=torch.int32, device=rows_x.device)
-            expert_map[-1] = -1
+            if self._static_f_expert_map is not None and int(self._static_f_expert_map.shape[0]) == num_local_e + 1:
+                expert_map = self._static_f_expert_map
+            else:
+                expert_map = torch.arange(num_local_e + 1, dtype=torch.int32, device=rows_x.device)
+                expert_map[-1] = -1
             run_nvfp4_experts(
                 rows_x,
                 state.row_topk_weights,
@@ -1438,6 +1662,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 expert_map=expert_map,
             )
         else:
+            is_nvidia_cuda = bool(rows_x.is_cuda and getattr(torch.version, "hip", None) is None)
+            if is_nvidia_cuda and os.environ.get("XMESH_ALLOW_PORTABLE_BF16_FALLBACK", "0") != "1":
+                raise RuntimeError(
+                    f"CUDA FFN node requires native NvFp4ExpertWeights (got {type(weights).__name__}); "
+                    "silent BF16/FP32 fallback is forbidden (set XMESH_ALLOW_PORTABLE_BF16_FALLBACK=1 for unit tests only)"
+                )
             static_grouped_swiglu_moe(
                 rows_x,
                 state.row_expert_slot,
@@ -1448,14 +1678,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 out_rows=out_rows,
             )
 
-        # Static reduction into [num_unique_tokens, H] with sentinel tail index = U_max (no .item())
-        u_max = state.max_unique_tokens
+        # Static reduction into [u_max, H] with sentinel tail index = u_max (zero .item())
         valid = (state.row_expert_slot >= 0) & (state.row_token_map >= 0) & (state.row_token_map < u_max)
         safe_tmap = torch.where(valid, state.row_token_map, torch.full_like(state.row_token_map, u_max)).to(torch.int64)
-        sink = torch.zeros((u_max + 1, self.hidden_size), dtype=out_rows.dtype, device=out_rows.device)
         masked_out = torch.where(valid.unsqueeze(-1), out_rows, torch.zeros_like(out_rows))
         sink.index_add_(0, safe_tmap, masked_out)
-        return sink[: state.num_unique_tokens].contiguous()
+        return sink[:u_max]
 
     def send_ffn_output(
         self,
@@ -1487,6 +1715,34 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 assert self._static_f_send_ring is not None
                 send_ring = self._static_f_send_ring
 
+            if self.graph_proxy is not None and has_comm_buf and hasattr(_xgk, "xmesh_f_pack_combine_direct"):
+                if not self._static_f_pnb_send:
+                    self._init_static_graph_buffers()
+                comb_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, 0)
+                pt, pnb = _xgk.xmesh_f_pack_combine_direct(
+                    ffn_output.contiguous(),
+                    state.peer_tokens_tensor,
+                    state.peer_offsets,
+                    send_ring,
+                    mb_id=state.stage_idx,
+                    wire_dtype=wire_id,
+                    out_peer_nbytes=self._static_f_pnb_send[state.stage_idx],
+                    skip_nbytes_compute=True,
+                )
+                _xgk.xmesh_gpu_ring_doorbell(
+                    self.graph_proxy,
+                    1,
+                    state.stage_idx,
+                    layer_idx,
+                    pt,
+                    pnb,
+                    wire_dtype=wire_id,
+                    tok_wire_stride=comb_stride,
+                    zero_peer_tokens_after_read=False,
+                )
+                self.cell_watchdog.end_layer_heartbeat()
+                return
+
             # Pack reduced [U, H] directly via xmesh_f_pack_combine using trivial 1:1 row map
             u_cnt = int(ffn_output.shape[0])
             row_tmap = torch.arange(u_cnt, dtype=torch.int32, device=self.device)
@@ -1503,8 +1759,17 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 wire_dtype=wire_id,
             )
             if self.graph_proxy is not None and has_comm_buf:
+                comb_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, 0)
                 _xgk.xmesh_gpu_ring_doorbell(
-                    self.graph_proxy, 1, state.stage_idx, layer_idx, pt, pnb, wire_dtype=wire_id
+                    self.graph_proxy,
+                    1,
+                    state.stage_idx,
+                    layer_idx,
+                    pt,
+                    pnb,
+                    wire_dtype=wire_id,
+                    tok_wire_stride=comb_stride,
+                    zero_peer_tokens_after_read=False,
                 )
                 self.cell_watchdog.end_layer_heartbeat()
                 return
@@ -1571,6 +1836,11 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "watchdog_events": len(self.cell_watchdog.events),
             "kv_isolator": self.kv_isolator.stats(),
         }
+
+    def synchronize_lanes(self) -> None:
+        if self.graph_mode and self.graph_proxy is not None:
+            return
+        super().synchronize_lanes()
 
     def close(self) -> None:
         try:

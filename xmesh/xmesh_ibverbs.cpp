@@ -188,6 +188,7 @@ struct xmesh_ctx {
     std::atomic<bool>       proxy_reset_req{false};
     std::atomic<uint32_t>   proxy_arm_mask{0};
     int32_t                 proxy_cpu_core_id = -1;
+    int32_t                 proxy_slots_per_mb = 1;
     int32_t                 proxy_watchdog_ms = XMESH_DEFAULT_WATCHDOG_MS;
     xmesh_doorbell_slot_t*  proxy_send_doorbells = nullptr;
     xmesh_recv_ready_slot_t* proxy_recv_flags = nullptr;
@@ -521,11 +522,13 @@ static bool try_pop_ready_layer(
     uint32_t* out_token_counts,
     int32_t* out_layer_id,
     bool* out_partial_active,
-    uint64_t* out_oldest_partial_ns) {
+    uint64_t* out_oldest_partial_ns,
+    uint32_t* out_partial_layer = nullptr) {
     bool all_ready = false;
     uint32_t matched_layer = 0;
     bool partial_active = false;
     uint64_t oldest_partial = UINT64_MAX;
+    uint32_t oldest_partial_layer = 0;
 
     if (layer_id >= 0) {
         all_ready = true;
@@ -540,7 +543,10 @@ static bool try_pop_ready_layer(
                         break;
                     } else if (bucket[s].arrived_cqes > 0) {
                         partial_active = true;
-                        oldest_partial = std::min(oldest_partial, bucket[s].first_arrival_ns);
+                        if (bucket[s].first_arrival_ns < oldest_partial) {
+                            oldest_partial = bucket[s].first_arrival_ns;
+                            oldest_partial_layer = bucket[s].layer_id;
+                        }
                     }
                 }
             }
@@ -555,7 +561,10 @@ static bool try_pop_ready_layer(
             for (int sp = 0; sp < kArrivalSlotsPerPeer; ++sp) {
                 if (bp[sp].active && bp[sp].arrived_cqes > 0) {
                     partial_active = true;
-                    oldest_partial = std::min(oldest_partial, bp[sp].first_arrival_ns);
+                    if (bp[sp].first_arrival_ns < oldest_partial) {
+                        oldest_partial = bp[sp].first_arrival_ns;
+                        oldest_partial_layer = bp[sp].layer_id;
+                    }
                 }
             }
         }
@@ -593,6 +602,7 @@ static bool try_pop_ready_layer(
 
     if (out_partial_active) *out_partial_active = partial_active;
     if (out_oldest_partial_ns) *out_oldest_partial_ns = oldest_partial;
+    if (out_partial_layer) *out_partial_layer = oldest_partial_layer;
 
     if (!all_ready) return false;
 
@@ -665,19 +675,49 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 #endif
 
     const int32_t max_mb = ctx->cfg.max_microbatches;
-    const int32_t num_slots = 2 * max_mb;
+    const int32_t slots_per_mb = std::max(1, ctx->proxy_slots_per_mb);
+    const int32_t num_slots = 2 * max_mb * slots_per_mb;
     const uint64_t watchdog_ns = (uint64_t)std::max(1, ctx->proxy_watchdog_ms) * 1000000ULL;
 
     std::vector<uint32_t> last_go_seq((size_t)num_slots, 0);
     std::vector<uint32_t> next_ready_seq((size_t)num_slots, 0);
-    std::vector<bool>     wd_active((size_t)num_slots, false);
+    std::vector<uint8_t>  wd_active((size_t)num_slots, 0);
     std::vector<uint64_t> wd_start_ns((size_t)num_slots, 0);
+    int32_t wd_active_count = 0;
+
+    auto set_wd = [&](int32_t idx, uint64_t ts) {
+        if (!wd_active[(size_t)idx]) {
+            wd_active[(size_t)idx] = 1;
+            wd_active_count++;
+        }
+        wd_start_ns[(size_t)idx] = ts;
+    };
+    auto clear_wd = [&](int32_t idx) {
+        if (wd_active[(size_t)idx]) {
+            wd_active[(size_t)idx] = 0;
+            wd_active_count--;
+        }
+    };
+    auto clear_all_wd = [&]() {
+        if (wd_active_count > 0) {
+            std::fill(wd_active.begin(), wd_active.end(), 0);
+            wd_active_count = 0;
+        }
+    };
 
     for (int32_t s = 0; s < num_slots; ++s) {
         last_go_seq[(size_t)s] = __atomic_load_n(&ctx->proxy_send_doorbells[s].go_seq, __ATOMIC_ACQUIRE);
         next_ready_seq[(size_t)s] = __atomic_load_n(&ctx->proxy_recv_flags[s].ready_seq, __ATOMIC_ACQUIRE);
     }
     ctx->proxy_ready.store(true, std::memory_order_release);
+
+#ifdef __linux__
+    std::vector<std::vector<PendingWrDesc>> qp_wr_batches;
+    if (!ctx->is_mock) {
+        qp_wr_batches.resize((size_t)ctx->cfg.num_peers * (size_t)ctx->cfg.num_rails);
+        for (auto& v : qp_wr_batches) v.reserve(16);
+    }
+#endif
 
     uint32_t idle_spins = 0;
     uint64_t loop_tick = 0;
@@ -689,7 +729,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         // 0. Check explicit fault reset request (for recovery / hot-standby failover)
         if (ctx->proxy_reset_req.load(std::memory_order_acquire)) {
             ctx->proxy_latched_error.store(0, std::memory_order_release);
-            std::fill(wd_active.begin(), wd_active.end(), false);
+            clear_all_wd();
             for (int32_t s = 0; s < num_slots; ++s) {
                 last_go_seq[(size_t)s] = __atomic_load_n(&ctx->proxy_send_doorbells[s].go_seq, __ATOMIC_ACQUIRE);
                 next_ready_seq[(size_t)s] = 0u;
@@ -705,7 +745,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         if (inj != 0) {
             ctx->v2_stats.proxy_async_faults++;
             wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, inj);
-            std::fill(wd_active.begin(), wd_active.end(), false);
+            clear_all_wd();
             did_work = true;
         }
 
@@ -733,23 +773,15 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         uint32_t arm_mask = ctx->proxy_arm_mask.exchange(0, std::memory_order_acq_rel);
         if (arm_mask != 0) {
             uint64_t now = monotonic_ns();
-            for (int32_t s = 0; s < num_slots && s < 32; ++s) {
-                if (arm_mask & (1u << s)) {
-                    wd_active[(size_t)s] = true;
-                    wd_start_ns[(size_t)s] = now;
+            const int32_t num_om = 2 * max_mb;
+            for (int32_t om = 0; om < num_om && om < 32; ++om) {
+                if (arm_mask & (1u << om)) {
+                    set_wd(om * slots_per_mb, now);
                 }
             }
         }
 
-#ifdef __linux__
-        // Group WRs across ready doorbells by (peer, rail) QP for chained ibv_post_send!
-        std::vector<std::vector<PendingWrDesc>> qp_wr_batches;
-        if (!ctx->is_mock) {
-            qp_wr_batches.resize((size_t)ctx->cfg.num_peers * (size_t)ctx->cfg.num_rails);
-        }
-#endif
-
-        // 3. Scan send_doorbells[0 .. 2*max_mb - 1]
+        // 3. Scan send_doorbells[0 .. 2*max_mb*slots_per_mb - 1]
         bool any_new_doorbell = false;
         for (int32_t s = 0; s < num_slots; ++s) {
             xmesh_doorbell_slot_t& db = ctx->proxy_send_doorbells[s];
@@ -761,15 +793,19 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             did_work = true;
             ctx->v2_stats.proxy_doorbell_ops++;
 
+            int32_t op_mb = s / slots_per_mb;
             int32_t op_type = (int32_t)db.op_type;
             int32_t mb_id = (int32_t)db.mb_id;
             int32_t layer_id = (int32_t)db.layer_id;
             if (op_type != XMESH_OP_DISPATCH && op_type != XMESH_OP_COMBINE) {
-                op_type = s / max_mb;
+                op_type = op_mb / max_mb;
             }
             if (mb_id < 0 || mb_id >= max_mb) {
-                mb_id = s % max_mb;
+                mb_id = op_mb % max_mb;
             }
+            int32_t layer_slot = (slots_per_mb > 1)
+                ? (((layer_id >= 0) ? layer_id : (s % slots_per_mb)) % slots_per_mb)
+                : 0;
 
             const int32_t num_peers = std::min(ctx->cfg.num_peers, (int32_t)XMESH_MAX_DOORBELL_PEERS);
 
@@ -803,18 +839,16 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                         db.peer_tokens,
                         XMESH_OK,
                         ctx->v2_stats);
-                    wd_active[(size_t)s] = false;
+                    clear_wd(s);
                     if (op_type == XMESH_OP_DISPATCH) {
-                        wd_active[(size_t)(max_mb + mb_id)] = false;
+                        clear_wd((XMESH_OP_COMBINE * max_mb + mb_id) * slots_per_mb + layer_slot);
                     }
                 } else if (op_type == XMESH_OP_DISPATCH) {
                     // Arm roundtrip watchdog on partner COMBINE slot and self slot
                     uint64_t now = monotonic_ns();
-                    int32_t partner = max_mb + mb_id;
-                    wd_active[(size_t)partner] = true;
-                    wd_start_ns[(size_t)partner] = now;
-                    wd_active[(size_t)s] = true;
-                    wd_start_ns[(size_t)s] = now;
+                    int32_t partner = (XMESH_OP_COMBINE * max_mb + mb_id) * slots_per_mb + layer_slot;
+                    set_wd(partner, now);
+                    set_wd(s, now);
                 }
             }
 #ifdef __linux__
@@ -827,6 +861,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                     if (!qs0.qp || qs0.remote_num_peers == 0 || qs0.remote_slot_bytes == 0) {
                         ctx->v2_stats.proxy_async_faults++;
                         wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, XMESH_ERR_INVAL);
+                        clear_all_wd();
                         continue;
                     }
                     bool use_stripe = false;
@@ -881,9 +916,8 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 }
                 if (op_type == XMESH_OP_DISPATCH) {
                     uint64_t now = monotonic_ns();
-                    int32_t partner = max_mb + mb_id;
-                    wd_active[(size_t)partner] = true;
-                    wd_start_ns[(size_t)partner] = now;
+                    int32_t partner = (XMESH_OP_COMBINE * max_mb + mb_id) * slots_per_mb + layer_slot;
+                    set_wd(partner, now);
                 }
             }
 #endif
@@ -894,12 +928,14 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             const int32_t R = ctx->cfg.num_rails;
             for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
                 for (int32_t r = 0; r < R; ++r) {
-                    const auto& batch = qp_wr_batches[(size_t)p * (size_t)R + (size_t)r];
+                    auto& batch = qp_wr_batches[(size_t)p * (size_t)R + (size_t)r];
                     if (!batch.empty()) {
                         int rc = post_chained_rdma_writes(ctx, p, r, batch.data(), (int)batch.size());
+                        batch.clear();
                         if (rc != XMESH_OK) {
                             ctx->v2_stats.proxy_async_faults++;
                             wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, rc);
+                            clear_all_wd();
                         }
                     }
                 }
@@ -913,7 +949,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 if (ev_rc != XMESH_OK) {
                     ctx->v2_stats.proxy_async_faults++;
                     wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, ev_rc);
-                    std::fill(wd_active.begin(), wd_active.end(), false);
+                    clear_all_wd();
                 }
             }
 
@@ -921,7 +957,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             if (r_cqe < 0) {
                 ctx->v2_stats.proxy_async_faults++;
                 wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, r_cqe);
-                std::fill(wd_active.begin(), wd_active.end(), false);
+                clear_all_wd();
             } else if (r_cqe > 0) {
                 did_work = true;
             }
@@ -931,7 +967,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 if (s_rc < 0) {
                     ctx->v2_stats.proxy_async_faults++;
                     wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, s_rc);
-                    std::fill(wd_active.begin(), wd_active.end(), false);
+                    clear_all_wd();
                 }
             }
 
@@ -939,12 +975,14 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
             for (int32_t op = 0; op < 2; ++op) {
                 for (int32_t mb = 0; mb < max_mb; ++mb) {
-                    int32_t s = op * max_mb + mb;
                     int32_t matched_layer = -1;
                     bool partial = false;
                     uint64_t partial_ns = UINT64_MAX;
+                    uint32_t partial_layer = 0;
                     if (try_pop_ready_layer(
-                            ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns)) {
+                            ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns, &partial_layer)) {
+                        int32_t layer_slot = (slots_per_mb > 1) ? (matched_layer % slots_per_mb) : 0;
+                        int32_t s = (op * max_mb + mb) * slots_per_mb + layer_slot;
                         wakeup_recv_slot(
                             &ctx->proxy_recv_flags[s],
                             next_ready_seq[(size_t)s],
@@ -953,14 +991,17 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                             out_toks,
                             XMESH_OK,
                             ctx->v2_stats);
-                        wd_active[(size_t)s] = false;
+                        clear_wd(s);
                         if (op == XMESH_OP_COMBINE) {
-                            wd_active[(size_t)mb] = false;
+                            clear_wd((XMESH_OP_DISPATCH * max_mb + mb) * slots_per_mb + layer_slot);
                         }
                         did_work = true;
-                    } else if (partial && !wd_active[(size_t)s]) {
-                        wd_active[(size_t)s] = true;
-                        wd_start_ns[(size_t)s] = partial_ns;
+                    } else if (partial) {
+                        int32_t p_slot = (slots_per_mb > 1) ? (int32_t)(partial_layer % (uint32_t)slots_per_mb) : 0;
+                        int32_t s_wd = (op * max_mb + mb) * slots_per_mb + p_slot;
+                        if (!wd_active[(size_t)s_wd]) {
+                            set_wd(s_wd, partial_ns);
+                        }
                     }
                 }
             }
@@ -970,19 +1011,15 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         (void)loop_tick;
 #endif
 
-        // 5. Watchdog timeout check (only reads clock if at least one watchdog is active!)
-        bool any_wd = false;
-        for (int32_t s = 0; s < num_slots; ++s) {
-            if (wd_active[(size_t)s]) { any_wd = true; break; }
-        }
-        if (any_wd) {
+        // 5. Watchdog timeout check (O(1) skip if wd_active_count == 0!)
+        if (wd_active_count > 0) {
             uint64_t now = monotonic_ns();
             for (int32_t s = 0; s < num_slots; ++s) {
                 if (wd_active[(size_t)s] && (now - wd_start_ns[(size_t)s]) >= watchdog_ns) {
                     ctx->v2_stats.proxy_watchdog_trips++;
                     // [X2] Latch timeout across all slots so residual Graph layers fast-fail cleanly
                     wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, XMESH_ERR_TIMEOUT);
-                    std::fill(wd_active.begin(), wd_active.end(), false);
+                    clear_all_wd();
                     did_work = true;
                     break;
                 }
@@ -998,7 +1035,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             } else if (idle_spins < 131072u) {
                 std::this_thread::yield();
             } else {
-                usleep(any_wd ? 50 : 100);
+                usleep((wd_active_count > 0) ? 50 : 100);
             }
         }
     }
@@ -1781,13 +1818,17 @@ int xmesh_flush_sends(xmesh_ctx_t* ctx, int32_t mb_id, int32_t timeout_ms) {
 #endif
 }
 
-int xmesh_start_graph_proxy(
+int xmesh_start_graph_proxy_ex(
     xmesh_ctx_t* ctx,
     int32_t cpu_core_id,
     xmesh_doorbell_slot_t* send_doorbells,
     xmesh_recv_ready_slot_t* recv_flags,
+    int32_t slots_per_mb,
     int32_t watchdog_timeout_ms) {
-    if (!ctx || !send_doorbells || !recv_flags) return XMESH_ERR_INVAL;
+    if (!ctx || !send_doorbells || !recv_flags ||
+        slots_per_mb <= 0 || slots_per_mb > XMESH_MAX_RING_SLOTS) {
+        return XMESH_ERR_INVAL;
+    }
     if (ctx->cfg.num_peers > XMESH_MAX_DOORBELL_PEERS) {
         return set_error(ctx, XMESH_ERR_INVAL,
                          "num_peers=%d exceeds XMESH_MAX_DOORBELL_PEERS=%d",
@@ -1798,6 +1839,7 @@ int xmesh_start_graph_proxy(
     }
 
     ctx->proxy_cpu_core_id = cpu_core_id;
+    ctx->proxy_slots_per_mb = slots_per_mb;
     ctx->proxy_send_doorbells = send_doorbells;
     ctx->proxy_recv_flags = recv_flags;
     ctx->proxy_watchdog_ms = (watchdog_timeout_ms > 0) ? watchdog_timeout_ms : XMESH_DEFAULT_WATCHDOG_MS;
@@ -1815,6 +1857,16 @@ int xmesh_start_graph_proxy(
     return XMESH_OK;
 }
 
+int xmesh_start_graph_proxy(
+    xmesh_ctx_t* ctx,
+    int32_t cpu_core_id,
+    xmesh_doorbell_slot_t* send_doorbells,
+    xmesh_recv_ready_slot_t* recv_flags,
+    int32_t watchdog_timeout_ms) {
+    return xmesh_start_graph_proxy_ex(
+        ctx, cpu_core_id, send_doorbells, recv_flags, 1, watchdog_timeout_ms);
+}
+
 int xmesh_stop_graph_proxy(xmesh_ctx_t* ctx) {
     if (!ctx) return XMESH_ERR_INVAL;
     if (!ctx->proxy_running.load(std::memory_order_acquire)) {
@@ -1830,15 +1882,17 @@ int xmesh_stop_graph_proxy(xmesh_ctx_t* ctx) {
     return XMESH_OK;
 }
 
-int xmesh_alloc_doorbell_arrays(
+int xmesh_alloc_doorbell_arrays_ex(
     int32_t max_microbatches,
+    int32_t slots_per_mb,
     xmesh_doorbell_slot_t** out_send_doorbells,
     xmesh_recv_ready_slot_t** out_recv_flags) {
     if (max_microbatches <= 0 || max_microbatches > XMESH_MAX_MB ||
+        slots_per_mb <= 0 || slots_per_mb > XMESH_MAX_RING_SLOTS ||
         !out_send_doorbells || !out_recv_flags) {
         return XMESH_ERR_INVAL;
     }
-    size_t count = (size_t)(2 * max_microbatches);
+    size_t count = (size_t)(2 * max_microbatches) * (size_t)slots_per_mb;
     size_t db_bytes = count * sizeof(xmesh_doorbell_slot_t);
     size_t rf_bytes = count * sizeof(xmesh_recv_ready_slot_t);
     db_bytes = ((db_bytes + 4095u) / 4096u) * 4096u;
@@ -1861,6 +1915,14 @@ int xmesh_alloc_doorbell_arrays(
     *out_send_doorbells = reinterpret_cast<xmesh_doorbell_slot_t*>(db_ptr);
     *out_recv_flags = reinterpret_cast<xmesh_recv_ready_slot_t*>(rf_ptr);
     return XMESH_OK;
+}
+
+int xmesh_alloc_doorbell_arrays(
+    int32_t max_microbatches,
+    xmesh_doorbell_slot_t** out_send_doorbells,
+    xmesh_recv_ready_slot_t** out_recv_flags) {
+    return xmesh_alloc_doorbell_arrays_ex(
+        max_microbatches, 1, out_send_doorbells, out_recv_flags);
 }
 
 void xmesh_free_doorbell_arrays(
@@ -1915,9 +1977,10 @@ int xmesh_graph_proxy_reset_fault(xmesh_ctx_t* ctx) {
     return XMESH_OK;
 }
 
-int xmesh_ring_doorbell_host(
+int xmesh_ring_doorbell_host_ex(
     xmesh_doorbell_slot_t* send_doorbells,
     int32_t max_microbatches,
+    int32_t slots_per_mb,
     int32_t op_type,
     int32_t mb_id,
     uint32_t layer_id,
@@ -1927,12 +1990,15 @@ int xmesh_ring_doorbell_host(
     const uint64_t* peer_nbytes,
     uint32_t* out_go_seq) {
     if (!send_doorbells || max_microbatches <= 0 || max_microbatches > XMESH_MAX_MB ||
+        slots_per_mb <= 0 || slots_per_mb > XMESH_MAX_RING_SLOTS ||
         (op_type != XMESH_OP_DISPATCH && op_type != XMESH_OP_COMBINE) ||
         mb_id < 0 || mb_id >= max_microbatches ||
         num_peers < 0 || num_peers > XMESH_MAX_DOORBELL_PEERS) {
         return XMESH_ERR_INVAL;
     }
-    xmesh_doorbell_slot_t& db = send_doorbells[op_type * max_microbatches + mb_id];
+    int32_t layer_slot = (slots_per_mb > 1) ? (int32_t)(layer_id % (uint32_t)slots_per_mb) : 0;
+    int32_t idx = (op_type * max_microbatches + mb_id) * slots_per_mb + layer_slot;
+    xmesh_doorbell_slot_t& db = send_doorbells[idx];
     db.op_type = (uint32_t)op_type;
     db.mb_id = (uint32_t)mb_id;
     db.layer_id = layer_id;
@@ -1947,11 +2013,29 @@ int xmesh_ring_doorbell_host(
     return XMESH_OK;
 }
 
-int xmesh_poll_ready_host(
-    const xmesh_recv_ready_slot_t* recv_flags,
+int xmesh_ring_doorbell_host(
+    xmesh_doorbell_slot_t* send_doorbells,
     int32_t max_microbatches,
     int32_t op_type,
     int32_t mb_id,
+    uint32_t layer_id,
+    uint32_t wire_dtype,
+    int32_t num_peers,
+    const uint32_t* peer_tokens,
+    const uint64_t* peer_nbytes,
+    uint32_t* out_go_seq) {
+    return xmesh_ring_doorbell_host_ex(
+        send_doorbells, max_microbatches, 1, op_type, mb_id, layer_id,
+        wire_dtype, num_peers, peer_tokens, peer_nbytes, out_go_seq);
+}
+
+int xmesh_poll_ready_host_ex(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
     uint32_t min_seq,
     int32_t num_peers,
     uint32_t* out_ready_seq,
@@ -1959,12 +2043,15 @@ int xmesh_poll_ready_host(
     uint32_t* out_peer_tokens,
     int32_t* out_error_code) {
     if (!recv_flags || max_microbatches <= 0 || max_microbatches > XMESH_MAX_MB ||
+        slots_per_mb <= 0 || slots_per_mb > XMESH_MAX_RING_SLOTS ||
         (op_type != XMESH_OP_DISPATCH && op_type != XMESH_OP_COMBINE) ||
         mb_id < 0 || mb_id >= max_microbatches ||
         num_peers < 0 || num_peers > XMESH_MAX_DOORBELL_PEERS) {
         return XMESH_ERR_INVAL;
     }
-    const xmesh_recv_ready_slot_t& rf = recv_flags[op_type * max_microbatches + mb_id];
+    int32_t layer_slot = (slots_per_mb > 1) ? (int32_t)(layer_id % (uint32_t)slots_per_mb) : 0;
+    int32_t idx = (op_type * max_microbatches + mb_id) * slots_per_mb + layer_slot;
+    const xmesh_recv_ready_slot_t& rf = recv_flags[idx];
     uint32_t cur = __atomic_load_n(&rf.ready_seq, __ATOMIC_ACQUIRE);
     int32_t err = __atomic_load_n(&rf.error_code, __ATOMIC_ACQUIRE);
     if (cur < min_seq && err == 0) {
@@ -1982,11 +2069,29 @@ int xmesh_poll_ready_host(
     return XMESH_OK;
 }
 
-int xmesh_wait_ready_host(
+int xmesh_poll_ready_host(
     const xmesh_recv_ready_slot_t* recv_flags,
     int32_t max_microbatches,
     int32_t op_type,
     int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code) {
+    return xmesh_poll_ready_host_ex(
+        recv_flags, max_microbatches, 1, op_type, mb_id, 0u, min_seq, num_peers,
+        out_ready_seq, out_matched_layer_id, out_peer_tokens, out_error_code);
+}
+
+int xmesh_wait_ready_host_ex(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
     uint32_t min_seq,
     int32_t num_peers,
     int32_t timeout_ms,
@@ -1996,13 +2101,16 @@ int xmesh_wait_ready_host(
     uint32_t* out_peer_tokens,
     int32_t* out_error_code) {
     if (!recv_flags || max_microbatches <= 0 || max_microbatches > XMESH_MAX_MB ||
+        slots_per_mb <= 0 || slots_per_mb > XMESH_MAX_RING_SLOTS ||
         (op_type != XMESH_OP_DISPATCH && op_type != XMESH_OP_COMBINE) ||
         mb_id < 0 || mb_id >= max_microbatches ||
         num_peers < 0 || num_peers > XMESH_MAX_DOORBELL_PEERS) {
         return XMESH_ERR_INVAL;
     }
 
-    const xmesh_recv_ready_slot_t& rf = recv_flags[op_type * max_microbatches + mb_id];
+    int32_t layer_slot = (slots_per_mb > 1) ? (int32_t)(layer_id % (uint32_t)slots_per_mb) : 0;
+    int32_t idx = (op_type * max_microbatches + mb_id) * slots_per_mb + layer_slot;
+    const xmesh_recv_ready_slot_t& rf = recv_flags[idx];
     uint64_t start_ns = monotonic_ns();
     uint64_t spin_ns = (spin_us > 0) ? ((uint64_t)spin_us * 1000ULL) : 2000000ULL;
     uint64_t deadline_ns = (timeout_ms >= 0) ? (start_ns + (uint64_t)timeout_ms * 1000000ULL) : UINT64_MAX;
@@ -2039,6 +2147,24 @@ int xmesh_wait_ready_host(
         }
         iter++;
     }
+}
+
+int xmesh_wait_ready_host(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    int32_t timeout_ms,
+    int32_t spin_us,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code) {
+    return xmesh_wait_ready_host_ex(
+        recv_flags, max_microbatches, 1, op_type, mb_id, 0u, min_seq, num_peers,
+        timeout_ms, spin_us, out_ready_seq, out_matched_layer_id, out_peer_tokens, out_error_code);
 }
 
 void xmesh_get_stats(const xmesh_ctx_t* ctx, xmesh_stats_t* out_stats) {

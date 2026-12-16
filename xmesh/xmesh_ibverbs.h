@@ -42,6 +42,8 @@ extern "C" {
 #define XMESH_MAX_TOKEN_CNT      ((1u << 18) - 1u) /* 262143 */
 #define XMESH_DEV_NAME_LEN       64
 #define XMESH_MAX_DOORBELL_PEERS 64
+#define XMESH_DEFAULT_RING_SLOTS 128
+#define XMESH_MAX_RING_SLOTS     512
 #define XMESH_DEFAULT_WATCHDOG_MS 50
 #define XMESH_INLINE_THRESHOLD   256
 #define XMESH_FAULT_READY_SEQ    0x3FFFFFFFu
@@ -341,6 +343,14 @@ int xmesh_start_graph_proxy(
     xmesh_recv_ready_slot_t* recv_flags,
     int32_t watchdog_timeout_ms);
 
+int xmesh_start_graph_proxy_ex(
+    xmesh_ctx_t* ctx,
+    int32_t cpu_core_id,
+    xmesh_doorbell_slot_t* send_doorbells,
+    xmesh_recv_ready_slot_t* recv_flags,
+    int32_t slots_per_mb,
+    int32_t watchdog_timeout_ms);
+
 int xmesh_stop_graph_proxy(xmesh_ctx_t* ctx);
 
 /*
@@ -348,6 +358,12 @@ int xmesh_stop_graph_proxy(xmesh_ctx_t* ctx);
  */
 int xmesh_alloc_doorbell_arrays(
     int32_t max_microbatches,
+    xmesh_doorbell_slot_t** out_send_doorbells,
+    xmesh_recv_ready_slot_t** out_recv_flags);
+
+int xmesh_alloc_doorbell_arrays_ex(
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
     xmesh_doorbell_slot_t** out_send_doorbells,
     xmesh_recv_ready_slot_t** out_recv_flags);
 
@@ -378,6 +394,19 @@ int xmesh_ring_doorbell_host(
     const uint64_t* peer_nbytes,
     uint32_t* out_go_seq);
 
+int xmesh_ring_doorbell_host_ex(
+    xmesh_doorbell_slot_t* send_doorbells,
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
+    uint32_t wire_dtype,
+    int32_t num_peers,
+    const uint32_t* peer_tokens,
+    const uint64_t* peer_nbytes,
+    uint32_t* out_go_seq);
+
 int xmesh_poll_ready_host(
     const xmesh_recv_ready_slot_t* recv_flags,
     int32_t max_microbatches,
@@ -390,11 +419,41 @@ int xmesh_poll_ready_host(
     uint32_t* out_peer_tokens,
     int32_t* out_error_code);
 
+int xmesh_poll_ready_host_ex(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code);
+
 int xmesh_wait_ready_host(
     const xmesh_recv_ready_slot_t* recv_flags,
     int32_t max_microbatches,
     int32_t op_type,
     int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    int32_t timeout_ms,
+    int32_t spin_us,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code);
+
+int xmesh_wait_ready_host_ex(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t slots_per_mb,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
     uint32_t min_seq,
     int32_t num_peers,
     int32_t timeout_ms,

@@ -1199,6 +1199,12 @@ class XMeshAFDConnector(AFDRoutedExpertsConnector):
                 expert_map=expert_map,
             )
         else:
+            is_nvidia_cuda = bool(rows_x.is_cuda and getattr(torch.version, "hip", None) is None)
+            if is_nvidia_cuda and os.environ.get("XMESH_ALLOW_PORTABLE_BF16_FALLBACK", "0") != "1":
+                raise RuntimeError(
+                    f"CUDA FFN node requires native NvFp4ExpertWeights (got {type(weights).__name__}); "
+                    "silent BF16/FP32 fallback is forbidden (set XMESH_ALLOW_PORTABLE_BF16_FALLBACK=1 for unit tests only)"
+                )
             # Portable BF16/FP16/FP32 reference MoE execution (grouped by recv_count_psum)
             w13 = weights.w13.to(torch.float32)
             w2 = weights.w2.to(torch.float32)

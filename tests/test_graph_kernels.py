@@ -44,6 +44,8 @@ from xmesh_graph_kernels import (  # noqa: E402
     xmesh_a_combine_scatter_add,
     xmesh_a_pack_dispatch,
     xmesh_f_pack_combine,
+    xmesh_f_pack_combine_direct,
+    xmesh_f_unpack_direct,
     xmesh_f_unpack_permute,
     xmesh_gpu_ring_doorbell,
     xmesh_gpu_wait_ready,
@@ -478,6 +480,88 @@ class TestStaticGraphKernelsMultiArch(unittest.TestCase):
         res0 = xmesh_a_combine_scatter_add(recv_np, pt, t2p, out0, mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128)
         self.assertEqual(res0.shape, (0, H))
 
+    def test_f_unpack_and_pack_direct_roundtrip_and_75layer_ring(self) -> None:
+        """Verify direct [U_max, K] unpack/pack roundtrip and 75-layer ring doorbell/wait."""
+        H, E, K, B, F = 6144, 64, 8, 8, 4
+        experts_per_f = E // F
+        rng = np.random.default_rng(2027)
+        x_f32 = rng.normal(0.0, 0.5, size=(B, H)).astype(np.float32)
+        x_u16 = _np_f32_to_bf16_u16(x_f32)
+        ids = np.zeros((B, K), dtype=np.int32)
+        for t in range(B):
+            ids[t] = rng.choice(E, size=K, replace=False)
+        ws = rng.dirichlet(np.ones(K), size=B).astype(np.float32)
+        e2f = np.array([e // experts_per_f for e in range(E)], dtype=np.int32)
+        disp_stride = get_wire_token_stride(XMESH_WIRE_FP8_BLK128, H, 1 + 2 * K)
+        comb_stride = get_wire_token_stride(XMESH_WIRE_FP8_BLK128, H, 0)
+        slot_bytes = disp_stride * (B + 2)
+        send_a = np.zeros((2, F, slot_bytes), dtype=np.uint8)
+
+        pt, nb, t2p = xmesh_a_pack_dispatch(
+            x_u16, ids, ws, e2f, send_a, mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128
+        )
+        recv_a = np.zeros((2, 2, F, slot_bytes), dtype=np.uint8)
+        U_max = B + 4
+        for f in range(F):
+            cnt_f = int(pt[f])
+            recv_f = np.zeros((2, 2, 1, slot_bytes), dtype=np.uint8)
+            if cnt_f > 0:
+                recv_f[0, 0, 0, : int(nb[f])] = send_a[0, f, : int(nb[f])]
+            g2l = np.array(
+                [e - f * experts_per_f if f * experts_per_f <= e < (f + 1) * experts_per_f else -1 for e in range(E)],
+                dtype=np.int32,
+            )
+            up = xmesh_f_unpack_direct(
+                recv_f, np.array([cnt_f], dtype=np.int32), g2l,
+                mb_id=0, hidden_size=H, top_k=K, num_local_experts=experts_per_f,
+                max_unique_tokens=U_max, wire_dtype=XMESH_WIRE_FP8_BLK128,
+            )
+            self.assertEqual(int(up["num_unique"][0]), cnt_f)
+            # Tail tokens must have sentinel == experts_per_f and weight == 0.0
+            self.assertTrue(np.all(up["unique_e"][cnt_f:] == experts_per_f))
+            self.assertTrue(np.all(up["unique_w"][cnt_f:] == 0.0))
+            ux_f32 = _np_bf16_u16_to_f32(up["unique_x"])
+            w_sum = np.sum(up["unique_w"], axis=1, keepdims=True)
+            ru = ux_f32 * w_sum
+            send_f = np.zeros((2, 1, slot_bytes), dtype=np.uint8)
+            _, nb_c = xmesh_f_pack_combine_direct(
+                ru, np.array([cnt_f], dtype=np.int32), up["peer_offsets"], send_f,
+                mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128,
+            )
+            if cnt_f > 0:
+                self.assertEqual(int(nb_c[0]), cnt_f * comb_stride)
+                recv_a[1, 0, f, : int(nb_c[0])] = send_f[0, 0, : int(nb_c[0])]
+
+        out_res = np.zeros((B, H), dtype=np.float32)
+        xmesh_a_combine_scatter_add(recv_a, pt, t2p, out_res, mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128, zero_init=True)
+        self.assertGreaterEqual(_cos_sim(out_res, x_f32), 0.998)
+
+        # 75-layer ring doorbell + wait_ready + zero_peer_tokens_after_read
+        with GraphProxyHandle(
+            num_peers=F,
+            max_microbatches=2,
+            wire_dtype="fp8_blk128",
+            backend="cpp_mock",
+            mock_loopback=True,
+            slots_per_mb=128,
+        ) as proxy:
+            for l_idx in range(3, 78):
+                pt_copy = pt.copy()
+                seq = xmesh_gpu_ring_doorbell(
+                    proxy, XMESH_OP_DISPATCH, l_idx % 2, l_idx, pt_copy, None,
+                    wire_dtype=XMESH_WIRE_FP8_BLK128, tok_wire_stride=disp_stride,
+                    zero_peer_tokens_after_read=True,
+                )
+                self.assertEqual(seq, 1)
+                self.assertTrue(np.all(pt_copy == 0))
+            for l_idx in range(3, 78):
+                ml, rtoks, err = xmesh_gpu_wait_ready(
+                    proxy, XMESH_OP_DISPATCH, l_idx % 2, layer_id=l_idx, expected_seq=1
+                )
+                self.assertEqual(err, 0)
+                self.assertEqual(ml, l_idx)
+                self.assertEqual(list(rtoks), pt.tolist())
+
     @unittest.skipUnless(
         HAS_TORCH and torch.cuda.is_available(),
         "CUDA/ROCm GPU required for Triton + CUDAGraph capture test",
@@ -576,6 +660,60 @@ class TestStaticGraphKernelsMultiArch(unittest.TestCase):
         # Since ws sums to 1.0 per token, out_res ≈ x
         cs_gpu = _cos_sim(out_res.to(torch.float32).cpu().numpy(), x.to(torch.float32).cpu().numpy())
         self.assertGreaterEqual(cs_gpu, 0.998, f"GPU Triton FP8 roundtrip cos_sim={cs_gpu:.6f} < 0.998")
+
+        # Regression for #537: prewarm all proxy slot tensors once, warm JIT on layer 0,
+        # then capture UNWARMED layers 3..7 directly inside CUDAGraph without pageable H2D errors.
+        from xmesh_graph_kernels import xmesh_prewarm_proxy_slot_tensors
+
+        with GraphProxyHandle(
+            num_peers=F,
+            max_microbatches=2,
+            wire_dtype="fp8_blk128",
+            backend="cpp_mock",
+            mock_loopback=True,
+            register_gpu_mapped=True,
+            slots_per_mb=16,
+        ) as g_proxy:
+            if HAS_TRITON and getattr(g_proxy.arrays, "send_doorbells_gpu_ptr", 0) != 0:
+                xmesh_prewarm_proxy_slot_tensors(g_proxy, dev)
+                pt_warm = torch.zeros((F,), dtype=torch.int32, device=dev)
+                pnb_warm = torch.zeros((F,), dtype=torch.int64, device=dev)
+                err_warm = torch.zeros((1,), dtype=torch.int32, device=dev)
+                ml_warm = torch.zeros((1,), dtype=torch.int32, device=dev)
+                # Warm Triton doorbell/wait JIT on layer 0 only (layers 3..7 remain uncalled)
+                xmesh_gpu_ring_doorbell(
+                    g_proxy, XMESH_OP_DISPATCH, 0, 0, pt_warm, pnb_warm,
+                    wire_dtype=XMESH_WIRE_FP8_BLK128, tok_wire_stride=stride,
+                )
+                xmesh_gpu_wait_ready(
+                    g_proxy, XMESH_OP_DISPATCH, 0, layer_id=0,
+                    out_peer_tokens=pt_warm, out_error_code=err_warm, out_matched_layer=ml_warm,
+                )
+                torch.cuda.synchronize(dev)
+
+                pt_cap = torch.zeros((F,), dtype=torch.int32, device=dev)
+                pnb_cap = torch.zeros((F,), dtype=torch.int64, device=dev)
+                err_cap = torch.zeros((1,), dtype=torch.int32, device=dev)
+                ml_cap = torch.zeros((1,), dtype=torch.int32, device=dev)
+                cap_stream = torch.cuda.Stream(device=dev)
+                cap_stream.wait_stream(torch.cuda.current_stream(dev))
+                g_ring = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_ring, stream=cap_stream):
+                    for l_idx in range(3, 8):
+                        xmesh_gpu_ring_doorbell(
+                            g_proxy, XMESH_OP_DISPATCH, 1, l_idx, pt_cap, pnb_cap,
+                            wire_dtype=XMESH_WIRE_FP8_BLK128, tok_wire_stride=stride,
+                        )
+                        xmesh_gpu_wait_ready(
+                            g_proxy, XMESH_OP_DISPATCH, 1, layer_id=l_idx,
+                            out_peer_tokens=pt_cap, out_error_code=err_cap, out_matched_layer=ml_cap,
+                        )
+                with torch.cuda.stream(cap_stream):
+                    g_ring.replay()
+                torch.cuda.current_stream(dev).wait_stream(cap_stream)
+                torch.cuda.synchronize(dev)
+                self.assertEqual(int(err_cap.item()), 0)
+                self.assertEqual(int(ml_cap.item()), 7)
 
 
 if __name__ == "__main__":

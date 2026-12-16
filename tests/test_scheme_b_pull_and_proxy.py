@@ -556,8 +556,9 @@ def test_scheme_b_dp7_pd_proxy_routing_and_sse():
 
         # 4. /stats, /health, /reset_prefix_cache
         stats_resp = await proxy.handle_request(FakeRequest("/stats", method="GET"))  # type: ignore[arg-type]
-        assert stats_resp.json["total_requests"] == 9
-        assert stats_resp.json["prefill_errors"] == 1
+        stats_body = stats_resp.json if hasattr(stats_resp, "json") else json.loads(stats_resp.text)
+        assert stats_body["total_requests"] == 9
+        assert stats_body["prefill_errors"] == 1
 
         reset_resp = await proxy.handle_request(FakeRequest("/reset_prefix_cache", method="POST"))  # type: ignore[arg-type]
         assert reset_resp.status == 200

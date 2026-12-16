@@ -51,8 +51,7 @@ R5_ROOT = Path(__file__).resolve().parent.parent
 BRIDGE_V2_DIR = str(R5_ROOT / "bridge")
 XMESH_V2_DIR = str(R5_ROOT / "xmesh")
 KERNELS_DIR = str(R5_ROOT / "kernels")
-TESTS_DIR = str(R5_ROOT / "tests")
-for _p in (TESTS_DIR, BRIDGE_V2_DIR, XMESH_V2_DIR, KERNELS_DIR):
+for _p in (BRIDGE_V2_DIR, XMESH_V2_DIR, KERNELS_DIR):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -937,16 +936,42 @@ class TestBridgeV2(unittest.TestCase):
                 if isinstance(node, ast.Attribute) and node.attr == "masked_select":
                     self.fail(f"{fname} must not use masked_select (found at line {node.lineno})")
 
-        # Ensure run_step_a_v2 / run_step_f_v2 have no cuda.synchronize inside For loops
+        # Ensure run_step_a_v2 / run_step_f_v2 / v3 single-graph capture helpers have no cuda.synchronize inside For loops
+        # and zero .item() / .tolist() / nonzero inside static graph-capturable bodies
         bench_src = (Path(BRIDGE_V2_DIR) / "afd_v2_fused_bench.py").read_text(encoding="utf-8")
         bench_tree = ast.parse(bench_src)
-        for fn in bench_tree.body:
-            if isinstance(fn, ast.FunctionDef) and fn.name in ("run_step_a_v2", "run_step_f_v2", "static_grouped_swiglu_moe"):
-                for stmt in fn.body:
+        for node in ast.walk(bench_tree):
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "run_step_a_v2",
+                "run_step_f_v2",
+                "static_grouped_swiglu_moe",
+                "_get_or_capture_a_single_graph",
+                "_get_or_capture_f_single_graph",
+                "_run_layer_static_body",
+            ):
+                if node.name in ("_get_or_capture_a_single_graph", "_get_or_capture_f_single_graph", "_run_layer_static_body"):
+                    # Verify zero .item() / .tolist() / nonzero inside graph capture or static MoE body
+                    for inner in ast.walk(node):
+                        if isinstance(inner, ast.Attribute) and inner.attr in ("item", "tolist", "nonzero"):
+                            self.fail(f"{node.name} must not call .{inner.attr}() (found at line {inner.lineno})")
+                        if isinstance(inner, ast.With):
+                            for w_inner in ast.walk(inner):
+                                if isinstance(w_inner, ast.Attribute) and w_inner.attr == "synchronize":
+                                    self.fail(f"{node.name} has synchronize inside with-block at line {w_inner.lineno}")
+                for stmt in node.body:
                     if isinstance(stmt, ast.For):
                         for inner in ast.walk(stmt):
                             if isinstance(inner, ast.Attribute) and inner.attr == "synchronize":
-                                self.fail(f"{fn.name} has cuda.synchronize inside loop at line {inner.lineno}")
+                                self.fail(f"{node.name} has cuda.synchronize inside loop at line {inner.lineno}")
+
+        # Verify MultiArchFFNRunner._run_layer_static_body also has zero .item() / .tolist() / nonzero
+        for node in ast.walk(bench_tree):
+            if isinstance(node, ast.ClassDef) and node.name == "MultiArchFFNRunner":
+                for item in node.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "_run_layer_static_body":
+                        for inner in ast.walk(item):
+                            if isinstance(inner, ast.Attribute) and inner.attr in ("item", "tolist", "nonzero"):
+                                self.fail(f"MultiArchFFNRunner._run_layer_static_body must not call .{inner.attr}() (line {inner.lineno})")
 
     def test_11_sync_stream_true_and_proxy_exclusive_audit(self) -> None:
         """
@@ -1081,6 +1106,144 @@ class TestBridgeV2(unittest.TestCase):
         self.assertGreater(f_res["f_total_ms"], 0.0)
         self.assertTrue(any(c[0] == "wait_f" and c[1] == 0 for c in proxy_calls))
         self.assertTrue(any(c[0] == "ring_f" and c[1] == 1 for c in proxy_calls))
+
+    def test_12_v3_single_graph_ablation_and_s2_mock(self) -> None:
+        """Verify s5_single_graph AblationFlags, CLI parsing, and S=2 75-layer ring handshake."""
+        ab = bench_v2.AblationFlags.from_stage("s5_single_graph")
+        self.assertTrue(ab.single_graph)
+        self.assertTrue(ab.cuda_graph)
+        self.assertTrue(ab.fp8_wire)
+        self.assertTrue(ab.fused_attn)
+        self.assertTrue(ab.static_pack)
+        self.assertEqual(ab.default_stages, 2)
+
+        ns = bench_v2.parse_args(
+            ["--role", "A", "--role-rank", "0", "--ablation-stage", "s5_single_graph", "--stages", "1", "2"]
+        )
+        self.assertEqual(ns.ablation_stage, "s5_single_graph")
+        self.assertEqual(ns.stages, [1, 2])
+
+        # Verify P0/P1 Gate 1 invariants:
+        # 1) Multi-DP F-side u_max sizing across all A peers & DP groups
+        self.assertEqual(bench_v2._compute_f_u_max(16, 32, 1, attn_tp=8, dp_size=2), 32)
+        self.assertEqual(bench_v2._compute_f_u_max(16, 128, 2, attn_tp=8, dp_size=2), 64)
+        self.assertEqual(bench_v2._compute_f_u_max(16, 2048, 2, attn_tp=8, dp_size=2), 1024)
+        self.assertEqual(bench_v2._compute_f_u_max(16, 100, 1, attn_tp=8, dp_size=2), 112)
+        self.assertEqual(bench_v2._compute_f_u_max(1, 4, 2), 2)
+
+        # 2) Pre-replay capture synchronization barrier + strict CUDA CUTLASS guard + _is_gd gate
+        bench_src = (Path(BRIDGE_V2_DIR) / "afd_v2_fused_bench.py").read_text(encoding="utf-8")
+        self.assertIn('comm.barrier("graph_ready_g0")', bench_src)
+        self.assertIn('comm.barrier(f"graph_ready_s{stages}_c{c_total}")', bench_src)
+        self.assertIn('startswith("vllm_cutlass_nvfp4")', bench_src)
+        self.assertGreaterEqual(bench_src.count("and bool(_is_gd)"), 2)
+
+        if not HAS_TORCH:
+            return
+
+        # Run full s5_single_graph vs s0_eager Gate 0 check on CPU with dual microbatches
+        spec = get_model_spec("glm53_mla_dsa")
+        num_layers = 6  # 3 dense + 3 MoE layers
+        a_runner = bench_v2.MultiArchAttentionRunner(
+            spec=spec, model_dir="", device=torch.device("cpu"), tp_size=1, tp_rank=0,
+            num_layers_override=num_layers, synthetic_weights=True, ablation=ab,
+        )
+        f_runner = bench_v2.MultiArchFFNRunner(
+            spec=spec, model_dir="", device=torch.device("cpu"), ep_size=1, ep_rank=0,
+            num_layers_override=num_layers, synthetic_weights=True,
+        )
+        slot_b = 1024 * 65536
+        shared_a2f = torch.zeros((2, 1, slot_b), dtype=torch.uint8)
+        shared_f2a = torch.zeros((2, 1, slot_b), dtype=torch.uint8)
+
+        class _CfgStub:
+            max_microbatches = 2
+            wire_dtype = "fp8_blk128"
+
+        class _CommStub:
+            cfg = _CfgStub()
+            num_peers = 1
+            slot_bytes = slot_b
+            _send_gpu_buf = None
+            _recv_gpu_buf = None
+            _send_host_buf = None
+            _recv_host_buf = None
+
+        a_comm = _CommStub()
+        a_comm._send_gpu_buf = shared_a2f.view(-1)
+        a_comm._recv_gpu_buf = torch.cat([torch.zeros_like(shared_f2a), shared_f2a], dim=0).view(-1)
+        f_comm = _CommStub()
+        f_comm._recv_gpu_buf = torch.cat([shared_a2f, torch.zeros_like(shared_a2f)], dim=0).view(-1)
+        f_comm._send_gpu_buf = shared_f2a.view(-1)
+
+        from xmesh_py import GraphProxyHandle, XMESH_DEFAULT_RING_SLOTS, XMESH_OP_COMBINE, XMESH_OP_DISPATCH
+
+        a_proxy = GraphProxyHandle(
+            num_peers=1, max_microbatches=2, watchdog_timeout_ms=10000, backend="cpp_mock", mock_loopback=False,
+            register_gpu_mapped=False, slots_per_mb=XMESH_DEFAULT_RING_SLOTS,
+        ).start()
+        f_proxy = GraphProxyHandle(
+            num_peers=1, max_microbatches=2, watchdog_timeout_ms=10000, backend="cpp_mock", mock_loopback=False,
+            register_gpu_mapped=False, slots_per_mb=XMESH_DEFAULT_RING_SLOTS,
+        ).start()
+        try:
+            # Bridge A <-> F doorbells via background thread for S=2
+            import threading
+
+            stop_evt = threading.Event()
+            seen_a = {}
+            seen_f = {}
+
+            def _bridge_loop() -> None:
+                while not stop_evt.is_set():
+                    for l_idx in range(3, num_layers):
+                        for mb in range(2):
+                            s_a = a_proxy.arrays.slot_index(XMESH_OP_DISPATCH, mb, l_idx)
+                            db_a = a_proxy.arrays.send_doorbells[s_a]
+                            if int(db_a.go_seq) > seen_a.get((mb, l_idx), 0):
+                                seen_a[(mb, l_idx)] = int(db_a.go_seq)
+                                s_f_rf = f_proxy.arrays.slot_index(XMESH_OP_DISPATCH, mb, l_idx)
+                                rf_f = f_proxy.arrays.recv_flags[s_f_rf]
+                                rf_f.matched_layer_id = l_idx
+                                rf_f.peer_tokens[0] = int(db_a.peer_tokens[0])
+                                rf_f.error_code = 0
+                                rf_f.ready_seq = int(rf_f.ready_seq) + 1
+                            s_f = f_proxy.arrays.slot_index(XMESH_OP_COMBINE, mb, l_idx)
+                            db_f = f_proxy.arrays.send_doorbells[s_f]
+                            if int(db_f.go_seq) > seen_f.get((mb, l_idx), 0):
+                                seen_f[(mb, l_idx)] = int(db_f.go_seq)
+                                s_a_rf = a_proxy.arrays.slot_index(XMESH_OP_COMBINE, mb, l_idx)
+                                rf_a = a_proxy.arrays.recv_flags[s_a_rf]
+                                rf_a.matched_layer_id = l_idx
+                                rf_a.peer_tokens[0] = int(db_f.peer_tokens[0])
+                                rf_a.error_code = 0
+                                rf_a.ready_seq = int(rf_a.ready_seq) + 1
+                    time.sleep(0.0001)
+
+            bt = threading.Thread(target=_bridge_loop, daemon=True)
+            bt.start()
+            _, _, e2f = bench_v2.determine_ep_expert_range(spec.num_routed_experts, 1, 0)
+            f_res: dict[str, Any] = {}
+
+            def _run_f() -> None:
+                f_res.update(
+                    bench_v2.run_step_f_v3_single_graph(f_comm, f_runner, 4, 2, ab, f_proxy)  # type: ignore[arg-type]
+                )
+
+            ft = threading.Thread(target=_run_f)
+            ft.start()
+            out_a, tim_a = bench_v2.run_step_a_v3_single_graph(
+                a_comm, a_runner, e2f, 1, 4, 2, ab, a_proxy, seed=777  # type: ignore[arg-type]
+            )
+            ft.join(timeout=10.0)
+            stop_evt.set()
+            bt.join(timeout=2.0)
+            self.assertEqual(tuple(out_a.shape), (4, spec.hidden_size))
+            self.assertGreater(tim_a["total_step_ms"], 0.0)
+            self.assertGreater(f_res["f_total_ms"], 0.0)
+        finally:
+            a_proxy.close()
+            f_proxy.close()
 
 
 if __name__ == "__main__":

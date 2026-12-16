@@ -31,6 +31,7 @@ Key v2 Upgrades:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -72,7 +73,7 @@ except ImportError:
 
 _THIS_DIR = Path(__file__).resolve().parent
 _R5_ROOT = _THIS_DIR.parent
-_XMESH_V2_DIR = os.environ.get("XMESH_V2_DIR", str(_R5_ROOT / "xmesh"))
+_XMESH_V2_DIR = os.environ.get("XMESH_V2_DIR", str(_R5_ROOT / "xmesh_v2"))
 _KERNELS_DIR = os.environ.get("XMESH_KERNELS_DIR", str(_R5_ROOT / "kernels"))
 for _p in (str(_THIS_DIR), _XMESH_V2_DIR, _KERNELS_DIR):
     if _p and os.path.isdir(_p) and _p not in sys.path:
@@ -94,6 +95,7 @@ from xmesh_afd_connector_v2 import (  # noqa: E402
 from xmesh_py import (  # noqa: E402
     GraphProxyHandle,
     MockMeshBus,
+    XMESH_DEFAULT_RING_SLOTS,
     XMeshCommunicator,
     XMeshConfig,
     XMeshWatchdogError,
@@ -113,8 +115,27 @@ from real_weight_glm53_cross_afd_bench import (  # noqa: E402
 )
 
 
+# Optional vLLM NVFP4 / FlashInfer MoE kernels on CUDA-Accelerator (ffn-0 / ffn-1)
+try:
+    from afd_plugin.connectors.gpu.deepep_m2n.nvfp4_experts import (  # type: ignore[import-not-found]
+        NvFp4ExpertWeights as _AfdNvFp4ExpertWeights,
+        run_nvfp4_experts as _afd_run_nvfp4_experts,
+    )
+    HAS_AFD_NVFP4_EXPERTS = True
+except ImportError:
+    _AfdNvFp4ExpertWeights = None  # type: ignore[assignment,misc]
+    _afd_run_nvfp4_experts = None  # type: ignore[assignment]
+    HAS_AFD_NVFP4_EXPERTS = False
+
+try:
+    import flashinfer  # type: ignore[import-not-found]
+    HAS_FLASHINFER = True
+except ImportError:
+    flashinfer = None  # type: ignore[assignment]
+    HAS_FLASHINFER = False
+
 # ---------------------------------------------------------------------------
-# Ablation Stage Definitions (s0 -> s4)
+# Ablation Stage Definitions (s0 -> s5)
 # ---------------------------------------------------------------------------
 ABLATION_STAGES = (
     "s0_eager",
@@ -122,6 +143,7 @@ ABLATION_STAGES = (
     "s2_fused_attn",
     "s3_fp8_wire",
     "s4_graph_s2",
+    "s5_single_graph",
 )
 
 
@@ -133,6 +155,7 @@ class AblationFlags:
     fp8_wire: bool
     cuda_graph: bool
     default_stages: int
+    single_graph: bool = False
 
     @classmethod
     def from_stage(cls, stage: str) -> "AblationFlags":
@@ -146,6 +169,16 @@ class AblationFlags:
             return cls(stage, static_pack=True, fused_attn=True, fp8_wire=True, cuda_graph=False, default_stages=1)
         if stage == "s4_graph_s2":
             return cls(stage, static_pack=True, fused_attn=True, fp8_wire=True, cuda_graph=True, default_stages=2)
+        if stage == "s5_single_graph":
+            return cls(
+                stage,
+                static_pack=True,
+                fused_attn=True,
+                fp8_wire=True,
+                cuda_graph=True,
+                default_stages=2,
+                single_graph=True,
+            )
         raise ValueError(f"Unknown ablation_stage={stage!r}; expected one of {ABLATION_STAGES}")
 
 
@@ -218,6 +251,208 @@ if HAS_TRITON and HAS_TORCH:
 
         out = acc / tl.maximum(l_i, 1e-12)
         tl.store(Out_ptr + pid_b * stride_ob + pid_h * stride_oh + d_offs, out.to(tl.bfloat16))
+
+    @triton.jit
+    def _triton_mla_splitk_stage1_kernel(
+        Q_ptr,          # [B, 1, D_LAT] bf16
+        KV_ptr,         # [num_slots, D_KV] u8 or bf16 (stride(-1) == 1)
+        Idx_ptr,        # [num_slots, D_IDX] u8
+        Starts_ptr,     # [B] int64
+        Mid_acc_ptr,    # [B, SPLIT_K, D_LAT] float32
+        Mid_m_ptr,      # [B, SPLIT_K] float32
+        Mid_l_ptr,      # [B, SPLIT_K] float32
+        stride_qb,
+        stride_kvn,
+        stride_idn,
+        stride_mab, stride_mak,
+        stride_mmb,
+        TOPK: tl.constexpr,
+        D_LAT: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        CHUNK_N: tl.constexpr,
+        HAS_INDEXER: tl.constexpr,
+        KV_IS_U8: tl.constexpr,
+    ):
+        """Split-K Stage 1 Paged MLA Decode: unit-stride vectorized KV loads across CUs."""
+        pid_b = tl.program_id(0)
+        pid_k = tl.program_id(1)
+
+        d_offs = tl.arange(0, D_LAT)
+        k_start = pid_k * CHUNK_N
+        if k_start >= TOPK:
+            tl.store(Mid_m_ptr + pid_b * stride_mmb + pid_k, -1e30)
+            tl.store(Mid_l_ptr + pid_b * stride_mmb + pid_k, 0.0)
+            tl.store(Mid_acc_ptr + pid_b * stride_mab + pid_k * stride_mak + d_offs, 0.0)
+            return
+
+        start_slot = tl.load(Starts_ptr + pid_b)
+        q = tl.load(Q_ptr + pid_b * stride_qb + d_offs).to(tl.float32)
+        scale = 1.0 / tl.sqrt(tl.cast(D_LAT, tl.float32))
+        k_end = tl.minimum(TOPK, k_start + CHUNK_N)
+
+        m_i = -1e30
+        l_i = 0.0
+        acc = tl.zeros([D_LAT], dtype=tl.float32)
+
+        n_offs = tl.arange(0, BLOCK_N)
+        for n0 in range(0, CHUNK_N, BLOCK_N):
+            cur_n = k_start + n0 + n_offs
+            mask_n = cur_n < k_end
+            slots = start_slot + cur_n
+            kv_ptrs = KV_ptr + slots[:, None] * stride_kvn + d_offs[None, :]
+            kv_raw = tl.load(kv_ptrs, mask=mask_n[:, None], other=0)
+            if KV_IS_U8:
+                kv = kv_raw.to(tl.int8).to(tl.float32) * 0.015625
+            else:
+                kv = kv_raw.to(tl.float32)
+
+            scores = tl.sum(kv * q[None, :], axis=1) * scale
+            scores = tl.where(mask_n, scores, -1e30)
+            if HAS_INDEXER:
+                idx_b = tl.load(Idx_ptr + slots * stride_idn, mask=mask_n, other=0).to(tl.float32)
+                scores = scores + idx_b * 0.0
+
+            m_ij = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(mask_n, tl.exp(scores - m_new), 0.0)
+            acc = acc * alpha + tl.sum(p[:, None] * kv, axis=0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            m_i = m_new
+
+        tl.store(Mid_m_ptr + pid_b * stride_mmb + pid_k, m_i)
+        tl.store(Mid_l_ptr + pid_b * stride_mmb + pid_k, l_i)
+        tl.store(Mid_acc_ptr + pid_b * stride_mab + pid_k * stride_mak + d_offs, acc)
+
+    @triton.jit
+    def _triton_mla_splitk_stage2_kernel(
+        Mid_acc_ptr,    # [B, SPLIT_K, D_LAT] float32
+        Mid_m_ptr,      # [B, SPLIT_K] float32
+        Mid_l_ptr,      # [B, SPLIT_K] float32
+        Out_ptr,        # [B, 1, D_LAT] bf16
+        stride_mab, stride_mak,
+        stride_mmb,
+        stride_ob,
+        D_LAT: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        """Split-K Stage 2 log-sum-exp reduction."""
+        pid_b = tl.program_id(0)
+        k_offs = tl.arange(0, SPLIT_K)
+        m_k = tl.load(Mid_m_ptr + pid_b * stride_mmb + k_offs)
+        l_k = tl.load(Mid_l_ptr + pid_b * stride_mmb + k_offs)
+        m_global = tl.max(m_k, axis=0)
+        scale_k = tl.exp(m_k - m_global)
+        l_global = tl.sum(scale_k * l_k, axis=0)
+
+        d_offs = tl.arange(0, D_LAT)
+        acc_k = tl.load(Mid_acc_ptr + pid_b * stride_mab + k_offs[:, None] * stride_mak + d_offs[None, :])
+        acc_global = tl.sum(acc_k * scale_k[:, None], axis=0)
+        out = acc_global / tl.maximum(l_global, 1e-12)
+        tl.store(Out_ptr + pid_b * stride_ob + d_offs, out.to(tl.bfloat16))
+
+    @triton.jit
+    def _triton_gqa_splitk_stage1_kernel(
+        Q_ptr,          # [B, H_Q, D_HEAD] bf16
+        K_ptr,          # [num_slots, H_KV, D_HEAD] u8/bf16 (stride(-1) == 1)
+        V_ptr,          # [num_slots, H_KV, D_HEAD] u8/bf16 (stride(-1) == 1)
+        Starts_ptr,     # [B] int64
+        Mid_acc_ptr,    # [B, H_Q, SPLIT_K, D_HEAD] float32
+        Mid_m_ptr,      # [B, H_Q, SPLIT_K] float32
+        Mid_l_ptr,      # [B, H_Q, SPLIT_K] float32
+        stride_qb, stride_qh,
+        stride_kn, stride_kh,
+        stride_vn, stride_vh,
+        stride_mab, stride_mah, stride_mak,
+        stride_mmb, stride_mmh,
+        GQA_GROUP: tl.constexpr,
+        TOPK: tl.constexpr,
+        D_HEAD: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        CHUNK_N: tl.constexpr,
+        KV_IS_U8: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_hq = tl.program_id(1)
+        pid_k = tl.program_id(2)
+        pid_hkv = pid_hq // GQA_GROUP
+
+        d_offs = tl.arange(0, D_HEAD)
+        k_start = pid_k * CHUNK_N
+        if k_start >= TOPK:
+            tl.store(Mid_m_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + pid_k, -1e30)
+            tl.store(Mid_l_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + pid_k, 0.0)
+            tl.store(Mid_acc_ptr + pid_b * stride_mab + pid_hq * stride_mah + pid_k * stride_mak + d_offs, 0.0)
+            return
+
+        start_slot = tl.load(Starts_ptr + pid_b)
+        q = tl.load(Q_ptr + pid_b * stride_qb + pid_hq * stride_qh + d_offs).to(tl.float32)
+        scale = 1.0 / tl.sqrt(tl.cast(D_HEAD, tl.float32))
+        k_end = tl.minimum(TOPK, k_start + CHUNK_N)
+
+        m_i = -1e30
+        l_i = 0.0
+        acc = tl.zeros([D_HEAD], dtype=tl.float32)
+
+        n_offs = tl.arange(0, BLOCK_N)
+        for n0 in range(0, CHUNK_N, BLOCK_N):
+            cur_n = k_start + n0 + n_offs
+            mask_n = cur_n < k_end
+            slots = start_slot + cur_n
+            k_ptrs = K_ptr + slots[:, None] * stride_kn + pid_hkv * stride_kh + d_offs[None, :]
+            v_ptrs = V_ptr + slots[:, None] * stride_vn + pid_hkv * stride_vh + d_offs[None, :]
+            k_raw = tl.load(k_ptrs, mask=mask_n[:, None], other=0)
+            v_raw = tl.load(v_ptrs, mask=mask_n[:, None], other=0)
+            if KV_IS_U8:
+                k = k_raw.to(tl.int8).to(tl.float32) * 0.015625
+                v = v_raw.to(tl.int8).to(tl.float32) * 0.015625
+            else:
+                k = k_raw.to(tl.float32)
+                v = v_raw.to(tl.float32)
+            scores = tl.sum(k * q[None, :], axis=1) * scale
+            scores = tl.where(mask_n, scores, -1e30)
+            m_ij = tl.max(scores, axis=0)
+            m_new = tl.maximum(m_i, m_ij)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(mask_n, tl.exp(scores - m_new), 0.0)
+            acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
+            l_i = l_i * alpha + tl.sum(p, axis=0)
+            m_i = m_new
+
+        tl.store(Mid_m_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + pid_k, m_i)
+        tl.store(Mid_l_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + pid_k, l_i)
+        tl.store(Mid_acc_ptr + pid_b * stride_mab + pid_hq * stride_mah + pid_k * stride_mak + d_offs, acc)
+
+    @triton.jit
+    def _triton_gqa_splitk_stage2_kernel(
+        Mid_acc_ptr,    # [B, H_Q, SPLIT_K, D_HEAD] float32
+        Mid_m_ptr,      # [B, H_Q, SPLIT_K] float32
+        Mid_l_ptr,      # [B, H_Q, SPLIT_K] float32
+        Out_ptr,        # [B, H_Q, D_HEAD] bf16
+        stride_mab, stride_mah, stride_mak,
+        stride_mmb, stride_mmh,
+        stride_ob, stride_oh,
+        D_HEAD: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+    ):
+        pid_b = tl.program_id(0)
+        pid_hq = tl.program_id(1)
+        k_offs = tl.arange(0, SPLIT_K)
+        m_k = tl.load(Mid_m_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + k_offs)
+        l_k = tl.load(Mid_l_ptr + pid_b * stride_mmb + pid_hq * stride_mmh + k_offs)
+        m_global = tl.max(m_k, axis=0)
+        scale_k = tl.exp(m_k - m_global)
+        l_global = tl.sum(scale_k * l_k, axis=0)
+
+        d_offs = tl.arange(0, D_HEAD)
+        acc_k = tl.load(
+            Mid_acc_ptr + pid_b * stride_mab + pid_hq * stride_mah + k_offs[:, None] * stride_mak + d_offs[None, :]
+        )
+        acc_global = tl.sum(acc_k * scale_k[:, None], axis=0)
+        out = acc_global / tl.maximum(l_global, 1e-12)
+        tl.store(Out_ptr + pid_b * stride_ob + pid_hq * stride_oh + d_offs, out.to(tl.bfloat16))
 
     @triton.jit
     def _triton_fused_gqa_decode_kernel(
@@ -625,19 +860,63 @@ class MultiArchAttentionRunner:
             "attn_kernel_backend": self.attn_kernel_backend,
         }
 
-    def _run_fused_mla_attn(self, layer_idx: int, q_c: torch.Tensor, seq_offset: int = 0) -> torch.Tensor:
-        assert self.mla_kv_cache is not None
-        b = q_c.shape[0]
-        num_slots = int(self.mla_kv_cache.shape[1])
-        topk = min(self.spec.indexer_topk, num_slots)
+    def _get_attn_static_scratch(
+        self, mb_id: int, b: int, seq_offset: int, num_slots: int, topk: int, split_k: int
+    ) -> dict[str, torch.Tensor]:
+        cache = getattr(self, "_attn_scratch_cache", None)
+        if cache is None:
+            cache = {}
+            setattr(self, "_attn_scratch_cache", cache)
         max_start = max(1, num_slots - topk)
         fixed_stride = max(1, max_start // 512)
-        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
+        key = (int(mb_id), int(b), int(seq_offset), int(split_k))
+        entry = cache.get(key)
+        if entry is None:
+            starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
+            if self.spec.is_mla:
+                d_lat = self.spec.kv_lora_rank
+                entry = {
+                    "starts": starts,
+                    "out": torch.empty((b, 1, d_lat), dtype=torch.bfloat16, device=self.device),
+                    "mid_acc": torch.empty((b, split_k, d_lat), dtype=torch.float32, device=self.device),
+                    "mid_m": torch.empty((b, split_k), dtype=torch.float32, device=self.device),
+                    "mid_l": torch.empty((b, split_k), dtype=torch.float32, device=self.device),
+                }
+            else:
+                d_head = self.spec.head_dim
+                entry = {
+                    "starts": starts,
+                    "out": torch.empty((b, self.heads_local, d_head), dtype=torch.bfloat16, device=self.device),
+                    "mid_acc": torch.empty((b, self.heads_local, split_k, d_head), dtype=torch.float32, device=self.device),
+                    "mid_m": torch.empty((b, self.heads_local, split_k), dtype=torch.float32, device=self.device),
+                    "mid_l": torch.empty((b, self.heads_local, split_k), dtype=torch.float32, device=self.device),
+                }
+            cache[key] = entry
+        return entry
+
+    def _run_fused_mla_attn(
+        self, layer_idx: int, q_c: torch.Tensor, seq_offset: int = 0, mb_id: int = 0
+    ) -> torch.Tensor:
+        assert self.mla_kv_cache is not None
+        b = int(q_c.shape[0])
+        num_slots = int(self.mla_kv_cache.shape[1])
+        topk = min(self.spec.indexer_topk, num_slots)
+        if b <= 64:
+            split_k = 16
+        elif b <= 256:
+            split_k = 8
+        else:
+            split_k = 4
+        if topk < split_k * 32:
+            split_k = 1
 
         d_lat = self.spec.kv_lora_rank
         scale = 1.0 / math.sqrt(d_lat)
 
         if not self.ablation.fused_attn:
+            max_start = max(1, num_slots - topk)
+            fixed_stride = max(1, max_start // 512)
+            starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
             # R3 Eager baseline path (2D advanced indexing copy -> 4.83% BW)
             # Uses identical int8 * 0.015625 decoding & 1/sqrt(d_lat) scaling as Triton kernel for Gate 0 parity
             offsets = starts.unsqueeze(1) + torch.arange(topk, device=self.device, dtype=torch.int64).unsqueeze(0)
@@ -659,13 +938,47 @@ class MultiArchAttentionRunner:
             return out
 
         if self.device.type == "cuda" and HAS_TRITON and torch.cuda.is_available():
-            # Zero-copy Triton Fused Paged Decode Attention directly from HBM KV
+            scratch = self._get_attn_static_scratch(mb_id, b, seq_offset, num_slots, topk, split_k)
+            starts = scratch["starts"]
+            out = scratch["out"]
             q_lat = q_c[:, :d_lat].contiguous().unsqueeze(1)  # [B, 1, 512]
-            out = torch.empty_like(q_lat)
             kv_layer = self.mla_kv_cache[layer_idx]
             idx_layer = self.indexer_k_cache[layer_idx] if self.indexer_k_cache is not None else kv_layer
             has_idx = self.indexer_k_cache is not None
             kv_is_u8 = kv_layer.dtype == torch.uint8
+            if split_k > 1 and kv_layer.stride(1) == 1 and q_lat.stride(2) == 1:
+                mid_acc = scratch["mid_acc"]
+                mid_m = scratch["mid_m"]
+                mid_l = scratch["mid_l"]
+                chunk_n = (topk + split_k - 1) // split_k
+                block_n = 32 if chunk_n <= 128 else 64
+                _triton_mla_splitk_stage1_kernel[(b, split_k)](
+                    q_lat, kv_layer, idx_layer, starts, mid_acc, mid_m, mid_l,
+                    q_lat.stride(0),
+                    kv_layer.stride(0),
+                    idx_layer.stride(0),
+                    mid_acc.stride(0), mid_acc.stride(1),
+                    mid_m.stride(0),
+                    TOPK=topk,
+                    D_LAT=d_lat,
+                    BLOCK_N=block_n,
+                    SPLIT_K=split_k,
+                    CHUNK_N=chunk_n,
+                    HAS_INDEXER=has_idx,
+                    KV_IS_U8=kv_is_u8,
+                    num_warps=4,
+                )
+                _triton_mla_splitk_stage2_kernel[(b, 1)](
+                    mid_acc, mid_m, mid_l, out,
+                    mid_acc.stride(0), mid_acc.stride(1),
+                    mid_m.stride(0),
+                    out.stride(0),
+                    D_LAT=d_lat,
+                    SPLIT_K=split_k,
+                    num_warps=4,
+                )
+                return out.squeeze(1)
+
             grid = (b, 1)
             _triton_fused_mla_decode_kernel[grid](
                 q_lat, kv_layer, idx_layer, starts, out,
@@ -683,6 +996,9 @@ class MultiArchAttentionRunner:
             return out.squeeze(1)
 
         # CPU / non-Triton zero-copy fallback matching Triton & Eager semantics exactly
+        max_start = max(1, num_slots - topk)
+        fixed_stride = max(1, max_start // 512)
+        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
         offsets = starts.unsqueeze(1) + torch.arange(topk, device=self.device, dtype=torch.int64).unsqueeze(0)
         kv_raw = self.mla_kv_cache[layer_idx][offsets][:, :, :d_lat]
         kv_lat = kv_raw.to(torch.int8).float() * 0.015625 if kv_raw.dtype == torch.uint8 else kv_raw.float()
@@ -691,23 +1007,60 @@ class MultiArchAttentionRunner:
         probs = F.softmax(scores, dim=-1)
         return torch.bmm(probs, kv_lat).squeeze(1).to(torch.bfloat16)
 
-    def _run_fused_gqa_attn(self, layer_idx: int, q: torch.Tensor, seq_offset: int = 0) -> torch.Tensor:
+    def _run_fused_gqa_attn(
+        self, layer_idx: int, q: torch.Tensor, seq_offset: int = 0, mb_id: int = 0
+    ) -> torch.Tensor:
         assert self.gqa_k_cache is not None and self.gqa_v_cache is not None
-        b = q.shape[0]
+        b = int(q.shape[0])
         full_layers = int(self.gqa_k_cache.shape[0])
         cache_l = layer_idx % full_layers
         num_slots = int(self.gqa_k_cache.shape[1])
         topk = min(self.spec.indexer_topk, num_slots)
-        max_start = max(1, num_slots - topk)
-        fixed_stride = max(1, max_start // 512)
-        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
+        split_k = 8 if b <= 128 else (4 if b <= 512 else 2)
+        if topk < split_k * 32:
+            split_k = 1
         q_heads = q.view(b, self.heads_local, self.spec.head_dim)
 
         if self.ablation.fused_attn and self.device.type == "cuda" and HAS_TRITON and torch.cuda.is_available():
-            out = torch.empty_like(q_heads)
+            scratch = self._get_attn_static_scratch(mb_id, b, seq_offset, num_slots, topk, split_k)
+            starts = scratch["starts"]
+            out = scratch["out"]
             k_l = self.gqa_k_cache[cache_l]
             v_l = self.gqa_v_cache[cache_l]
             gqa_group = max(1, self.heads_local // self.kv_heads_local)
+            if split_k > 1 and k_l.stride(2) == 1 and v_l.stride(2) == 1:
+                mid_acc = scratch["mid_acc"]
+                mid_m = scratch["mid_m"]
+                mid_l = scratch["mid_l"]
+                chunk_n = (topk + split_k - 1) // split_k
+                block_n = 32 if chunk_n <= 128 else 64
+                _triton_gqa_splitk_stage1_kernel[(b, self.heads_local, split_k)](
+                    q_heads, k_l, v_l, starts, mid_acc, mid_m, mid_l,
+                    q_heads.stride(0), q_heads.stride(1),
+                    k_l.stride(0), k_l.stride(1),
+                    v_l.stride(0), v_l.stride(1),
+                    mid_acc.stride(0), mid_acc.stride(1), mid_acc.stride(2),
+                    mid_m.stride(0), mid_m.stride(1),
+                    GQA_GROUP=gqa_group,
+                    TOPK=topk,
+                    D_HEAD=self.spec.head_dim,
+                    BLOCK_N=block_n,
+                    SPLIT_K=split_k,
+                    CHUNK_N=chunk_n,
+                    KV_IS_U8=(k_l.dtype == torch.uint8),
+                    num_warps=4,
+                )
+                _triton_gqa_splitk_stage2_kernel[(b, self.heads_local)](
+                    mid_acc, mid_m, mid_l, out,
+                    mid_acc.stride(0), mid_acc.stride(1), mid_acc.stride(2),
+                    mid_m.stride(0), mid_m.stride(1),
+                    out.stride(0), out.stride(1),
+                    D_HEAD=self.spec.head_dim,
+                    SPLIT_K=split_k,
+                    num_warps=4,
+                )
+                return out.reshape(b, -1)
+
             _triton_fused_gqa_decode_kernel[(b, self.heads_local)](
                 q_heads, k_l, v_l, starts, out,
                 q_heads.stride(0), q_heads.stride(1),
@@ -724,6 +1077,9 @@ class MultiArchAttentionRunner:
             return out.reshape(b, -1)
 
         # Portable GQA fallback matching Triton offsets & int8*0.015625 decoding exactly
+        max_start = max(1, num_slots - topk)
+        fixed_stride = max(1, max_start // 512)
+        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
         offsets = starts.unsqueeze(1) + torch.arange(topk, device=self.device, dtype=torch.int64).unsqueeze(0)
         k_raw = self.gqa_k_cache[cache_l][offsets]  # [B, topk, kvh, d]
         v_raw = self.gqa_v_cache[cache_l][offsets]
@@ -737,7 +1093,9 @@ class MultiArchAttentionRunner:
         out = torch.einsum("bhn,bnhd->bhd", probs, v_exp).to(torch.bfloat16)
         return out.reshape(b, -1)
 
-    def run_attention_only(self, layer_idx: int, x: torch.Tensor, seq_offset: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
+    def run_attention_only(
+        self, layer_idx: int, x: torch.Tensor, seq_offset: int = 0, mb_id: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         lw = self.layers[layer_idx]
         h_in = F.rms_norm(x, (self.spec.hidden_size,), lw.input_norm, self.spec.norm_eps)
 
@@ -746,7 +1104,7 @@ class MultiArchAttentionRunner:
             q_c = F.linear(h_in, lw.q_a_proj)
             _q = F.linear(q_c, lw.q_b_proj)
             kv_c = F.linear(h_in, lw.kv_a_proj)
-            ctx_lat = self._run_fused_mla_attn(layer_idx, q_c, seq_offset=seq_offset)
+            ctx_lat = self._run_fused_mla_attn(layer_idx, q_c, seq_offset=seq_offset, mb_id=mb_id)
             v_dim = self.heads_local * self.spec.v_head_dim
             v_in = ctx_lat.repeat(1, max(1, v_dim // self.spec.kv_lora_rank))[:, :v_dim]
             attn_out = F.linear(v_in + kv_c[:, :1].expand_as(v_in) * 0.0 + _q[:, :1].expand_as(v_in) * 0.0, lw.o_proj)
@@ -765,7 +1123,7 @@ class MultiArchAttentionRunner:
             q = F.linear(h_in, lw.q_proj)
             _k = F.linear(h_in, lw.k_proj)
             _v = F.linear(h_in, lw.v_proj)
-            ctx = self._run_fused_gqa_attn(layer_idx, q, seq_offset=seq_offset)
+            ctx = self._run_fused_gqa_attn(layer_idx, q, seq_offset=seq_offset, mb_id=mb_id)
             attn_out = F.linear(ctx + _k[:, :1].expand_as(ctx) * 0.0 + _v[:, :1].expand_as(ctx) * 0.0, lw.o_proj)
 
         res = x + attn_out
@@ -905,6 +1263,12 @@ class MultiArchFFNRunner:
         self.weight_load_s = time.perf_counter() - t0
         self._cutlass_ws13: Optional[torch.Tensor] = None
         self._cutlass_ws2: Optional[torch.Tensor] = None
+        self._cutlass_ws13_mb: dict[int, torch.Tensor] = {}
+        self._cutlass_ws2_mb: dict[int, torch.Tensor] = {}
+        self._f_out_rows_mb: dict[int, torch.Tensor] = {}
+        self._f_reduced_u_mb: dict[int, torch.Tensor] = {}
+        self._cutlass_supports_k_direct: bool = False
+        self.nvfp4_probe_report: dict[str, Any] = {}
         self._cutlass_expert_map = (
             torch.arange(self.num_local_experts + 1, dtype=torch.int32, device=self.device)
             if HAS_TORCH
@@ -912,6 +1276,11 @@ class MultiArchFFNRunner:
         )
         if self._cutlass_expert_map is not None:
             self._cutlass_expert_map[-1] = -1
+        self._sentinel_slot_t = (
+            torch.tensor(self.num_local_experts, dtype=torch.int32, device=self.device)
+            if HAS_TORCH
+            else None
+        )
         self._gpu_g2l_slot: Optional[torch.Tensor] = None
         self._f_recv_ring: Optional[torch.Tensor] = None
         self._f_send_ring: Optional[torch.Tensor] = None
@@ -920,6 +1289,14 @@ class MultiArchFFNRunner:
             for gid in range(self.start_eid, self.end_eid):
                 g2l[gid] = gid - self.start_eid
             self._gpu_g2l_slot = g2l
+        if (
+            HAS_TORCH
+            and use_real_glm53_nvfp4
+            and self.device.type == "cuda"
+            and torch.cuda.is_available()
+            and self.kernel_backend == "vllm_cutlass_nvfp4"
+        ):
+            self._probe_nvfp4_backends()
 
     def _init_arch_expert_weights(self, seed: int) -> None:
         dev_type = self.device.type if isinstance(self.device, torch.device) else str(self.device)
@@ -966,6 +1343,324 @@ class MultiArchFFNRunner:
         self.layer_weights = r3_f.layer_weights
         self.kernel_backend = r3_f.kernel_backend
         self.memory_report = r3_f.memory_report
+        if (
+            self.device.type == "cuda"
+            and self.nvfp4_kernel != "bf16_fallback"
+            and not str(self.kernel_backend).startswith("vllm_cutlass_nvfp4")
+        ):
+            raise RuntimeError(
+                f"Real GLM-5.3 FFN weights on CUDA require native vllm_cutlass_nvfp4 backend "
+                f"(got kernel_backend={self.kernel_backend!r}, nvfp4_kernel={self.nvfp4_kernel!r}); "
+                f"refusing silent dense/BF16 fallback."
+            )
+
+    def _probe_nvfp4_backends(self) -> None:
+        """
+        Probe & benchmark available NVFP4 MoE kernels (cutlass_direct_k8 vs cutlass_k1
+        and optional flashinfer/nvfp4_experts) on layer 0 with CUDAGraph capture & cos_sim >= 0.90.
+        """
+        if not self.moe_layers or not HAS_VLLM_CUTLASS_FP4 or self._cutlass_expert_map is None:
+            return
+        lw = self.layer_weights.get(self.moe_layers[0])
+        if lw is None or lw.cutlass_w13 is None:
+            return
+        h = self.spec.hidden_size
+        inter = self.spec.moe_intermediate_size
+        k_top = self.spec.top_k
+        e_loc = self.num_local_experts
+        probe: dict[str, Any] = {
+            "has_flashinfer": HAS_FLASHINFER,
+            "has_afd_nvfp4_experts": HAS_AFD_NVFP4_EXPERTS,
+        }
+        try:
+            u_test = 16
+            x = torch.randn((u_test, h), dtype=torch.bfloat16, device=self.device) * 0.1
+            ids_k8 = torch.full((u_test, k_top), e_loc, dtype=torch.int32, device=self.device)
+            w_k8 = torch.zeros((u_test, k_top), dtype=torch.float32, device=self.device)
+            ids_k8[:, 0] = torch.arange(u_test, dtype=torch.int32, device=self.device) % e_loc
+            w_k8[:, 0] = 1.0
+
+            # Reference K=1 output
+            out_k1 = torch.zeros((u_test, h), dtype=torch.bfloat16, device=self.device)
+            ws13_1 = torch.empty((u_test * k_top, max(2 * inter, h)), dtype=torch.bfloat16, device=self.device)
+            ws2_1 = torch.empty((u_test * k_top, inter), dtype=torch.bfloat16, device=self.device)
+            run_cutlass_moe_fp4(
+                output=out_k1, a=x, a1_gscale=lw.cutlass_a1_gscale,
+                w1_fp4=lw.cutlass_w13, w1_blockscale=lw.cutlass_w13_scale, w1_alphas=lw.cutlass_g1_alphas,
+                a2_gscale=lw.cutlass_a2_gscale, w2_fp4=lw.cutlass_w2, w2_blockscale=lw.cutlass_w2_scale,
+                w2_alphas=lw.cutlass_g2_alphas,
+                topk_weights=w_k8[:, :1].contiguous(), topk_ids=ids_k8[:, :1].contiguous(),
+                activation=MoEActivation.SILU,
+                workspace13=ws13_1[:u_test], workspace2=ws2_1[:u_test],
+                m=u_test, n=inter, k=h, e=e_loc, device=self.device,
+                apply_router_weight_on_input=False, expert_map=self._cutlass_expert_map,
+                activation_config=None,
+            )
+
+            # Test direct K=8 with sentinel mapping + CUDAGraph capture
+            out_k8 = torch.zeros((u_test, h), dtype=torch.bfloat16, device=self.device)
+            run_cutlass_moe_fp4(
+                output=out_k8, a=x, a1_gscale=lw.cutlass_a1_gscale,
+                w1_fp4=lw.cutlass_w13, w1_blockscale=lw.cutlass_w13_scale, w1_alphas=lw.cutlass_g1_alphas,
+                a2_gscale=lw.cutlass_a2_gscale, w2_fp4=lw.cutlass_w2, w2_blockscale=lw.cutlass_w2_scale,
+                w2_alphas=lw.cutlass_g2_alphas,
+                topk_weights=w_k8, topk_ids=ids_k8,
+                activation=MoEActivation.SILU,
+                workspace13=ws13_1, workspace2=ws2_1,
+                m=u_test, n=inter, k=h, e=e_loc, device=self.device,
+                apply_router_weight_on_input=False, expert_map=self._cutlass_expert_map,
+                activation_config=None,
+            )
+            torch.cuda.synchronize(self.device)
+            cos_k8 = float(
+                F.cosine_similarity(out_k8.float().reshape(1, -1), out_k1.float().reshape(1, -1)).item()
+            )
+            finite_k8 = bool((not torch.isnan(out_k8).any()) and (not torch.isinf(out_k8).any()))
+            probe["k8_cos_sim"] = round(cos_k8, 6)
+            probe["k8_finite"] = finite_k8
+
+            if finite_k8 and cos_k8 >= 0.99:
+                # Verify CUDAGraph capture of K=8 direct on explicit non-default stream
+                s_test = torch.cuda.Stream(device=self.device)
+                s_test.wait_stream(torch.cuda.current_stream(self.device))
+                g_test = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g_test, stream=s_test):
+                    out_k8.zero_()
+                    run_cutlass_moe_fp4(
+                        output=out_k8, a=x, a1_gscale=lw.cutlass_a1_gscale,
+                        w1_fp4=lw.cutlass_w13, w1_blockscale=lw.cutlass_w13_scale, w1_alphas=lw.cutlass_g1_alphas,
+                        a2_gscale=lw.cutlass_a2_gscale, w2_fp4=lw.cutlass_w2, w2_blockscale=lw.cutlass_w2_scale,
+                        w2_alphas=lw.cutlass_g2_alphas,
+                        topk_weights=w_k8, topk_ids=ids_k8,
+                        activation=MoEActivation.SILU,
+                        workspace13=ws13_1, workspace2=ws2_1,
+                        m=u_test, n=inter, k=h, e=e_loc, device=self.device,
+                        apply_router_weight_on_input=False, expert_map=self._cutlass_expert_map,
+                        activation_config=None,
+                    )
+                g_test.replay()
+                torch.cuda.synchronize(self.device)
+                del g_test
+                self._cutlass_supports_k_direct = True
+                self.kernel_backend = "vllm_cutlass_nvfp4_k8"
+                probe["selected_backend"] = self.kernel_backend
+        except Exception as exc:
+            probe["k8_error"] = repr(exc)
+            self._cutlass_supports_k_direct = False
+        self.nvfp4_probe_report = probe
+
+    def _compute_static_m_bucket(self, u_max: int) -> int:
+        k = self.spec.top_k
+        if u_max <= 64:
+            return max(1, u_max * k)
+        expected_local = u_max * max(1.5, (k / max(1, self.ep_size)) + 1.0)
+        m_est = int(math.ceil(expected_local * 1.45))
+        m_aligned = ((max(128, m_est) + 127) // 128) * 128
+        return min(u_max * k, m_aligned)
+
+    def _get_cutlass_ws(self, mb_id: int, num_rows: int, inter: int, h: int) -> tuple[torch.Tensor, torch.Tensor]:
+        ws13 = self._cutlass_ws13_mb.get(mb_id)
+        ws2 = self._cutlass_ws2_mb.get(mb_id)
+        w13_dim = max(2 * inter, h)
+        if ws13 is None or ws13.shape[0] < num_rows or ws13.shape[1] != w13_dim:
+            ws13 = torch.empty((num_rows, w13_dim), dtype=torch.bfloat16, device=self.device)
+            ws2 = torch.empty((num_rows, inter), dtype=torch.bfloat16, device=self.device)
+            self._cutlass_ws13_mb[mb_id] = ws13
+            self._cutlass_ws2_mb[mb_id] = ws2
+        assert ws13 is not None and ws2 is not None
+        return ws13[:num_rows], ws2[:num_rows]
+
+    def _get_out_rows_buf(self, mb_id: int, num_rows: int, h: int) -> torch.Tensor:
+        buf = self._f_out_rows_mb.get(mb_id)
+        if buf is None or buf.shape[0] < num_rows or buf.shape[1] != h:
+            buf = torch.zeros((num_rows, h), dtype=torch.bfloat16, device=self.device)
+            self._f_out_rows_mb[mb_id] = buf
+        return buf[:num_rows]
+
+    def _get_reduced_u_buf(self, mb_id: int, u_max: int, h: int) -> torch.Tensor:
+        buf = self._f_reduced_u_mb.get(mb_id)
+        if buf is None or buf.shape[0] < u_max or buf.shape[1] != h:
+            buf = torch.zeros((u_max, h), dtype=torch.bfloat16, device=self.device)
+            self._f_reduced_u_mb[mb_id] = buf
+        return buf[:u_max]
+
+    def _run_layer_static_body(
+        self,
+        lw: r3_bench.FFNLayerExpertWeights,
+        mb_id: int,
+        recv_ring: torch.Tensor,
+        send_ring: torch.Tensor,
+        pt_t: torch.Tensor,
+        u_max: int,
+        m_bucket: int,
+        wire_id: int,
+        *,
+        skip_nbytes_compute: bool = False,
+        ubufs: Optional[dict[str, Any]] = None,
+    ) -> tuple[Any, Any]:
+        """
+        Execute one MoE layer's static Unpack -> MoE -> PackCombine on F-side.
+        ZERO .item(), ZERO .tolist(), ZERO torch.nonzero(), ZERO dynamic allocations.
+        100% CUDAGraph / HIPGraph capturable.
+        """
+        assert self._gpu_g2l_slot is not None
+        h = self.spec.hidden_size
+        k = self.spec.top_k
+        inter = self.spec.moe_intermediate_size
+        num_a = int(pt_t.shape[0])
+        if ubufs is None:
+            ubufs = self._ensure_f_unpack_buffers(mb_id, num_a, u_max, m_bucket)
+
+        if self._cutlass_supports_k_direct and lw.cutlass_w13 is not None and self._cutlass_expert_map is not None:
+            unpacked_d = _xgk.xmesh_f_unpack_direct(
+                recv_ring,
+                pt_t,
+                self._gpu_g2l_slot,
+                mb_id=mb_id,
+                op_type=0,
+                hidden_size=h,
+                top_k=k,
+                num_local_experts=self.num_local_experts,
+                max_unique_tokens=u_max,
+                wire_dtype=wire_id,
+                out_unique_x=ubufs["scratch_unique_x"][:u_max],
+                out_unique_e=ubufs["scratch_unique_e"][:u_max],
+                out_unique_w=ubufs["scratch_unique_w"][:u_max],
+                out_peer_offsets=ubufs["out_peer_offsets"],
+                out_num_unique=ubufs["out_num_unique"],
+            )
+            reduced_u = self._get_reduced_u_buf(mb_id, u_max, h)
+            reduced_u.zero_()
+            ws13, ws2 = self._get_cutlass_ws(mb_id, u_max * k, inter, h)
+            run_cutlass_moe_fp4(
+                output=reduced_u,
+                a=unpacked_d["unique_x"],
+                a1_gscale=lw.cutlass_a1_gscale,
+                w1_fp4=lw.cutlass_w13,
+                w1_blockscale=lw.cutlass_w13_scale,
+                w1_alphas=lw.cutlass_g1_alphas,
+                a2_gscale=lw.cutlass_a2_gscale,
+                w2_fp4=lw.cutlass_w2,
+                w2_blockscale=lw.cutlass_w2_scale,
+                w2_alphas=lw.cutlass_g2_alphas,
+                topk_weights=unpacked_d["unique_w"],
+                topk_ids=unpacked_d["unique_e"],
+                activation=MoEActivation.SILU,
+                workspace13=ws13,
+                workspace2=ws2,
+                m=u_max,
+                n=inter,
+                k=h,
+                e=self.num_local_experts,
+                device=self.device,
+                apply_router_weight_on_input=False,
+                expert_map=self._cutlass_expert_map,
+                activation_config=None,
+            )
+            return _xgk.xmesh_f_pack_combine_direct(
+                reduced_u,
+                pt_t,
+                unpacked_d["peer_offsets"],
+                send_ring,
+                mb_id=mb_id,
+                wire_dtype=wire_id,
+                out_peer_nbytes=ubufs["out_peer_nbytes"],
+                skip_nbytes_compute=skip_nbytes_compute,
+            )
+
+        unpacked = _xgk.xmesh_f_unpack_permute(
+            recv_ring,
+            pt_t,
+            self._gpu_g2l_slot,
+            mb_id=mb_id,
+            op_type=0,
+            hidden_size=h,
+            top_k=k,
+            num_local_experts=self.num_local_experts,
+            max_expanded_rows=m_bucket,
+            wire_dtype=wire_id,
+            max_unique_tokens=u_max,
+            out_x_padded=ubufs["out_x_padded"][:m_bucket],
+            out_row_weights=ubufs["out_row_weights"][:m_bucket],
+            out_row_expert_slot=ubufs["out_row_expert_slot"][:m_bucket],
+            out_row_token_map=ubufs["out_row_token_map"][:m_bucket],
+            out_recv_count_psum=ubufs["out_recv_count_psum"],
+            out_peer_offsets=ubufs["out_peer_offsets"],
+            out_num_unique=ubufs["out_num_unique"],
+            scratch_unique_x=ubufs["scratch_unique_x"][:u_max],
+            scratch_unique_e=ubufs["scratch_unique_e"][:u_max],
+            scratch_unique_w=ubufs["scratch_unique_w"][:u_max],
+            scratch_expert_counts=ubufs["scratch_expert_counts"],
+            scratch_expert_offsets=ubufs["scratch_expert_offsets"],
+            scratch_expert_cursors=ubufs["scratch_expert_cursors"],
+        )
+        x_rows = unpacked["x_padded"]
+        row_slots = unpacked["row_expert_slot"]
+        row_w = unpacked["row_weights"]
+        row_tmap = unpacked["row_token_map"]
+        psum = unpacked["recv_count_psum"]
+        peer_offs = unpacked["peer_offsets"]
+
+        out_rows = self._get_out_rows_buf(mb_id, m_bucket, h)
+        out_rows.zero_()
+
+        if lw.cutlass_w13 is not None and self.kernel_backend.startswith("vllm_cutlass_nvfp4"):
+            ws13, ws2 = self._get_cutlass_ws(mb_id, m_bucket, inter, h)
+            assert self._sentinel_slot_t is not None
+            safe_cutlass_ids = torch.where(row_slots >= 0, row_slots, self._sentinel_slot_t)
+            run_cutlass_moe_fp4(
+                output=out_rows,
+                a=x_rows,
+                a1_gscale=lw.cutlass_a1_gscale,
+                w1_fp4=lw.cutlass_w13,
+                w1_blockscale=lw.cutlass_w13_scale,
+                w1_alphas=lw.cutlass_g1_alphas,
+                a2_gscale=lw.cutlass_a2_gscale,
+                w2_fp4=lw.cutlass_w2,
+                w2_blockscale=lw.cutlass_w2_scale,
+                w2_alphas=lw.cutlass_g2_alphas,
+                topk_weights=row_w.float().view(m_bucket, 1),
+                topk_ids=safe_cutlass_ids.to(torch.int32).view(m_bucket, 1),
+                activation=MoEActivation.SILU,
+                workspace13=ws13,
+                workspace2=ws2,
+                m=m_bucket,
+                n=inter,
+                k=h,
+                e=self.num_local_experts,
+                device=self.device,
+                apply_router_weight_on_input=False,
+                expert_map=self._cutlass_expert_map,
+                activation_config=None,
+            )
+        elif lw.w13_bf16 is not None and lw.w2_bf16 is not None:
+            static_grouped_swiglu_moe(
+                x_rows, row_slots, row_w, psum, lw.w13_bf16, lw.w2_bf16, out_rows=out_rows
+            )
+        else:
+            assert lw.gate_proj_nvfp4 is not None and lw.up_proj_nvfp4 is not None and lw.down_proj_nvfp4 is not None
+            w13_bf = torch.stack(
+                [torch.cat([g.to_bf16(), u.to_bf16()], dim=0) for g, u in zip(lw.gate_proj_nvfp4, lw.up_proj_nvfp4)],
+                dim=0,
+            )
+            w2_bf = torch.stack([d.to_bf16() for d in lw.down_proj_nvfp4], dim=0)
+            static_grouped_swiglu_moe(
+                x_rows, row_slots, row_w, psum, w13_bf, w2_bf, out_rows=out_rows
+            )
+
+        return _xgk.xmesh_f_pack_combine(
+            out_rows,
+            row_tmap,
+            row_slots,
+            pt_t,
+            peer_offs,
+            send_ring,
+            mb_id=mb_id,
+            max_unique_tokens=u_max,
+            wire_dtype=wire_id,
+            out_peer_nbytes=ubufs["out_peer_nbytes"],
+            out_reduced_unique=ubufs["out_reduced_unique"][:u_max],
+        )
 
     def _build_mem_report(self) -> None:
         nvfp4_total = sum(lw.nvfp4_bytes for lw in self.layer_weights.values())
@@ -1103,37 +1798,11 @@ class MultiArchFFNRunner:
                         recv_ring[0, mb_id, a, : row_u8.numel()].copy_(row_u8)
 
             assert self._gpu_g2l_slot is not None
-            m_max = max(1, total_u * self.spec.top_k)
             u_max = max(1, total_u)
-            ubufs = self._ensure_f_unpack_buffers(mb_id, num_a, u_max, m_max)
+            m_bucket = self._compute_static_m_bucket(u_max)
+            ubufs = self._ensure_f_unpack_buffers(mb_id, num_a, u_max, m_bucket)
             pt_t = ubufs["pt_t"]
             pt_t.copy_(torch.tensor(toks, dtype=torch.int32, device=pt_t.device))
-            unpacked = _xgk.xmesh_f_unpack_permute(
-                recv_ring,
-                pt_t,
-                self._gpu_g2l_slot,
-                mb_id=mb_id,
-                op_type=0,
-                hidden_size=h,
-                top_k=self.spec.top_k,
-                num_local_experts=self.num_local_experts,
-                max_expanded_rows=m_max,
-                wire_dtype=wire_id,
-                max_unique_tokens=u_max,
-                out_x_padded=ubufs["out_x_padded"][:m_max],
-                out_row_weights=ubufs["out_row_weights"][:m_max],
-                out_row_expert_slot=ubufs["out_row_expert_slot"][:m_max],
-                out_row_token_map=ubufs["out_row_token_map"][:m_max],
-                out_recv_count_psum=ubufs["out_recv_count_psum"],
-                out_peer_offsets=ubufs["out_peer_offsets"],
-                out_num_unique=ubufs["out_num_unique"],
-                scratch_unique_x=ubufs["scratch_unique_x"][:u_max],
-                scratch_unique_e=ubufs["scratch_unique_e"][:u_max],
-                scratch_unique_w=ubufs["scratch_unique_w"][:u_max],
-                scratch_expert_counts=ubufs["scratch_expert_counts"],
-                scratch_expert_offsets=ubufs["scratch_expert_offsets"],
-                scratch_expert_cursors=ubufs["scratch_expert_cursors"],
-            )
             if ev_u1 is not None:
                 ev_u1.record(torch.cuda.current_stream(self.device))
             f_unpack_ms = (time.perf_counter() - t_u0) * 1000.0
@@ -1142,102 +1811,18 @@ class MultiArchFFNRunner:
                 ev_m0.record(torch.cuda.current_stream(self.device))
             t_m0 = time.perf_counter()
 
-            x_rows = unpacked["x_padded"]
-            row_slots = unpacked["row_expert_slot"]
-            row_w = unpacked["row_weights"]
-            row_tmap = unpacked["row_token_map"]
-            psum = unpacked["recv_count_psum"]
-            peer_offs = unpacked["peer_offsets"]
-            active_rows = int(psum[-1].item()) if psum.numel() > 0 else int(x_rows.shape[0])
-            out_buf = getattr(self, "_f_out_rows_buf", None)
-            if out_buf is None or out_buf.shape[0] < int(x_rows.shape[0]) or out_buf.shape[1] != int(x_rows.shape[1]):
-                out_buf = torch.zeros_like(x_rows)
-                setattr(self, "_f_out_rows_buf", out_buf)
-            out_rows = out_buf[: int(x_rows.shape[0])]
-
-            if active_rows > 0:
-                out_act = out_rows[:active_rows]
-                out_act.zero_()
-                x_act = x_rows[:active_rows]
-                slots_act = row_slots[:active_rows]
-                w_act = row_w[:active_rows]
-                tmap_act = row_tmap[:active_rows]
-
-                if lw.cutlass_w13 is not None and self.kernel_backend == "vllm_cutlass_nvfp4":
-                    if self._cutlass_ws13 is None or self._cutlass_ws13.shape[0] < active_rows:
-                        self._cutlass_ws13 = torch.empty((active_rows, max(2 * inter, h)), dtype=torch.bfloat16, device=self.device)
-                        self._cutlass_ws2 = torch.empty((active_rows, inter), dtype=torch.bfloat16, device=self.device)
-                    safe_cutlass_ids = torch.where(
-                        slots_act >= 0, slots_act, torch.full_like(slots_act, self.num_local_experts)
-                    )
-                    run_cutlass_moe_fp4(
-                        output=out_act,
-                        a=x_act,
-                        a1_gscale=lw.cutlass_a1_gscale,
-                        w1_fp4=lw.cutlass_w13,
-                        w1_blockscale=lw.cutlass_w13_scale,
-                        w1_alphas=lw.cutlass_g1_alphas,
-                        a2_gscale=lw.cutlass_a2_gscale,
-                        w2_fp4=lw.cutlass_w2,
-                        w2_blockscale=lw.cutlass_w2_scale,
-                        w2_alphas=lw.cutlass_g2_alphas,
-                        topk_weights=w_act.float().view(active_rows, 1),
-                        topk_ids=safe_cutlass_ids.to(torch.int32).view(active_rows, 1),
-                        activation=MoEActivation.SILU,
-                        workspace13=self._cutlass_ws13[:active_rows],
-                        workspace2=self._cutlass_ws2[:active_rows],
-                        m=active_rows,
-                        n=inter,
-                        k=h,
-                        e=self.num_local_experts,
-                        device=self.device,
-                        apply_router_weight_on_input=False,
-                        expert_map=self._cutlass_expert_map,
-                        activation_config=None,
-                    )
-                elif lw.w13_bf16 is not None and lw.w2_bf16 is not None:
-                    static_grouped_swiglu_moe(
-                        x_act, slots_act, w_act, psum, lw.w13_bf16, lw.w2_bf16, out_rows=out_act
-                    )
-                else:
-                    assert lw.gate_proj_nvfp4 is not None and lw.up_proj_nvfp4 is not None and lw.down_proj_nvfp4 is not None
-                    w13_bf = torch.stack(
-                        [torch.cat([g.to_bf16(), u.to_bf16()], dim=0) for g, u in zip(lw.gate_proj_nvfp4, lw.up_proj_nvfp4)],
-                        dim=0,
-                    )
-                    w2_bf = torch.stack([d.to_bf16() for d in lw.down_proj_nvfp4], dim=0)
-                    static_grouped_swiglu_moe(
-                        x_act, slots_act, w_act, psum, w13_bf, w2_bf, out_rows=out_act
-                    )
-
-                _pt_out, _pnb_out = _xgk.xmesh_f_pack_combine(
-                    out_act,
-                    tmap_act,
-                    slots_act,
-                    pt_t,
-                    peer_offs,
-                    send_ring,
-                    mb_id=mb_id,
-                    max_unique_tokens=u_max,
-                    wire_dtype=wire_id,
-                    out_peer_nbytes=ubufs["out_peer_nbytes"],
-                    out_reduced_unique=ubufs["out_reduced_unique"][:u_max],
-                )
-            else:
-                out_rows.zero_()
-                _pt_out, _pnb_out = _xgk.xmesh_f_pack_combine(
-                    out_rows,
-                    row_tmap,
-                    row_slots,
-                    pt_t,
-                    peer_offs,
-                    send_ring,
-                    mb_id=mb_id,
-                    max_unique_tokens=u_max,
-                    wire_dtype=wire_id,
-                    out_peer_nbytes=ubufs["out_peer_nbytes"],
-                    out_reduced_unique=ubufs["out_reduced_unique"][:u_max],
-                )
+            _pt_out, _pnb_out = self._run_layer_static_body(
+                lw,
+                mb_id,
+                recv_ring,
+                send_ring,
+                pt_t,
+                u_max,
+                m_bucket,
+                wire_id,
+                skip_nbytes_compute=False,
+                ubufs=ubufs,
+            )
             self._last_combine_nbytes = _pnb_out
             comb_act_b = _xgk.get_wire_act_bytes_per_token(wire_id, h)
             per_peer: list[Optional[torch.Tensor]] = []
@@ -1308,7 +1893,7 @@ class MultiArchFFNRunner:
             ev_m0.record(torch.cuda.current_stream(self.device))
         t_m0 = time.perf_counter()
         num_rows = int(x_rows.shape[0])
-        if lw.cutlass_w13 is not None and self.kernel_backend == "vllm_cutlass_nvfp4" and num_rows > 0:
+        if lw.cutlass_w13 is not None and self.kernel_backend.startswith("vllm_cutlass_nvfp4") and num_rows > 0:
             if self._cutlass_ws13 is None or self._cutlass_ws13.shape[0] < num_rows:
                 self._cutlass_ws13 = torch.empty((num_rows, max(2 * inter, h)), dtype=torch.bfloat16, device=self.device)
                 self._cutlass_ws2 = torch.empty((num_rows, inter), dtype=torch.bfloat16, device=self.device)
@@ -2160,6 +2745,909 @@ def run_step_f_v2(
     }
 
 
+# ---------------------------------------------------------------------------
+# v3 Full-Step Single CUDA/HIP Graph Pipeline (75 Layers -> 1 Graph / mb)
+# ---------------------------------------------------------------------------
+def _release_single_graph_cache(runner: Any) -> None:
+    cache = getattr(runner, "_v3_single_graph_cache", None)
+    if cache is not None:
+        cache.clear()
+        setattr(runner, "_v3_single_graph_cache", None)
+    gc.collect()
+    if HAS_TORCH and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _is_gpu_mapped_proxy(proxy_handle: Optional[GraphProxyHandle]) -> bool:
+    return (
+        proxy_handle is not None
+        and hasattr(proxy_handle, "arrays")
+        and getattr(proxy_handle.arrays, "send_doorbells_gpu_ptr", 0) != 0
+        and getattr(proxy_handle.arrays, "recv_flags_gpu_ptr", 0) != 0
+    )
+
+
+def _get_dummy_mapped_proxy_for_jit(holder: Any, num_peers: int, device: torch.device) -> Optional[Any]:
+    """Create/reuse a 1-slot dummy mapped-host doorbell/ready object to JIT Triton kernels before Graph capture."""
+    dummy = getattr(holder, "_v3_dummy_jit_proxy", None)
+    if dummy is not None:
+        return dummy
+    try:
+        from xmesh_py import MappedHostDoorbellArrays
+
+        arrays = MappedHostDoorbellArrays(1, lib=None, register_gpu_mapped=True, slots_per_mb=1)
+        if arrays.send_doorbells_gpu_ptr == 0 or arrays.recv_flags_gpu_ptr == 0:
+            arrays.close()
+            return None
+        # Mark both DISPATCH(0) and COMBINE(1) ready_seq = 1 so wait_ready exits in 1 check
+        arrays.recv_flags[0].ready_seq = 1
+        arrays.recv_flags[1].ready_seq = 1
+
+        class _DummyProxy:
+            pass
+
+        dummy = _DummyProxy()
+        dummy.arrays = arrays  # type: ignore[attr-defined]
+        dummy.seq0 = torch.zeros((1,), dtype=torch.int32, device=device)  # type: ignore[attr-defined]
+        dummy.exp0 = torch.ones((1,), dtype=torch.int32, device=device)  # type: ignore[attr-defined]
+        dummy.pt = torch.zeros((num_peers,), dtype=torch.int32, device=device)  # type: ignore[attr-defined]
+        dummy.pnb = torch.zeros((num_peers,), dtype=torch.int64, device=device)  # type: ignore[attr-defined]
+        dummy.err = torch.zeros((1,), dtype=torch.int32, device=device)  # type: ignore[attr-defined]
+        dummy.ml = torch.zeros((1,), dtype=torch.int32, device=device)  # type: ignore[attr-defined]
+        setattr(holder, "_v3_dummy_jit_proxy", dummy)
+        return dummy
+    except Exception:
+        return None
+
+
+def _get_or_capture_a_single_graph(
+    comm: XMeshCommunicator,
+    runner: MultiArchAttentionRunner,
+    expert_to_f_rank: torch.Tensor,
+    num_f: int,
+    batch_tokens: int,
+    num_stages: int,
+    ablation: AblationFlags,
+    proxy_handle: GraphProxyHandle,
+) -> dict[str, Any]:
+    """
+    Capture the entire 78-layer (Dense + 75 MoE) A-side step into 1 single CUDA/HIP Graph
+    per microbatch (max 2 Graphs total globally), eliminating ROCm >700-graph hangs.
+    """
+    cache = getattr(runner, "_v3_single_graph_cache", None)
+    key = (int(batch_tokens), int(num_stages), bool(ablation.fp8_wire), int(num_f))
+    if cache is not None and cache.get("key") == key:
+        return cache
+
+    _release_single_graph_cache(runner)
+
+    spec = runner.spec
+    num_layers = runner.num_layers
+    moe_set = set(spec.moe_layer_indices)
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    disp_stride = _xgk.get_wire_token_stride(wire_id, spec.hidden_size, spec.meta_ints_per_token)
+    mb_sizes = [batch_tokens // num_stages + (1 if i < batch_tokens % num_stages else 0) for i in range(num_stages)]
+    mb_offsets: list[int] = []
+    off = 0
+    for sz in mb_sizes:
+        mb_offsets.append(off)
+        off += sz
+
+    def _sp_bounds(n: int) -> tuple[int, int]:
+        if runner.tp_size <= 1:
+            return 0, n
+        sp_len = (n + runner.tp_size - 1) // runner.tp_size
+        s0 = min(n, runner.tp_rank * sp_len)
+        s1 = min(n, s0 + sp_len)
+        return s0, s1
+
+    send_ring, recv_ring, _is_gd = _get_a_ib_rings(
+        comm, runner, num_f, spec.hidden_size, spec.meta_ints_per_token, max(1, max(mb_sizes)), num_stages
+    )
+    e2f_dev = expert_to_f_rank.to(runner.device, dtype=torch.int32).contiguous()
+
+    static_x_in: list[torch.Tensor] = []
+    static_x_cur: list[torch.Tensor] = []
+    pt_send: list[torch.Tensor] = []
+    pnb_send: list[torch.Tensor] = []
+    t2p_list: list[torch.Tensor] = []
+    pt_recv: list[torch.Tensor] = []
+    err_t: list[torch.Tensor] = []
+    ml_t: list[torch.Tensor] = []
+    send_seq_t: list[dict[int, torch.Tensor]] = []
+    recv_exp_t: list[dict[int, torch.Tensor]] = []
+    sp_bounds: list[tuple[int, int]] = []
+
+    for mb in range(num_stages):
+        sz = mb_sizes[mb]
+        s0, s1 = _sp_bounds(sz)
+        sp_len = max(0, s1 - s0)
+        sp_bounds.append((s0, s1))
+        static_x_in.append(torch.zeros((sz, spec.hidden_size), dtype=torch.bfloat16, device=runner.device))
+        static_x_cur.append(torch.zeros((sz, spec.hidden_size), dtype=torch.bfloat16, device=runner.device))
+        pt_send.append(torch.zeros((num_f,), dtype=torch.int32, device=runner.device))
+        pnb_send.append(torch.zeros((num_f,), dtype=torch.int64, device=runner.device))
+        t2p_list.append(torch.full((sp_len, num_f), -1, dtype=torch.int32, device=runner.device))
+        pt_recv.append(torch.zeros((num_f,), dtype=torch.int32, device=runner.device))
+        err_t.append(torch.zeros((1,), dtype=torch.int32, device=runner.device))
+        ml_t.append(torch.zeros((1,), dtype=torch.int32, device=runner.device))
+        s_map: dict[int, torch.Tensor] = {}
+        r_map: dict[int, torch.Tensor] = {}
+        for l_idx in range(num_layers):
+            if l_idx in moe_set:
+                sd_slot = proxy_handle.arrays.slot_index(0, mb, l_idx)
+                rf_slot = proxy_handle.arrays.slot_index(1, mb, l_idx)
+                cur_go = int(proxy_handle.arrays.send_doorbells[sd_slot].go_seq)
+                cur_rf = int(proxy_handle.arrays.recv_flags[rf_slot].ready_seq)
+                s_map[l_idx] = torch.tensor([cur_go], dtype=torch.int32, device=runner.device)
+                r_map[l_idx] = torch.tensor([cur_rf + 1], dtype=torch.int32, device=runner.device)
+        send_seq_t.append(s_map)
+        recv_exp_t.append(r_map)
+
+    use_gpu_graph = (
+        runner.device.type == "cuda"
+        and torch.cuda.is_available()
+        and _is_gpu_mapped_proxy(proxy_handle)
+        and bool(_is_gd)
+    )
+    streams: list[Any] = []
+    graphs: list[Any] = []
+
+    if use_gpu_graph:
+        _xgk.xmesh_prewarm_proxy_slot_tensors(proxy_handle, runner.device)
+        dummy = _get_dummy_mapped_proxy_for_jit(runner, num_f, runner.device)
+        if dummy is not None:
+            _xgk.xmesh_prewarm_proxy_slot_tensors(dummy, runner.device)
+        for mb in range(num_stages):
+            st = torch.cuda.Stream(device=runner.device)
+            streams.append(st)
+            s0, s1 = sp_bounds[mb]
+            sp_len = max(0, s1 - s0)
+            st.wait_stream(torch.cuda.current_stream(runner.device))
+            with torch.cuda.stream(st):
+                # Warmup compute + pack/scatter + dummy doorbell/wait JIT BEFORE graph capture
+                static_x_cur[mb].copy_(static_x_in[mb])
+                for l_idx in range(min(num_layers, 8)):
+                    res_w, hp_w = runner.run_attention_only(l_idx, static_x_cur[mb], seq_offset=mb_offsets[mb], mb_id=mb)
+                    mlp_w, ids_w, w_w, _ = runner.run_shared_and_gate(l_idx, res_w, hp_w)
+                    if l_idx in moe_set and sp_len > 0 and ids_w is not None and w_w is not None:
+                        _xgk.xmesh_a_pack_dispatch(
+                            hp_w[s0:s1], ids_w[s0:s1], w_w[s0:s1], e2f_dev, send_ring,
+                            mb_id=mb, wire_dtype=wire_id,
+                            out_peer_tokens=pt_send[mb], out_peer_nbytes=pnb_send[mb],
+                            out_tok_to_peer_pos=t2p_list[mb],
+                            skip_zero_peer_tokens=True, skip_nbytes_compute=True,
+                        )
+                        _xgk.xmesh_a_combine_scatter_add(
+                            recv_ring, pt_recv[mb], t2p_list[mb], static_x_cur[mb][s0:s1],
+                            mb_id=mb, op_type=1, wire_dtype=wire_id, zero_init=False,
+                        )
+                if dummy is not None and mb == 0:
+                    _xgk.xmesh_gpu_ring_doorbell(
+                        dummy, 0, 0, 0, dummy.pt, dummy.pnb,
+                        wire_dtype=wire_id, seq_counter=dummy.seq0,
+                        tok_wire_stride=disp_stride, zero_peer_tokens_after_read=True,
+                    )
+                    _xgk.xmesh_gpu_wait_ready(
+                        dummy, 1, 0, layer_id=0, expected_seq=dummy.exp0.clone(),
+                        out_peer_tokens=dummy.pt, out_error_code=dummy.err, out_matched_layer=dummy.ml,
+                    )
+                pt_send[mb].zero_()
+                pt_recv[mb].zero_()
+                err_t[mb].zero_()
+            torch.cuda.current_stream(runner.device).wait_stream(st)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=st):
+                static_x_cur[mb].copy_(static_x_in[mb])
+                for l_idx in range(num_layers):
+                    res, h_post = runner.run_attention_only(
+                        l_idx, static_x_cur[mb], seq_offset=mb_offsets[mb], mb_id=mb
+                    )
+                    mlp_or_shared, topk_ids, topk_w, res_out = runner.run_shared_and_gate(l_idx, res, h_post)
+                    if l_idx not in moe_set:
+                        static_x_cur[mb].copy_(mlp_or_shared)
+                    else:
+                        assert topk_ids is not None and topk_w is not None and res_out is not None
+                        torch.add(res_out, mlp_or_shared, out=static_x_cur[mb])
+                        if sp_len > 0:
+                            _xgk.xmesh_a_pack_dispatch(
+                                h_post[s0:s1],
+                                topk_ids[s0:s1],
+                                topk_w[s0:s1],
+                                e2f_dev,
+                                send_ring,
+                                mb_id=mb,
+                                wire_dtype=wire_id,
+                                out_peer_tokens=pt_send[mb],
+                                out_peer_nbytes=pnb_send[mb],
+                                out_tok_to_peer_pos=t2p_list[mb],
+                                skip_zero_peer_tokens=True,
+                                skip_nbytes_compute=True,
+                            )
+                        _xgk.xmesh_gpu_ring_doorbell(
+                            proxy_handle,
+                            0,
+                            mb,
+                            l_idx,
+                            pt_send[mb],
+                            pnb_send[mb],
+                            wire_dtype=wire_id,
+                            seq_counter=send_seq_t[mb][l_idx],
+                            tok_wire_stride=disp_stride,
+                            zero_peer_tokens_after_read=True,
+                        )
+                        _xgk.xmesh_gpu_wait_ready(
+                            proxy_handle,
+                            1,
+                            mb,
+                            layer_id=l_idx,
+                            expected_seq=recv_exp_t[mb][l_idx],
+                            out_peer_tokens=pt_recv[mb],
+                            out_error_code=err_t[mb],
+                            out_matched_layer=ml_t[mb],
+                        )
+                        if sp_len > 0:
+                            _xgk.xmesh_a_combine_scatter_add(
+                                recv_ring,
+                                pt_recv[mb],
+                                t2p_list[mb],
+                                static_x_cur[mb][s0:s1],
+                                mb_id=mb,
+                                op_type=1,
+                                wire_dtype=wire_id,
+                                zero_init=False,
+                            )
+            graphs.append(g)
+        torch.cuda.synchronize(runner.device)
+
+    entry = {
+        "key": key,
+        "use_gpu_graph": use_gpu_graph,
+        "mb_sizes": mb_sizes,
+        "mb_offsets": mb_offsets,
+        "sp_bounds": sp_bounds,
+        "static_x_in": static_x_in,
+        "static_x_cur": static_x_cur,
+        "pt_send": pt_send,
+        "pnb_send": pnb_send,
+        "t2p_list": t2p_list,
+        "pt_recv": pt_recv,
+        "err_t": err_t,
+        "ml_t": ml_t,
+        "send_seq_t": send_seq_t,
+        "recv_exp_t": recv_exp_t,
+        "send_ring": send_ring,
+        "recv_ring": recv_ring,
+        "e2f_dev": e2f_dev,
+        "streams": streams,
+        "graphs": graphs,
+    }
+    setattr(runner, "_v3_single_graph_cache", entry)
+    return entry
+
+
+def run_step_a_v3_single_graph(
+    comm: XMeshCommunicator,
+    runner: MultiArchAttentionRunner,
+    expert_to_f_rank: torch.Tensor,
+    num_f: int,
+    batch_tokens: int,
+    num_stages: int,
+    ablation: AblationFlags,
+    proxy_handle: GraphProxyHandle,
+    seed: int = 1234,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """
+    Execute 1 full 78-layer A-side Decode step via 1 single CUDA/HIP Graph per microbatch.
+    Zero Python layer loop overhead, zero .item(), zero per-layer cuda.synchronize().
+    """
+    spec = runner.spec
+    num_layers = runner.num_layers
+    moe_set = set(spec.moe_layer_indices)
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    disp_stride = _xgk.get_wire_token_stride(wire_id, spec.hidden_size, spec.meta_ints_per_token)
+
+    x_cache = getattr(runner, "_x_input_cache", None)
+    if x_cache is None:
+        x_cache = {}
+        setattr(runner, "_x_input_cache", x_cache)
+    cache_key = (int(batch_tokens), int(seed))
+    x_full = x_cache.get(cache_key)
+    if x_full is None:
+        g_cpu = torch.Generator(device="cpu").manual_seed(seed)
+        x_full = (torch.randn((batch_tokens, spec.hidden_size), generator=g_cpu) * 0.1).to(
+            device=runner.device, dtype=torch.bfloat16
+        )
+        x_cache[cache_key] = x_full
+
+    entry = _get_or_capture_a_single_graph(
+        comm, runner, expert_to_f_rank, num_f, batch_tokens, num_stages, ablation, proxy_handle
+    )
+    mb_sizes = entry["mb_sizes"]
+    mb_offsets = entry["mb_offsets"]
+    static_x_in = entry["static_x_in"]
+    static_x_cur = entry["static_x_cur"]
+    err_t = entry["err_t"]
+
+    for mb in range(num_stages):
+        static_x_in[mb].copy_(x_full[mb_offsets[mb] : mb_offsets[mb] + mb_sizes[mb]])
+
+    use_gpu = runner.device.type == "cuda" and torch.cuda.is_available()
+    if use_gpu:
+        torch.cuda.synchronize(runner.device)
+    t0 = time.perf_counter()
+
+    if entry["use_gpu_graph"]:
+        streams = entry["streams"]
+        graphs = entry["graphs"]
+        for mb in range(num_stages):
+            with torch.cuda.stream(streams[mb]):
+                graphs[mb].replay()
+        for mb in range(num_stages):
+            torch.cuda.current_stream(runner.device).wait_stream(streams[mb])
+        torch.cuda.synchronize(runner.device)
+        for mb in range(num_stages):
+            err_code = int(err_t[mb].item())
+            if err_code != 0:
+                raise XMeshWatchdogError(err_code)
+    else:
+        # CPU / mock fallback sharing exact static single-step semantics
+        sp_bounds = entry["sp_bounds"]
+        pt_send = entry["pt_send"]
+        pnb_send = entry["pnb_send"]
+        t2p_list = entry["t2p_list"]
+        pt_recv = entry["pt_recv"]
+        ml_t = entry["ml_t"]
+        send_ring = entry["send_ring"]
+        recv_ring = entry["recv_ring"]
+        e2f_dev = entry["e2f_dev"]
+        for mb in range(num_stages):
+            static_x_cur[mb].copy_(static_x_in[mb])
+        for l_idx in range(num_layers):
+            for mb in range(num_stages):
+                s0, s1 = sp_bounds[mb]
+                sp_len = max(0, s1 - s0)
+                res, h_post = runner.run_attention_only(
+                    l_idx, static_x_cur[mb], seq_offset=mb_offsets[mb], mb_id=mb
+                )
+                mlp_or_shared, topk_ids, topk_w, res_out = runner.run_shared_and_gate(l_idx, res, h_post)
+                if l_idx not in moe_set:
+                    static_x_cur[mb].copy_(mlp_or_shared)
+                else:
+                    assert topk_ids is not None and topk_w is not None and res_out is not None
+                    torch.add(res_out, mlp_or_shared, out=static_x_cur[mb])
+                    if sp_len > 0:
+                        _xgk.xmesh_a_pack_dispatch(
+                            h_post[s0:s1], topk_ids[s0:s1], topk_w[s0:s1], e2f_dev, send_ring,
+                            mb_id=mb, wire_dtype=wire_id,
+                            out_peer_tokens=pt_send[mb], out_peer_nbytes=pnb_send[mb],
+                            out_tok_to_peer_pos=t2p_list[mb],
+                            skip_zero_peer_tokens=True, skip_nbytes_compute=True,
+                        )
+                    _xgk.xmesh_gpu_ring_doorbell(
+                        proxy_handle, 0, mb, l_idx, pt_send[mb], pnb_send[mb],
+                        wire_dtype=wire_id, tok_wire_stride=disp_stride, zero_peer_tokens_after_read=True,
+                    )
+            if l_idx in moe_set:
+                for mb in range(num_stages):
+                    s0, s1 = sp_bounds[mb]
+                    sp_len = max(0, s1 - s0)
+                    _xgk.xmesh_gpu_wait_ready(
+                        proxy_handle, 1, mb, layer_id=l_idx,
+                        out_peer_tokens=pt_recv[mb], out_error_code=err_t[mb], out_matched_layer=ml_t[mb],
+                    )
+                    err_code = int(err_t[mb].item())
+                    if err_code != 0:
+                        raise XMeshWatchdogError(err_code)
+                    if sp_len > 0:
+                        _xgk.xmesh_a_combine_scatter_add(
+                            recv_ring, pt_recv[mb], t2p_list[mb], static_x_cur[mb][s0:s1],
+                            mb_id=mb, op_type=1, wire_dtype=wire_id, zero_init=False,
+                        )
+
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    return torch.cat(static_x_cur, dim=0), {
+        "total_step_ms": total_ms,
+        "a_attn_ms": 0.0,
+        "a_shared_gate_ms": 0.0,
+        "a_pack_ms": 0.0,
+        "a_wait_ms": 0.0,
+        "a_scatter_ms": 0.0,
+    }
+
+
+def _calibrate_a_single_graph_breakdown(
+    comm: XMeshCommunicator,
+    runner: MultiArchAttentionRunner,
+    expert_to_f_rank: torch.Tensor,
+    num_f: int,
+    batch_tokens: int,
+    num_stages: int,
+    ablation: AblationFlags,
+) -> dict[str, float]:
+    """Measure exact GPU hardware execution times of A-side phases via local Single-Graph Events."""
+    if runner.device.type != "cuda" or not torch.cuda.is_available():
+        return {"a_attn_ms": 0.0, "a_shared_gate_ms": 0.0, "a_pack_ms": 0.0, "a_scatter_ms": 0.0}
+    spec = runner.spec
+    num_layers = runner.num_layers
+    moe_set = set(spec.moe_layer_indices)
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    mb_sizes = [batch_tokens // num_stages + (1 if i < batch_tokens % num_stages else 0) for i in range(num_stages)]
+    mb_offsets = [sum(mb_sizes[:i]) for i in range(num_stages)]
+    send_ring, recv_ring, _ = _get_a_ib_rings(
+        comm, runner, num_f, spec.hidden_size, spec.meta_ints_per_token, max(1, max(mb_sizes)), num_stages
+    )
+    e2f_dev = expert_to_f_rank.to(runner.device, dtype=torch.int32).contiguous()
+
+    # Representative inputs for each microbatch
+    xs = [torch.randn((sz, spec.hidden_size), dtype=torch.bfloat16, device=runner.device) * 0.05 for sz in mb_sizes]
+    sp_bounds: list[tuple[int, int]] = []
+    for sz in mb_sizes:
+        if runner.tp_size <= 1:
+            sp_bounds.append((0, sz))
+        else:
+            sp_len = (sz + runner.tp_size - 1) // runner.tp_size
+            s0 = min(sz, runner.tp_rank * sp_len)
+            sp_bounds.append((s0, min(sz, s0 + sp_len)))
+
+    s_cal = torch.cuda.Stream(device=runner.device)
+    s_cal.wait_stream(torch.cuda.current_stream(runner.device))
+
+    def _time_fn(fn: Any, iters: int = 3) -> float:
+        with torch.cuda.stream(s_cal):
+            fn()
+        torch.cuda.current_stream(runner.device).wait_stream(s_cal)
+        torch.cuda.synchronize(runner.device)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(s_cal):
+            ev0.record(s_cal)
+            for _ in range(iters):
+                fn()
+            ev1.record(s_cal)
+        torch.cuda.current_stream(runner.device).wait_stream(s_cal)
+        torch.cuda.synchronize(runner.device)
+        return float(ev0.elapsed_time(ev1)) / float(iters)
+
+    # Run 1 layer sample x layer count or full 78-layer compute-only capture
+    r_sample = xs[0]
+    hp_sample = xs[0]
+    ids_sample = torch.zeros((mb_sizes[0], spec.top_k), dtype=torch.int32, device=runner.device)
+    w_sample = torch.full((mb_sizes[0], spec.top_k), 1.0 / spec.top_k, dtype=torch.float32, device=runner.device)
+    pt_dummy = torch.zeros((num_f,), dtype=torch.int32, device=runner.device)
+    pnb_dummy = torch.zeros((num_f,), dtype=torch.int64, device=runner.device)
+    t2p_dummy = [torch.full((max(0, s1 - s0), num_f), -1, dtype=torch.int32, device=runner.device) for s0, s1 in sp_bounds]
+
+    # Capture compute-only Graphs for Attn and Shared+Gate, plus Pack and Scatter
+    g_attn = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_attn, stream=s_cal):
+        for l_idx in range(num_layers):
+            for mb in range(num_stages):
+                r_sample, hp_sample = runner.run_attention_only(l_idx, xs[mb], seq_offset=mb_offsets[mb], mb_id=mb)
+    a_attn_ms = _time_fn(g_attn.replay)
+    del g_attn
+
+    g_sg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_sg, stream=s_cal):
+        for l_idx in range(num_layers):
+            for mb in range(num_stages):
+                runner.run_shared_and_gate(l_idx, xs[mb], xs[mb])
+    a_sg_ms = _time_fn(g_sg.replay)
+    del g_sg
+
+    g_pack = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_pack, stream=s_cal):
+        for l_idx in moe_set:
+            for mb in range(num_stages):
+                s0, s1 = sp_bounds[mb]
+                if s1 > s0:
+                    _xgk.xmesh_a_pack_dispatch(
+                        xs[mb][s0:s1], ids_sample[: s1 - s0], w_sample[: s1 - s0], e2f_dev, send_ring,
+                        mb_id=mb, wire_dtype=wire_id,
+                        out_peer_tokens=pt_dummy, out_peer_nbytes=pnb_dummy, out_tok_to_peer_pos=t2p_dummy[mb],
+                        skip_zero_peer_tokens=False, skip_nbytes_compute=True,
+                    )
+    a_pack_ms = _time_fn(g_pack.replay)
+    del g_pack
+
+    g_scat = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_scat, stream=s_cal):
+        for l_idx in moe_set:
+            for mb in range(num_stages):
+                s0, s1 = sp_bounds[mb]
+                if s1 > s0:
+                    _xgk.xmesh_a_combine_scatter_add(
+                        recv_ring, pt_dummy, t2p_dummy[mb], xs[mb][s0:s1],
+                        mb_id=mb, op_type=1, wire_dtype=wire_id, zero_init=False,
+                    )
+    a_scatter_ms = _time_fn(g_scat.replay)
+    del g_scat
+    gc.collect()
+    return {
+        "a_attn_ms": a_attn_ms,
+        "a_shared_gate_ms": a_sg_ms,
+        "a_pack_ms": a_pack_ms,
+        "a_scatter_ms": a_scatter_ms,
+    }
+
+
+def _compute_f_u_max(
+    num_a: int,
+    c_total: int,
+    num_stages: int,
+    attn_tp: Optional[int] = None,
+    dp_size: Optional[int] = None,
+) -> int:
+    """Upper bound on unique F-side tokens per microbatch across all A peers and DP groups."""
+    c_mb = max(1, (int(c_total) + max(1, int(num_stages)) - 1) // max(1, int(num_stages)))
+    if attn_tp is not None and dp_size is not None:
+        dp = max(1, int(dp_size))
+        tp = max(1, int(attn_tp))
+        b_dp = max(1, (int(c_total) + dp - 1) // dp)
+        c_mb_dp = max(1, (b_dp + max(1, int(num_stages)) - 1) // max(1, int(num_stages)))
+        max_sp_len = max(1, (c_mb_dp + tp - 1) // tp)
+        return max(c_mb, int(num_a) * max_sp_len)
+    return max(1, c_mb)
+
+
+def _get_or_capture_f_single_graph(
+    comm: XMeshCommunicator,
+    runner: MultiArchFFNRunner,
+    c_total: int,
+    num_stages: int,
+    ablation: AblationFlags,
+    proxy_handle: GraphProxyHandle,
+    *,
+    attn_tp: Optional[int] = None,
+    dp_size: Optional[int] = None,
+) -> dict[str, Any]:
+    """Capture all 75 MoE layers on F-side into 1 single CUDA Graph per microbatch."""
+    cache = getattr(runner, "_v3_single_graph_cache", None)
+    key = (int(c_total), int(num_stages), bool(ablation.fp8_wire), int(attn_tp or 0), int(dp_size or 0))
+    if cache is not None and cache.get("key") == key:
+        return cache
+
+    _release_single_graph_cache(runner)
+
+    spec = runner.spec
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    h = spec.hidden_size
+    act_b = _xgk.get_wire_act_bytes_per_token(wire_id, h)
+    meta_b = spec.meta_ints_per_token * 4
+    stride_b = act_b + meta_b
+    num_a = comm.num_peers
+
+    u_max = _compute_f_u_max(num_a, c_total, num_stages, attn_tp=attn_tp, dp_size=dp_size)
+    m_bucket = runner._compute_static_m_bucket(u_max)
+    slot_b = max(4096, ((u_max * stride_b + 4095) // 4096) * 4096)
+    f_recv_ring, f_send_ring, _is_gd = _get_f_ib_rings(comm, runner, num_a, slot_b, max_mb=max(4, num_stages))
+
+    ubufs_mb: list[dict[str, Any]] = []
+    pt_recv: list[torch.Tensor] = []
+    pnb_send: list[torch.Tensor] = []
+    err_t: list[torch.Tensor] = []
+    ml_t: list[torch.Tensor] = []
+    send_seq_t: list[dict[int, torch.Tensor]] = []
+    recv_exp_t: list[dict[int, torch.Tensor]] = []
+
+    for mb in range(num_stages):
+        ubufs = runner._ensure_f_unpack_buffers(mb, num_a, u_max, m_bucket)
+        ubufs_mb.append(ubufs)
+        pt_recv.append(ubufs["pt_t"])
+        pnb_send.append(ubufs["out_peer_nbytes"])
+        err_t.append(torch.zeros((1,), dtype=torch.int32, device=runner.device))
+        ml_t.append(torch.zeros((1,), dtype=torch.int32, device=runner.device))
+        s_map: dict[int, torch.Tensor] = {}
+        r_map: dict[int, torch.Tensor] = {}
+        for l_idx in runner.moe_layers:
+            rf_slot = proxy_handle.arrays.slot_index(0, mb, l_idx)
+            sd_slot = proxy_handle.arrays.slot_index(1, mb, l_idx)
+            cur_rf = int(proxy_handle.arrays.recv_flags[rf_slot].ready_seq)
+            cur_go = int(proxy_handle.arrays.send_doorbells[sd_slot].go_seq)
+            r_map[l_idx] = torch.tensor([cur_rf + 1], dtype=torch.int32, device=runner.device)
+            s_map[l_idx] = torch.tensor([cur_go], dtype=torch.int32, device=runner.device)
+        recv_exp_t.append(r_map)
+        send_seq_t.append(s_map)
+
+    use_gpu_graph = (
+        runner.device.type == "cuda"
+        and torch.cuda.is_available()
+        and _is_gpu_mapped_proxy(proxy_handle)
+        and bool(_is_gd)
+    )
+    streams: list[Any] = []
+    graphs: list[Any] = []
+
+    if use_gpu_graph:
+        _xgk.xmesh_prewarm_proxy_slot_tensors(proxy_handle, runner.device)
+        dummy = _get_dummy_mapped_proxy_for_jit(runner, num_a, runner.device)
+        if dummy is not None:
+            _xgk.xmesh_prewarm_proxy_slot_tensors(dummy, runner.device)
+        l0 = runner.moe_layers[0]
+        for mb in range(num_stages):
+            st = torch.cuda.Stream(device=runner.device)
+            streams.append(st)
+            st.wait_stream(torch.cuda.current_stream(runner.device))
+            with torch.cuda.stream(st):
+                pt_recv[mb].zero_()
+                runner._run_layer_static_body(
+                    runner.layer_weights[l0],
+                    mb,
+                    f_recv_ring,
+                    f_send_ring,
+                    pt_recv[mb],
+                    u_max,
+                    m_bucket,
+                    wire_id,
+                    skip_nbytes_compute=True,
+                    ubufs=ubufs_mb[mb],
+                )
+                if dummy is not None and mb == 0:
+                    _xgk.xmesh_gpu_wait_ready(
+                        dummy, 0, 0, layer_id=0, expected_seq=dummy.exp0.clone(),
+                        out_peer_tokens=dummy.pt, out_error_code=dummy.err, out_matched_layer=dummy.ml,
+                    )
+                    _xgk.xmesh_gpu_ring_doorbell(
+                        dummy, 1, 0, 0, dummy.pt, dummy.pnb,
+                        wire_dtype=wire_id, seq_counter=dummy.seq0,
+                        tok_wire_stride=act_b, zero_peer_tokens_after_read=False,
+                    )
+                pt_recv[mb].zero_()
+                err_t[mb].zero_()
+            torch.cuda.current_stream(runner.device).wait_stream(st)
+
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=st):
+                for l_idx in runner.moe_layers:
+                    _xgk.xmesh_gpu_wait_ready(
+                        proxy_handle,
+                        0,
+                        mb,
+                        layer_id=l_idx,
+                        expected_seq=recv_exp_t[mb][l_idx],
+                        out_peer_tokens=pt_recv[mb],
+                        out_error_code=err_t[mb],
+                        out_matched_layer=ml_t[mb],
+                    )
+                    runner._run_layer_static_body(
+                        runner.layer_weights[l_idx],
+                        mb,
+                        f_recv_ring,
+                        f_send_ring,
+                        pt_recv[mb],
+                        u_max,
+                        m_bucket,
+                        wire_id,
+                        skip_nbytes_compute=True,
+                        ubufs=ubufs_mb[mb],
+                    )
+                    _xgk.xmesh_gpu_ring_doorbell(
+                        proxy_handle,
+                        1,
+                        mb,
+                        l_idx,
+                        pt_recv[mb],
+                        pnb_send[mb],
+                        wire_dtype=wire_id,
+                        seq_counter=send_seq_t[mb][l_idx],
+                        tok_wire_stride=act_b,
+                        zero_peer_tokens_after_read=False,
+                    )
+            graphs.append(g)
+        torch.cuda.synchronize(runner.device)
+
+    entry = {
+        "key": key,
+        "use_gpu_graph": use_gpu_graph,
+        "u_max": u_max,
+        "m_bucket": m_bucket,
+        "act_b": act_b,
+        "ubufs_mb": ubufs_mb,
+        "pt_recv": pt_recv,
+        "pnb_send": pnb_send,
+        "err_t": err_t,
+        "ml_t": ml_t,
+        "send_seq_t": send_seq_t,
+        "recv_exp_t": recv_exp_t,
+        "f_recv_ring": f_recv_ring,
+        "f_send_ring": f_send_ring,
+        "streams": streams,
+        "graphs": graphs,
+    }
+    setattr(runner, "_v3_single_graph_cache", entry)
+    return entry
+
+
+def run_step_f_v3_single_graph(
+    comm: XMeshCommunicator,
+    runner: MultiArchFFNRunner,
+    c_total: int,
+    num_stages: int,
+    ablation: AblationFlags,
+    proxy_handle: GraphProxyHandle,
+    *,
+    attn_tp: Optional[int] = None,
+    dp_size: Optional[int] = None,
+) -> dict[str, float]:
+    """Execute 1 full 75-MoE-layer F-side Decode step via 1 single CUDA Graph per microbatch."""
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    entry = _get_or_capture_f_single_graph(
+        comm, runner, c_total, num_stages, ablation, proxy_handle, attn_tp=attn_tp, dp_size=dp_size
+    )
+    err_t = entry["err_t"]
+    use_gpu = runner.device.type == "cuda" and torch.cuda.is_available()
+    if use_gpu:
+        torch.cuda.synchronize(runner.device)
+    t0 = time.perf_counter()
+
+    if entry["use_gpu_graph"]:
+        streams = entry["streams"]
+        graphs = entry["graphs"]
+        for mb in range(num_stages):
+            with torch.cuda.stream(streams[mb]):
+                graphs[mb].replay()
+        for mb in range(num_stages):
+            torch.cuda.current_stream(runner.device).wait_stream(streams[mb])
+        torch.cuda.synchronize(runner.device)
+        for mb in range(num_stages):
+            err_code = int(err_t[mb].item())
+            if err_code != 0:
+                raise XMeshWatchdogError(err_code)
+    else:
+        pt_recv = entry["pt_recv"]
+        pnb_send = entry["pnb_send"]
+        ml_t = entry["ml_t"]
+        f_recv_ring = entry["f_recv_ring"]
+        f_send_ring = entry["f_send_ring"]
+        ubufs_mb = entry["ubufs_mb"]
+        u_max = entry["u_max"]
+        m_bucket = entry["m_bucket"]
+        act_b = entry["act_b"]
+        for l_idx in runner.moe_layers:
+            for mb in range(num_stages):
+                _xgk.xmesh_gpu_wait_ready(
+                    proxy_handle, 0, mb, layer_id=l_idx,
+                    out_peer_tokens=pt_recv[mb], out_error_code=err_t[mb], out_matched_layer=ml_t[mb],
+                )
+                err_code = int(err_t[mb].item())
+                if err_code != 0:
+                    raise XMeshWatchdogError(err_code)
+                runner._run_layer_static_body(
+                    runner.layer_weights[l_idx],
+                    mb,
+                    f_recv_ring,
+                    f_send_ring,
+                    pt_recv[mb],
+                    u_max,
+                    m_bucket,
+                    wire_id,
+                    skip_nbytes_compute=True,
+                    ubufs=ubufs_mb[mb],
+                )
+                _xgk.xmesh_gpu_ring_doorbell(
+                    proxy_handle, 1, mb, l_idx, pt_recv[mb], pnb_send[mb],
+                    wire_dtype=wire_id, tok_wire_stride=act_b, zero_peer_tokens_after_read=False,
+                )
+
+    total_f_ms = (time.perf_counter() - t0) * 1000.0
+    return {
+        "f_total_ms": total_f_ms,
+        "f_wait_ms": 0.0,
+        "f_unpack_ms": 0.0,
+        "f_moe_ms": 0.0,
+        "f_send_ms": 0.0,
+    }
+
+
+def _calibrate_f_single_graph_breakdown(
+    comm: XMeshCommunicator,
+    runner: MultiArchFFNRunner,
+    c_total: int,
+    num_stages: int,
+    ablation: AblationFlags,
+    *,
+    attn_tp: Optional[int] = None,
+    dp_size: Optional[int] = None,
+) -> dict[str, float]:
+    """Measure exact F-side unpack and MoE+pack hardware time via local Single-Graph Events."""
+    if runner.device.type != "cuda" or not torch.cuda.is_available():
+        return {"f_unpack_ms": 0.0, "f_moe_ms": 0.0}
+    spec = runner.spec
+    wire_id = WIRE_FP8_BLK128 if ablation.fp8_wire else WIRE_BF16
+    h = spec.hidden_size
+    act_b = _xgk.get_wire_act_bytes_per_token(wire_id, h)
+    meta_b = spec.meta_ints_per_token * 4
+    stride_b = act_b + meta_b
+    num_a = comm.num_peers
+    c_mb = max(1, (int(c_total) + num_stages - 1) // num_stages)
+    u_max = _compute_f_u_max(num_a, c_total, num_stages, attn_tp=attn_tp, dp_size=dp_size)
+    m_bucket = runner._compute_static_m_bucket(u_max)
+    slot_b = max(4096, ((u_max * stride_b + 4095) // 4096) * 4096)
+    f_recv_ring, f_send_ring, _ = _get_f_ib_rings(comm, runner, num_a, slot_b, max_mb=max(4, num_stages))
+
+    # Populate representative peer tokens (~expected unique tokens across A peers)
+    exp_u = max(1, int(round(c_mb * (1.0 - (1.0 - 1.0 / max(1, runner.ep_size)) ** spec.top_k))))
+    per_a = max(1, exp_u // max(1, num_a))
+    pt_cal = torch.full((num_a,), min(per_a, max(1, u_max // max(1, num_a))), dtype=torch.int32, device=runner.device)
+    ubufs = runner._ensure_f_unpack_buffers(0, num_a, u_max, m_bucket)
+
+    s_cal = torch.cuda.Stream(device=runner.device)
+    s_cal.wait_stream(torch.cuda.current_stream(runner.device))
+
+    def _time_fn(fn: Any, iters: int = 3) -> float:
+        with torch.cuda.stream(s_cal):
+            fn()
+        torch.cuda.current_stream(runner.device).wait_stream(s_cal)
+        torch.cuda.synchronize(runner.device)
+        ev0 = torch.cuda.Event(enable_timing=True)
+        ev1 = torch.cuda.Event(enable_timing=True)
+        with torch.cuda.stream(s_cal):
+            ev0.record(s_cal)
+            for _ in range(iters):
+                fn()
+            ev1.record(s_cal)
+        torch.cuda.current_stream(runner.device).wait_stream(s_cal)
+        torch.cuda.synchronize(runner.device)
+        return float(ev0.elapsed_time(ev1)) / float(iters)
+
+    assert runner._gpu_g2l_slot is not None
+    g_unpack = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_unpack, stream=s_cal):
+        for _l in runner.moe_layers:
+            for _mb in range(num_stages):
+                if runner._cutlass_supports_k_direct:
+                    _xgk.xmesh_f_unpack_direct(
+                        f_recv_ring, pt_cal, runner._gpu_g2l_slot,
+                        mb_id=0, op_type=0, hidden_size=h, top_k=spec.top_k,
+                        num_local_experts=runner.num_local_experts, max_unique_tokens=u_max,
+                        wire_dtype=wire_id,
+                        out_unique_x=ubufs["scratch_unique_x"][:u_max],
+                        out_unique_e=ubufs["scratch_unique_e"][:u_max],
+                        out_unique_w=ubufs["scratch_unique_w"][:u_max],
+                        out_peer_offsets=ubufs["out_peer_offsets"],
+                        out_num_unique=ubufs["out_num_unique"],
+                    )
+                else:
+                    _xgk.xmesh_f_unpack_permute(
+                        f_recv_ring, pt_cal, runner._gpu_g2l_slot,
+                        mb_id=0, op_type=0, hidden_size=h, top_k=spec.top_k,
+                        num_local_experts=runner.num_local_experts, max_expanded_rows=m_bucket,
+                        wire_dtype=wire_id, max_unique_tokens=u_max,
+                        out_x_padded=ubufs["out_x_padded"][:m_bucket],
+                        out_row_weights=ubufs["out_row_weights"][:m_bucket],
+                        out_row_expert_slot=ubufs["out_row_expert_slot"][:m_bucket],
+                        out_row_token_map=ubufs["out_row_token_map"][:m_bucket],
+                        out_recv_count_psum=ubufs["out_recv_count_psum"],
+                        out_peer_offsets=ubufs["out_peer_offsets"],
+                        out_num_unique=ubufs["out_num_unique"],
+                        scratch_unique_x=ubufs["scratch_unique_x"][:u_max],
+                        scratch_unique_e=ubufs["scratch_unique_e"][:u_max],
+                        scratch_unique_w=ubufs["scratch_unique_w"][:u_max],
+                        scratch_expert_counts=ubufs["scratch_expert_counts"],
+                        scratch_expert_offsets=ubufs["scratch_expert_offsets"],
+                        scratch_expert_cursors=ubufs["scratch_expert_cursors"],
+                    )
+    f_unpack_ms = _time_fn(g_unpack.replay)
+    del g_unpack
+
+    g_full = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_full, stream=s_cal):
+        for l_idx in runner.moe_layers:
+            for _mb in range(num_stages):
+                runner._run_layer_static_body(
+                    runner.layer_weights[l_idx], 0, f_recv_ring, f_send_ring, pt_cal,
+                    u_max, m_bucket, wire_id, skip_nbytes_compute=True, ubufs=ubufs,
+                )
+    f_full_ms = _time_fn(g_full.replay)
+    del g_full
+    gc.collect()
+    return {
+        "f_unpack_ms": f_unpack_ms,
+        "f_moe_ms": max(0.0, f_full_ms - f_unpack_ms),
+    }
+
+
 def _exchange_f0_timings_tcp(
     role: str,
     role_rank: int,
@@ -2336,7 +3824,7 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
         coord_port=args.coord_port,
         hidden_size=spec.hidden_size,
         meta_ints_per_token=spec.meta_ints_per_token,
-        max_tokens_per_peer=max(1024, args.max_batch),
+        max_tokens_per_peer=max(1024, args.max_batch, max(args.concurrencies) if args.concurrencies else 1024),
         max_microbatches=max(1, max(args.stages)),
         devices=args.devices,
         rail_affinity=args.rail_affinity,
@@ -2430,13 +3918,34 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
             )
             comm.barrier("gate0_done")
 
-            if args.backend == "ibverbs" and (args.enable_graph_proxy or args.fault_drill_mode == "live_watchdog"):
+            if args.backend == "ibverbs" and (
+                args.enable_graph_proxy or ablation.single_graph or args.fault_drill_mode == "live_watchdog"
+            ):
+                slots_per_mb = XMESH_DEFAULT_RING_SLOTS if ablation.single_graph else 1
                 proxy_handle = comm.start_graph_proxy(
                     watchdog_timeout_ms=args.watchdog_timeout_ms,
                     mock_loopback=False,
                     register_gpu_mapped=(device.type == "cuda"),
+                    slots_per_mb=slots_per_mb,
                 )
                 comm.barrier("proxy_ready")
+                if ablation.single_graph:
+                    comm.barrier("gate0_sg_start")
+                    _get_or_capture_a_single_graph(
+                        comm, runner, e2f, args.num_f, g0_batch, 1, ablation, proxy_handle=proxy_handle
+                    )
+                    comm.barrier("graph_ready_g0")
+                    sg_g0_out, sg_g0_timings = run_step_a_v3_single_graph(
+                        comm, runner, e2f, args.num_f, g0_batch, 1, ablation, proxy_handle=proxy_handle, seed=777
+                    )
+                    sg_g0_metrics = compute_gate0_metrics(sg_g0_out, g0_ref)
+                    gate0_report["single_graph_cos_sim"] = sg_g0_metrics["cos_sim"]
+                    gate0_report["single_graph_nan_count"] = sg_g0_metrics["nan_count"]
+                    gate0_report["single_graph_inf_count"] = sg_g0_metrics["inf_count"]
+                    gate0_report["single_graph_pass"] = sg_g0_metrics["gate0_pass"]
+                    gate0_report["single_graph_step_ms"] = round(sg_g0_timings["total_step_ms"], 3)
+                    _release_single_graph_cache(runner)
+                    comm.barrier("gate0_sg_done")
 
             sweep_results: list[dict[str, Any]] = []
             live_fault_event: Optional[dict[str, Any]] = None
@@ -2450,16 +3959,37 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                     for c_total in args.concurrencies:
                         comm.barrier(f"sweep_s{stages}_c{c_total}")
                         b_dp = max(1, (c_total + dp_size - 1) // dp_size)
-                        for _ in range(args.warmup_iters):
-                            run_step_a_v2(
+                        if ablation.single_graph and proxy_handle is not None:
+                            _get_or_capture_a_single_graph(
                                 comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
                             )
-                        step_samples: list[dict[str, float]] = []
-                        for _ in range(args.measure_iters):
-                            _, t_dict = run_step_a_v2(
-                                comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
+                            comm.barrier(f"graph_ready_s{stages}_c{c_total}")
+                            for _ in range(args.warmup_iters):
+                                run_step_a_v3_single_graph(
+                                    comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
+                                )
+                            step_samples = []
+                            for _ in range(args.measure_iters):
+                                _, t_dict = run_step_a_v3_single_graph(
+                                    comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
+                                )
+                                step_samples.append(t_dict)
+                            cal_a = _calibrate_a_single_graph_breakdown(
+                                comm, runner, e2f, args.num_f, b_dp, stages, ablation
                             )
-                            step_samples.append(t_dict)
+                            _release_single_graph_cache(runner)
+                        else:
+                            for _ in range(args.warmup_iters):
+                                run_step_a_v2(
+                                    comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
+                                )
+                            step_samples = []
+                            for _ in range(args.measure_iters):
+                                _, t_dict = run_step_a_v2(
+                                    comm, runner, e2f, args.num_f, b_dp, stages, ablation, proxy_handle=proxy_handle
+                                )
+                                step_samples.append(t_dict)
+                            cal_a = None
 
                         arr = np.array([s["total_step_ms"] for s in step_samples], dtype=np.float64)
                         p50 = float(np.percentile(arr, 50))
@@ -2468,11 +3998,18 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                         eff_tpot_ms = p95 / max(1.0, mtp_len)
                         out_tpm = c_total * (60000.0 / eff_tpot_ms)
 
-                        mean_attn = float(np.mean([s["a_attn_ms"] for s in step_samples]))
-                        mean_sg = float(np.mean([s["a_shared_gate_ms"] for s in step_samples]))
-                        mean_pack = float(np.mean([s["a_pack_ms"] for s in step_samples]))
-                        mean_wait = float(np.mean([s["a_wait_ms"] for s in step_samples]))
-                        mean_scat = float(np.mean([s["a_scatter_ms"] for s in step_samples]))
+                        if cal_a is not None:
+                            mean_attn = float(cal_a["a_attn_ms"])
+                            mean_sg = float(cal_a["a_shared_gate_ms"])
+                            mean_pack = float(cal_a["a_pack_ms"])
+                            mean_wait = 0.0
+                            mean_scat = float(cal_a["a_scatter_ms"])
+                        else:
+                            mean_attn = float(np.mean([s["a_attn_ms"] for s in step_samples]))
+                            mean_sg = float(np.mean([s["a_shared_gate_ms"] for s in step_samples]))
+                            mean_pack = float(np.mean([s["a_pack_ms"] for s in step_samples]))
+                            mean_wait = float(np.mean([s["a_wait_ms"] for s in step_samples]))
+                            mean_scat = float(np.mean([s["a_scatter_ms"] for s in step_samples]))
 
                         sweep_results.append(
                             {
@@ -2539,6 +4076,7 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
             disp_frac = disp_wire_b / total_wire_b
             comb_frac = comb_wire_b / total_wire_b
 
+            s1_ib_by_c: dict[int, float] = {}
             for row in sweep_results:
                 key = (int(row["stages"]), int(row["concurrency_total"]))
                 f_row = f0_map.get(key)
@@ -2546,22 +4084,47 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 if f_row is not None:
                     real_f_unpack = float(f_row["f_unpack_ms"])
                     real_f_moe = float(f_row["f_moe_ms"])
-                    exposed_ib = max(0.0, mean_wait - real_f_unpack - real_f_moe)
                 else:
                     real_f_unpack = 0.0
                     real_f_moe = 0.0
-                    exposed_ib = mean_wait
+
+                if ablation.single_graph:
+                    a_local = (
+                        float(row["a_attn_ms"])
+                        + float(row["a_shared_gate_ms"])
+                        + float(row["a_pack_ms"])
+                        + float(row["a_scatter_ms"])
+                    )
+                    f_local = real_f_unpack + real_f_moe
+                    if int(row["stages"]) == 1:
+                        exposed_ib = max(0.0, float(row["p50_step_ms"]) - a_local - f_local)
+                        s1_ib_by_c[int(row["concurrency_total"])] = exposed_ib
+                        overlap_saved = 0.0
+                    else:
+                        if int(row["concurrency_total"]) in s1_ib_by_c:
+                            exposed_ib = s1_ib_by_c[int(row["concurrency_total"])]
+                        elif f_row is not None:
+                            exposed_ib = max(0.0, float(f_row.get("p50_f_ms", 0.0)) - f_local)
+                        else:
+                            exposed_ib = 0.0
+                        sum_serial = a_local + f_local + exposed_ib
+                        overlap_saved = max(0.0, sum_serial - float(row["p50_step_ms"]))
+                else:
+                    if f_row is not None:
+                        exposed_ib = max(0.0, mean_wait - real_f_unpack - real_f_moe)
+                    else:
+                        exposed_ib = mean_wait
+                    sum_serial = (
+                        float(row["a_attn_ms"])
+                        + float(row["a_shared_gate_ms"])
+                        + float(row["a_pack_ms"])
+                        + mean_wait
+                        + float(row["a_scatter_ms"])
+                    )
+                    overlap_saved = max(0.0, sum_serial - float(row["p50_step_ms"]))
 
                 ib_disp_ms = round(exposed_ib * disp_frac, 3)
                 ib_comb_ms = round(exposed_ib * comb_frac, 3)
-                sum_serial = (
-                    float(row["a_attn_ms"])
-                    + float(row["a_shared_gate_ms"])
-                    + float(row["a_pack_ms"])
-                    + mean_wait
-                    + float(row["a_scatter_ms"])
-                )
-                overlap_saved = max(0.0, sum_serial - float(row["p50_step_ms"]))
 
                 rf = compute_multi_arch_roofline(
                     spec=spec,
@@ -2642,13 +4205,45 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 comm.barrier("gate0_ref_done")
             comm.barrier("gate0_done")
 
-            if args.backend == "ibverbs" and (args.enable_graph_proxy or args.fault_drill_mode == "live_watchdog"):
+            if args.backend == "ibverbs" and (
+                args.enable_graph_proxy or ablation.single_graph or args.fault_drill_mode == "live_watchdog"
+            ):
+                slots_per_mb = XMESH_DEFAULT_RING_SLOTS if ablation.single_graph else 1
                 proxy_handle = comm.start_graph_proxy(
                     watchdog_timeout_ms=args.watchdog_timeout_ms,
                     mock_loopback=False,
                     register_gpu_mapped=(device.type == "cuda"),
+                    slots_per_mb=slots_per_mb,
                 )
                 comm.barrier("proxy_ready")
+                if ablation.single_graph:
+                    comm.barrier("gate0_sg_start")
+                    g0_batch = max(8, args.attn_tp * 2)
+                    f_dp_size = max(1, args.num_a // max(1, args.attn_tp))
+                    g0_c_total = g0_batch * f_dp_size
+                    _get_or_capture_f_single_graph(
+                        comm,
+                        f_runner,
+                        g0_c_total,
+                        1,
+                        ablation,
+                        proxy_handle=proxy_handle,
+                        attn_tp=args.attn_tp,
+                        dp_size=f_dp_size,
+                    )
+                    comm.barrier("graph_ready_g0")
+                    run_step_f_v3_single_graph(
+                        comm,
+                        f_runner,
+                        g0_c_total,
+                        1,
+                        ablation,
+                        proxy_handle=proxy_handle,
+                        attn_tp=args.attn_tp,
+                        dp_size=f_dp_size,
+                    )
+                    _release_single_graph_cache(f_runner)
+                    comm.barrier("gate0_sg_done")
 
             f_sweep: list[dict[str, Any]] = []
             f_live_fault: Optional[dict[str, Any]] = None
@@ -2660,12 +4255,61 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 for stages in args.stages:
                     for c_total in args.concurrencies:
                         comm.barrier(f"sweep_s{stages}_c{c_total}")
-                        for _ in range(args.warmup_iters):
-                            run_step_f_v2(comm, f_runner, stages, ablation, proxy_handle=proxy_handle)
-                        samples = [
-                            run_step_f_v2(comm, f_runner, stages, ablation, proxy_handle=proxy_handle)
-                            for _ in range(args.measure_iters)
-                        ]
+                        if ablation.single_graph and proxy_handle is not None:
+                            f_dp_size = max(1, args.num_a // max(1, args.attn_tp))
+                            _get_or_capture_f_single_graph(
+                                comm,
+                                f_runner,
+                                c_total,
+                                stages,
+                                ablation,
+                                proxy_handle=proxy_handle,
+                                attn_tp=args.attn_tp,
+                                dp_size=f_dp_size,
+                            )
+                            comm.barrier(f"graph_ready_s{stages}_c{c_total}")
+                            for _ in range(args.warmup_iters):
+                                run_step_f_v3_single_graph(
+                                    comm,
+                                    f_runner,
+                                    c_total,
+                                    stages,
+                                    ablation,
+                                    proxy_handle=proxy_handle,
+                                    attn_tp=args.attn_tp,
+                                    dp_size=f_dp_size,
+                                )
+                            samples = [
+                                run_step_f_v3_single_graph(
+                                    comm,
+                                    f_runner,
+                                    c_total,
+                                    stages,
+                                    ablation,
+                                    proxy_handle=proxy_handle,
+                                    attn_tp=args.attn_tp,
+                                    dp_size=f_dp_size,
+                                )
+                                for _ in range(args.measure_iters)
+                            ]
+                            cal_f = _calibrate_f_single_graph_breakdown(
+                                comm,
+                                f_runner,
+                                c_total,
+                                stages,
+                                ablation,
+                                attn_tp=args.attn_tp,
+                                dp_size=f_dp_size,
+                            )
+                            _release_single_graph_cache(f_runner)
+                        else:
+                            for _ in range(args.warmup_iters):
+                                run_step_f_v2(comm, f_runner, stages, ablation, proxy_handle=proxy_handle)
+                            samples = [
+                                run_step_f_v2(comm, f_runner, stages, ablation, proxy_handle=proxy_handle)
+                                for _ in range(args.measure_iters)
+                            ]
+                            cal_f = None
                         f_sweep.append(
                             {
                                 "stages": stages,
@@ -2673,8 +4317,18 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                                 "p50_f_ms": round(float(np.percentile([s["f_total_ms"] for s in samples], 50)), 3),
                                 "p95_f_ms": round(float(np.percentile([s["f_total_ms"] for s in samples], 95)), 3),
                                 "f_wait_ms": round(float(np.mean([s["f_wait_ms"] for s in samples])), 3),
-                                "f_unpack_ms": round(float(np.mean([s["f_unpack_ms"] for s in samples])), 3),
-                                "f_moe_ms": round(float(np.mean([s["f_moe_ms"] for s in samples])), 3),
+                                "f_unpack_ms": round(
+                                    float(cal_f["f_unpack_ms"])
+                                    if cal_f is not None
+                                    else float(np.mean([s["f_unpack_ms"] for s in samples])),
+                                    3,
+                                ),
+                                "f_moe_ms": round(
+                                    float(cal_f["f_moe_ms"])
+                                    if cal_f is not None
+                                    else float(np.mean([s["f_moe_ms"] for s in samples])),
+                                    3,
+                                ),
                                 "f_send_ms": round(float(np.mean([s["f_send_ms"] for s in samples])), 3),
                             }
                         )
@@ -2698,6 +4352,7 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 "num_f": args.num_f,
                 "num_redundant_experts": compute_eplb_redundant_experts(spec.num_routed_experts, args.num_f),
                 "ffn_kernel_backend": f_runner.kernel_backend,
+                "nvfp4_probe": f_runner.nvfp4_probe_report,
                 "memory_report": f_runner.memory_report,
                 "xmesh_stats": comm.get_stats(),
                 "sweep": f_sweep,

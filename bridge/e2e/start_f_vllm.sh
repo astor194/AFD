@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Start FFN-side vLLM 0.32.0 (CUDA NVFP4 EP8/EP7) with XMeshAFDConnectorV2 on ffn-1.
+# Injects GPFS VLLM32 + FlashInfer 0.7.0.post1 + humming_kernels + afd_plugin without
+# modifying container site-packages.
+
+export ENABLE_DFKV="${ENABLE_DFKV:-0}"
+if [ "${ENABLE_DFKV}" != "0" ]; then
+  echo "ERROR: ENABLE_DFKV must be 0 (got ${ENABLE_DFKV})" >&2
+  exit 1
+fi
+
+pkill -9 -f 'vllm serve|VLLM::|api_server|vllm\.entrypoints' || true
+sleep 2
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+E2E_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+LOCAL_XMESH="/tmp/vllm_e2e_xmesh"
+mkdir -p "${LOCAL_XMESH}" /tmp/vllm_e2e_logs
+
+# Copy & build libxmesh_ibverbs.so locally on this container
+cp -f "${E2E_ROOT}/xmesh_v2/"*.py "${E2E_ROOT}/xmesh_v2/"*.h "${E2E_ROOT}/xmesh_v2/"*.cpp "${E2E_ROOT}/xmesh_v2/Makefile" "${E2E_ROOT}/xmesh_v2/build.sh" "${LOCAL_XMESH}/"
+if [ ! -f "${LOCAL_XMESH}/libxmesh_ibverbs.so" ] || [ "${REBUILD_XMESH:-1}" = "1" ]; then
+  make -C "${LOCAL_XMESH}" libxmesh_ibverbs.so
+fi
+
+UV_ARCH="${UV_ARCHIVE_DIR:-/opt/uv/archive-v0}"
+VLLM32="${VLLM32:-${UV_ARCH}/XUMW3o8V8ysmhjC6}"
+FI32="${FI32:-${UV_ARCH}/Cyw40qO7KHh9LxIo}"
+FI_CUBIN="${FI_CUBIN:-${UV_ARCH}/qpSdtc_XnJW4nXnD}"
+FI_JIT="${FI_JIT:-${UV_ARCH}/T1V7F9RIjSgpZe5O/flashinfer_jit_cache-0.7.0.post1+cu130.data/purelib}"
+FI_SM100="${FI_SM100:-${UV_ARCH}/wkh7InoyWjCJ8rkQ/flashinfer_jit_cache_sm100a-0.7.0.post1+cu130.data/purelib}"
+HUMMING="${HUMMING:-${UV_ARCH}/xafaEFme3yS4iDtP}"
+AFD32="${AFD32:-${AFD_PLUGIN_DIR:-/opt/afd/afd-plugin}}"
+
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+export PYTHONHASHSEED=0
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONUNBUFFERED=1
+export OMP_NUM_THREADS=1
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+export VLLM_PLUGINS=afd
+export VLLM_USE_V1=1
+export VLLM_USE_V2_MODEL_RUNNER=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_SERVER_DEV_MODE=1
+export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-3600}"
+export XMESH_AFD_V2=1
+export XMESH_RAIL_AFFINITY="${XMESH_RAIL_AFFINITY:-pcie_1to1}"
+if [ "${XMESH_RAIL_AFFINITY}" != "pcie_1to1" ]; then
+  echo "ERROR: XMESH_RAIL_AFFINITY must be pcie_1to1 (got ${XMESH_RAIL_AFFINITY})" >&2
+  exit 1
+fi
+export XMESH_V2_DIR="${LOCAL_XMESH}"
+export XMESH_DIR="${LOCAL_XMESH}"
+export XMESH_KERNELS_DIR="${E2E_ROOT}/kernels"
+export BRIDGE_DIR="${E2E_ROOT}/bridge_v2"
+
+export NUM_FFN_RANKS="${NUM_FFN_RANKS:-8}"
+export NUM_ATTENTION_RANKS="${NUM_ATTENTION_RANKS:-8}"
+export NUM_EXPERTS="${NUM_EXPERTS:-256}"
+REM=$((NUM_EXPERTS % NUM_FFN_RANKS))
+if [ "${REM}" -eq 0 ]; then AUTO_RED=0; else AUTO_RED=$((NUM_FFN_RANKS - REM)); fi
+export NUM_REDUNDANT_EXPERTS="${NUM_REDUNDANT_EXPERTS:-${AUTO_RED}}"
+if [ "${NUM_REDUNDANT_EXPERTS}" -gt 0 ]; then
+  export AFD_ALLOW_FFN_EPLB=1
+else
+  export AFD_ALLOW_FFN_EPLB=0
+fi
+
+export PYTHONPATH="${BRIDGE_DIR}:${LOCAL_XMESH}:${E2E_ROOT}/kernels:${E2E_ROOT}/overlays:${VLLM32}:${FI32}:${FI_CUBIN}:${FI_JIT}:${FI_SM100}:${HUMMING}:${AFD32}:${PYTHONPATH:-}"
+export LD_LIBRARY_PATH="${LOCAL_XMESH}:${LD_LIBRARY_PATH:-}"
+
+python3 -c "import sitecustomize, xmesh_afd_connector_v2, flashinfer, flashinfer.comm, flashinfer_jit_cache; assert hasattr(flashinfer_jit_cache, 'get_jit_cache_providers'); assert sitecustomize.install_xmesh_afd_plugin(); from afd_plugin.connectors.gpu.deepep_m2n.nvfp4_experts import NvFp4ExpertWeights"
+
+MODEL_PATH="${MODEL_PATH:-/models/GLM-5.3-NVFP4}"
+FFN_HOST_IP="${FFN_HOST_IP:-192.0.2.25}"
+FFN_PORT="${FFN_PORT:-8210}"
+XMESH_COORD_HOST="${XMESH_COORD_HOST:-198.51.100.11}"
+XMESH_COORD_PORT="${XMESH_COORD_PORT:-29555}"
+XMESH_CTRL_PORT="${XMESH_CTRL_PORT:-29556}"
+XMESH_DEVICES="${XMESH_DEVICES:-auto}"
+MOE_BACKEND="${MOE_BACKEND:-cutlass}"
+WIRE_DTYPE="${WIRE_DTYPE:-fp8_blk128}"
+GRAPH_MODE="${GRAPH_MODE:-true}"
+ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
+MAX_TOKENS_PER_PEER="${MAX_TOKENS_PER_PEER:-4096}"
+MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-32768}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
+MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+NUM_AFD_STAGES="${NUM_AFD_STAGES:-1}"
+WATCHDOG_TIMEOUT_MS="${WATCHDOG_TIMEOUT_MS:-60000.0}"
+LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/ffn_ep${NUM_FFN_RANKS}.log}"
+
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\"}"
+AFD_CONFIG="{\"afd\":{\"role\":\"ffn\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
+COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]}'
+
+EXTRA_ARGS=()
+if [ "${ENFORCE_EAGER}" = "1" ]; then
+  EXTRA_ARGS+=(--enforce-eager)
+fi
+if [ "${NUM_REDUNDANT_EXPERTS}" -gt 0 ]; then
+  EXTRA_ARGS+=(--enable-eplb --eplb-config "{\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS}}")
+fi
+if [ "${NUM_AFD_STAGES}" = "2" ]; then
+  EXTRA_ARGS+=(--enable-dbo --ubatch-size 2 --dbo-decode-token-threshold 32 --dbo-prefill-token-threshold 999999)
+fi
+
+nohup python3 -m vllm.entrypoints.cli.main serve "${MODEL_PATH}" \
+  --served-model-name glm-5.3 \
+  --host "${FFN_HOST_IP}" \
+  --port "${FFN_PORT}" \
+  --trust-remote-code \
+  --distributed-executor-backend mp \
+  --data-parallel-size "${NUM_FFN_RANKS}" \
+  --tensor-parallel-size 1 \
+  --enable-expert-parallel \
+  --all2all-backend allgather_reducescatter \
+  --moe-backend "${MOE_BACKEND}" \
+  --compilation-config "${COMP_CFG}" \
+  --gpu-memory-utilization 0.90 \
+  --kv-cache-dtype fp8 \
+  --max-model-len 65536 \
+  --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" \
+  --max-num-seqs "${MAX_NUM_SEQS}" \
+  --additional-config "${AFD_CONFIG}" \
+  "${EXTRA_ARGS[@]}" \
+  > "${LOG_FILE}" 2>&1 < /dev/null &
+
+echo "VLLM_E2E_FFN_STARTED PID=$! HOST=${FFN_HOST_IP}:${FFN_PORT} EP=${NUM_FFN_RANKS} NUM_A=${NUM_ATTENTION_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} MOE=${MOE_BACKEND} LOG=${LOG_FILE}"

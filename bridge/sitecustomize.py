@@ -21,11 +21,12 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 _DEFAULT_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
 _FALLBACK_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
 _DEFAULT_KERNELS_DIR = str(Path(__file__).resolve().parent.parent / "kernels")
+_DEFAULT_OVERLAYS_DIR = str(Path(__file__).resolve().parent.parent / "overlays")
 
 
 def _ensure_paths() -> None:
     xmesh_dir = os.environ.get("XMESH_DIR", _DEFAULT_XMESH_DIR)
-    for p in (_THIS_DIR, xmesh_dir, _FALLBACK_XMESH_DIR, _DEFAULT_KERNELS_DIR):
+    for p in (_THIS_DIR, xmesh_dir, _FALLBACK_XMESH_DIR, _DEFAULT_KERNELS_DIR, _DEFAULT_OVERLAYS_DIR):
         if p and os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
 
@@ -50,21 +51,22 @@ def install_xmesh_afd_plugin() -> bool:
         return False
 
     connector_name = "XMeshAFDConnector"
+    connector_v2_name = "XMeshAFDConnectorV2"
     runner_spec = (
         "afd_plugin.model_executor.ffn.remote",
         "AFDRoutedExpertsMoERunner",
     )
 
-    # 1. Whitelist XMeshAFDConnector across config & validation tuples
+    # 1. Whitelist both XMeshAFDConnector & XMeshAFDConnectorV2 across config & validation tuples
     afd_cfg.SUPPORTED_AFD_CONNECTORS = _append_unique(
-        afd_cfg.SUPPORTED_AFD_CONNECTORS, connector_name
+        afd_cfg.SUPPORTED_AFD_CONNECTORS, connector_name, connector_v2_name
     )
     afd_cfg.DEEPEP_M2N_CONNECTORS = _append_unique(
-        afd_cfg.DEEPEP_M2N_CONNECTORS, connector_name
+        afd_cfg.DEEPEP_M2N_CONNECTORS, connector_name, connector_v2_name
     )
     afd_val.DEEPEP_M2N_CONNECTORS = afd_cfg.DEEPEP_M2N_CONNECTORS
     afd_val.GPU_MRV2_CONNECTORS = _append_unique(
-        afd_val.GPU_MRV2_CONNECTORS, connector_name
+        afd_val.GPU_MRV2_CONNECTORS, connector_name, connector_v2_name
     )
     afd_val.ATTENTION_ROUTING_MODEL_ARCHITECTURES = _append_unique(
         afd_val.ATTENTION_ROUTING_MODEL_ARCHITECTURES,
@@ -97,7 +99,7 @@ def install_xmesh_afd_plugin() -> bool:
         **reg_kwargs,
     )
     afd_factory.AFDConnectorFactory.register_connector(
-        "XMeshAFDConnectorV2",
+        connector_v2_name,
         "xmesh_afd_connector_v2",
         "XMeshAFDConnectorV2",
         **reg_kwargs,
@@ -116,10 +118,12 @@ def install_xmesh_afd_plugin() -> bool:
             mod.DEEPEP_M2N_CONNECTORS = afd_cfg.DEEPEP_M2N_CONNECTORS
         if hasattr(mod, "_ATTENTION_SHARED_EXPERTS_CONNECTORS"):
             mod._ATTENTION_SHARED_EXPERTS_CONNECTORS = _append_unique(
-                mod._ATTENTION_SHARED_EXPERTS_CONNECTORS, connector_name
+                mod._ATTENTION_SHARED_EXPERTS_CONNECTORS,
+                connector_name,
+                connector_v2_name,
             )
 
-    # 4. Optional ROCm MTP gate bypass when ENABLE_MTP=1
+    # 4. Optional ROCm MTP gate bypass & MTP-4 runner/model hooks when ENABLE_MTP=1
     if os.environ.get("ENABLE_MTP", "0") == "1":
         try:
             _afd_ds2 = importlib.import_module("afd_plugin.model_executor.models.deepseek_v2")
@@ -136,6 +140,65 @@ def install_xmesh_afd_plugin() -> bool:
 
                 _allow_mtp_reject._xmesh_mtp_patched = True  # type: ignore[attr-defined]
                 _afd_ds2.reject_unsupported_features = _allow_mtp_reject
+
+            # Expose `topk_indices_buffer` on AFDDeepseekV2Model for index_share_for_mtp_iteration=true
+            _ds2_model_cls = getattr(_afd_ds2, "AFDDeepseekV2Model", None)
+            if _ds2_model_cls is not None and not getattr(
+                _ds2_model_cls.__init__, "_xmesh_topk_buf_patched", False
+            ):
+                _orig_ds2_init = _ds2_model_cls.__init__
+
+                def _ds2_init_with_topk_buf(self, *args, **kwargs):
+                    captured_buf = [None]
+                    _native = getattr(_afd_ds2, "native", None)
+                    _orig_builder = getattr(_native, "SparseMLAIndexGroupBuilder", None) if _native is not None else None
+                    if callable(_orig_builder):
+                        def _cap_builder(topk_buf, *b_args, **b_kwargs):
+                            captured_buf[0] = topk_buf
+                            return _orig_builder(topk_buf, *b_args, **b_kwargs)
+                        _native.SparseMLAIndexGroupBuilder = _cap_builder
+                    try:
+                        _orig_ds2_init(self, *args, **kwargs)
+                    finally:
+                        if _native is not None and _orig_builder is not None:
+                            _native.SparseMLAIndexGroupBuilder = _orig_builder
+                    if not hasattr(self, "topk_indices_buffer"):
+                        buf = captured_buf[0]
+                        if buf is None and hasattr(self, "layers") and len(self.layers) > 0:
+                            attn0 = getattr(self.layers[0], "self_attn", None)
+                            buf = getattr(attn0, "topk_indices_buffer", None)
+                            if buf is None and attn0 is not None:
+                                idx_mod = getattr(attn0, "indexer", None)
+                                buf = getattr(idx_mod, "topk_indices_buffer", None)
+                        self.topk_indices_buffer = buf
+
+                _ds2_init_with_topk_buf._xmesh_topk_buf_patched = True  # type: ignore[attr-defined]
+                _ds2_model_cls.__init__ = _ds2_init_with_topk_buf
+        except Exception:
+            pass
+
+        # Prevent speculator.propose() from sending duplicate AFDControlPayload in Eager Prefill
+        try:
+            _afd_meta_mod = importlib.import_module("afd_plugin.v1.worker.attention_metadata")
+            _mixin_cls = getattr(_afd_meta_mod, "AFDMetadataProviderMixin", None)
+            if _mixin_cls is not None and not getattr(
+                _mixin_cls.install_afd_metadata_on_forward_context, "_xmesh_mtp_suppress_patched", False
+            ):
+                _orig_install_md = _mixin_cls.install_afd_metadata_on_forward_context
+
+                def _install_md_and_suppress(self, forward_context):
+                    already_suppressed = getattr(self, "_afd_suppress_metadata_send", False)
+                    _orig_install_md(self, forward_context)
+                    if (
+                        not already_suppressed
+                        and getattr(self, "connector", None) is not None
+                        and getattr(self.connector, "control_plane", None) is not None
+                        and getattr(self, "_afd_pending_metadata", None) is not None
+                    ):
+                        self._afd_suppress_metadata_send = True
+
+                _install_md_and_suppress._xmesh_mtp_suppress_patched = True  # type: ignore[attr-defined]
+                _mixin_cls.install_afd_metadata_on_forward_context = _install_md_and_suppress
         except Exception:
             pass
 
@@ -171,6 +234,27 @@ def install_xmesh_afd_plugin() -> bool:
                     continue
                 if hasattr(wmod, "validate_gpu_model_runner_v2_config"):
                     wmod.validate_gpu_model_runner_v2_config = _validate_with_ffn_eplb
+
+    # 5b. Disable vLLM auto sequence-parallel MoE on multi-node AFD Attention (DP>1 & TP>1)
+    if os.environ.get("AFD_DISABLE_SP_MOE", "0") == "1":
+        try:
+            _par_mod = importlib.import_module("vllm.config.parallel")
+            _par_cls = getattr(_par_mod, "ParallelConfig", None)
+            if _par_cls is not None and not getattr(_par_cls, "_xmesh_sp_moe_patched", False):
+                _par_cls.use_sequence_parallel_moe = property(lambda self: False)
+                _par_cls._xmesh_sp_moe_patched = True
+        except Exception:
+            pass
+
+    # 6. Optional C23a reverse cross-vendor Mooncake overlay (ffn-0 CUDA -> attn-0/attn-1 ROCm)
+    if os.environ.get("MOONCAKE_CROSS_VENDOR_SRC", "").strip().lower() == "cuda_fn":
+        try:
+            import mooncake_cross_vendor_reverse_overlay  # type: ignore[import-not-found]
+
+            mooncake_cross_vendor_reverse_overlay.install_if_enabled(fail_fast=True)
+        except Exception as exc:
+            print(f"[sitecustomize] WARNING: mooncake_cross_vendor_reverse_overlay failed: {exc}", file=sys.stderr)
+            raise
 
     return True
 
