@@ -1,0 +1,416 @@
+# Baseline 0 (control): Tuned ROCm-Accelerator 1P1D on attn-node-0 (P) + attn-1 (D)
+# Fixes C-3 (atomesh --prefill-policy cache_aware + balance thresholds), C-4/P2 (ENABLE_DFKV=0 default),
+# and C-6 (namespace: afd-eval).
+#
+# Pre-apply substitution required:
+#   sed 's/${RUN_ID}/b0-20261212-01/g' 01-baseline0-rocm_accel-1p1d-tuned.yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-b0-prefill-attn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-b0
+    role: prefill
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-prefill
+      image: ${IMAGE_REGISTRY}/vllm-openai-rocm:v0.34.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ROCM_USE_AITER
+          value: "1"
+        - name: AITER_USE_FLYDSL_MOE_SORTING
+          value: "1"
+        - name: AITER_QUICK_REDUCE_QUANTIZATION
+          value: "INT4"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: VLLM_MOONCAKE_BOOTSTRAP_PORT
+          value: "8998"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        - name: ENABLE_MTP
+          value: "1"
+        - name: ENABLE_DFKV
+          value: "0"
+        - name: DFKV_HOME
+          value: "/opt/dfkv"
+        - name: DFKV_LIB
+          value: "/opt/dfkv/lib/libdfkv.so"
+        - name: DFKV_RDMA
+          value: "1"
+        - name: DFKV_REQUIRE_RDMA
+          value: "1"
+        - name: DFKV_RDMA_NUMA
+          value: "1"
+        - name: DFKV_RDMA_DEPTH
+          value: "4"
+        - name: DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES
+          value: "262144"
+        - name: DFKV_RDMA_MAX_BLOCK_BYTES
+          value: "268435456"
+        - name: DFKV_RDMA_MAX_PAYLOAD_BYTES
+          value: "2147483648"
+        - name: DFKV_RDMA_DEV
+          value: "${IB_DEVICES}"
+        - name: RUN_ID
+          value: "${RUN_ID}"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          export LD_LIBRARY_PATH="${PKG_PATH}/mooncake:/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+
+          if [ "${ENABLE_DFKV:-0}" = "1" ]; then
+            DFKV_OVERLAY=$(mktemp -d /tmp/pd-dfkv-vllm.XXXXXX)
+            cp -r "${DFKV_HOME}/integration/vllm/src/dfkv_vllm" "${DFKV_OVERLAY}/"
+            python3 - <<PY
+          from pathlib import Path
+          w = Path("${DFKV_OVERLAY}/dfkv_vllm/worker.py")
+          txt = w.read_text()
+          anchor = '    """Resolve rank_in_group from real membership when main exposes it."""\n'
+          if anchor in txt and "if dcp_size == 1:" not in txt:
+              w.write_text(txt.replace(anchor, anchor + "    if dcp_size == 1:\n        return 0\n", 1))
+          PY
+            export PYTHONPATH="${DFKV_OVERLAY}:${DFKV_HOME}/integration/common/src:${PYTHONPATH:-}"
+            export LD_LIBRARY_PATH="${DFKV_HOME}/lib:${LD_LIBRARY_PATH}"
+            KV_TRANSFER=$(cat <<EOF
+          {
+            "kv_connector": "MultiConnector",
+            "kv_role": "kv_producer",
+            "kv_load_failure_policy": "recompute",
+            "kv_connector_extra_config": {
+              "connectors": [
+                {
+                  "kv_connector": "MooncakeConnector",
+                  "kv_role": "kv_producer",
+                  "kv_connector_extra_config": {
+                    "device_name": "${DFKV_RDMA_DEV}",
+                    "mooncake_protocol": "rdma"
+                  }
+                },
+                {
+                  "kv_connector": "DfkvStoreConnector",
+                  "kv_connector_module_path": "dfkv_vllm.connector",
+                  "kv_role": "kv_both",
+                  "kv_load_failure_policy": "recompute",
+                  "kv_connector_extra_config": {
+                    "lib": "${DFKV_LIB}",
+                    "mds_endpoints": "${MDS_ENDPOINTS}",
+                    "mds_group": "l3-kv-ns",
+                    "tenant_id": "afd-eval-b0-${RUN_ID}",
+                    "model_revision": "glm53-${KV_CACHE_DTYPE:-fp8}-${RUN_ID}",
+                    "require_model_revision": true,
+                    "require_rdma": true,
+                    "batch_concurrency": 8,
+                    "rail_affinity": true,
+                    "rail_affinity_fallbacks": 1,
+                    "lookup_timeout_ms": 5000,
+                    "load_async": false
+                  }
+                }
+              ]
+            }
+          }
+          EOF
+            )
+          else
+            KV_TRANSFER="{\"kv_connector\":\"MooncakeConnector\",\"kv_role\":\"kv_producer\",\"kv_connector_extra_config\":{\"device_name\":\"${DFKV_RDMA_DEV}\",\"mooncake_protocol\":\"rdma\"}}"
+          fi
+
+          EXTRA_ARGS=()
+          if [ "${ENABLE_MTP:-1}" = "1" ]; then
+            EXTRA_ARGS+=(--speculative-config '{"method":"mtp","num_speculative_tokens":1}')
+          fi
+
+          exec vllm serve ${MODEL_DIR_ATTN} \
+            --served-model-name glm-5.3 \
+            --trust-remote-code \
+            --host 192.0.2.11 \
+            --port 8100 \
+            --tensor-parallel-size 8 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.90 \
+            --kv-cache-dtype "${KV_CACHE_DTYPE:-fp8}" \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 16384 \
+            --max-num-seqs 64 \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            --kv-transfer-config "${KV_TRANSFER}" \
+            "${EXTRA_ARGS[@]}"
+      resources:
+        limits:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: dfkv
+          mountPath: /opt/dfkv
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dfkv
+      hostPath:
+        path: ${L3_KV_LIB_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-b0-decode-attn-1
+  namespace: afd-eval
+  labels:
+    app: glm53-b0
+    role: decode
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-1
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-decode
+      image: ${IMAGE_REGISTRY}/vllm-openai-rocm:v0.34.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ROCM_USE_AITER
+          value: "1"
+        - name: AITER_USE_FLYDSL_MOE_SORTING
+          value: "1"
+        - name: AITER_QUICK_REDUCE_QUANTIZATION
+          value: "INT4"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: VLLM_MOONCAKE_BOOTSTRAP_PORT
+          value: "8998"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        - name: ENABLE_MTP
+          value: "1"
+        - name: RUN_ID
+          value: "${RUN_ID}"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          export LD_LIBRARY_PATH="${PKG_PATH}/mooncake:/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+
+          KV_TRANSFER='{"kv_connector":"MooncakeConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"device_name":"${IB_DEVICES}","mooncake_protocol":"rdma"}}'
+
+          EXTRA_ARGS=()
+          if [ "${ENABLE_MTP:-1}" = "1" ]; then
+            EXTRA_ARGS+=(--speculative-config '{"method":"mtp","num_speculative_tokens":3}')
+          fi
+
+          exec vllm serve ${MODEL_DIR_ATTN} \
+            --served-model-name glm-5.3 \
+            --trust-remote-code \
+            --host 192.0.2.12 \
+            --port 8200 \
+            --tensor-parallel-size 8 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.90 \
+            --kv-cache-dtype "${KV_CACHE_DTYPE:-fp8}" \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 2048 \
+            --max-num-seqs 256 \
+            --max-num-inflight-kv-loads 16 \
+            --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY"}' \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            --kv-transfer-config "${KV_TRANSFER}" \
+            "${EXTRA_ARGS[@]}"
+      resources:
+        limits:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-b0-router-attn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-b0
+    role: router
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: atomesh
+      image: ${IMAGE_REGISTRY}/atom-dev@sha256:e24e9aca06090b6c2dca59e2b19dd9d211a3f6a81d3d3ba329d676b972eb7bcf
+      imagePullPolicy: IfNotPresent
+      command: ["atomesh"]
+      args:
+        - launch
+        - --host
+        - 0.0.0.0
+        - --port
+        - "8000"
+        - --pd-disaggregation
+        - --prefill
+        - http://192.0.2.11:8100
+        - --decode
+        - http://192.0.2.12:8200
+        - --prefill-policy
+        - cache_aware
+        - --cache-threshold
+        - "0.3"
+        - --balance-abs-threshold
+        - "2"
+        - --balance-rel-threshold
+        - "1.2"
+        - --backend
+        - vllm
+        - --tokenizer-path
+        - ${MODEL_DIR_ATTN}
+        - --log-level
+        - info
+        - --disable-health-check
+        - --disable-circuit-breaker
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory

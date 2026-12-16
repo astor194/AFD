@@ -1,0 +1,427 @@
+# Baseline AGG (Multi-Node): Independent Aggregated Serving on CUDA-Accelerator (ffn-0) + 2x ROCm-Accelerator (attn-0, attn-1)
+# Architecture:
+#   - ffn-0 (7xCUDA-Accelerator, active GPUs 0-3): vllm==0.32.0 TP4+EP4+bt=1024 (No-MTP or MTP-3 via ENABLE_MTP=0|1)
+#   - attn-0 (8xROCm-Accelerator): vllm-openai-rocm:v0.34.0 TP8+EP8 FP8 (No-MTP or MTP-3 via ENABLE_MTP=0|1)
+#   - attn-1 (8xROCm-Accelerator): vllm-openai-rocm:v0.34.0 TP8+EP8 FP8 (No-MTP or MTP-3 via ENABLE_MTP=0|1)
+#
+# Pre-apply check:
+#   kubectl get ns afd-eval -o jsonpath='{.metadata.labels}'  # ensure example.com/policy-verify="false" for ffn-0 CUDA-Accelerator
+#   sed 's/${RUN_ID}/exp0-agg-01/g' 00-baseline-agg-23gpu.yaml | kubectl apply -f -
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-agg-ffn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-agg
+    role: agg-cuda_accel
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: ffn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-agg
+      image: ${IMAGE_REGISTRY}/vllm-openai:v0.29.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONDONTWRITEBYTECODE
+          value: "1"
+        - name: XDG_CACHE_HOME
+          value: /workspace/cache
+        - name: HF_HOME
+          value: /workspace/cache/huggingface
+        - name: VLLM_CACHE_ROOT
+          value: /workspace/cache/vllm
+        - name: TRITON_CACHE_DIR
+          value: /workspace/cache/triton
+        - name: TORCH_EXTENSIONS_DIR
+          value: /workspace/cache/torch_extensions
+        - name: UV_CACHE_DIR
+          value: /workspace/cache/uv
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: VLLM_PLUGINS
+          value: "none"
+        - name: VLLM_ENGINE_READY_TIMEOUT_S
+          value: "1800"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: MODEL_PATH
+          value: "${MODEL_DIR_ATTN}-NVFP4"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        - name: ENABLE_MTP
+          value: "1"
+        - name: MTP_TOKENS
+          value: "3"
+        - name: CUDA_VISIBLE_DEVICES
+          value: "0,1,2,3"
+        - name: RUN_ID
+          value: "${RUN_ID}"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          if [ -f /workspace/scripts/bootstrap-vllm032.sh ]; then
+            bash /workspace/scripts/bootstrap-vllm032.sh
+          else
+            bash /workspace/afd/scripts/bootstrap-afd.sh
+          fi
+
+          NCCL_LIB=$(python3 -c 'import nvidia.nccl; print(nvidia.nccl.__path__[0] + "/lib")')
+          export LD_LIBRARY_PATH="${NCCL_LIB}:${LD_LIBRARY_PATH:-}"
+          unset VLLM_USE_V2_MODEL_RUNNER || true
+
+          EXTRA_ARGS=()
+          if [ "${ENABLE_MTP:-1}" = "1" ]; then
+            EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS:-3}}")
+          fi
+
+          exec vllm serve "${MODEL_PATH}" \
+            --served-model-name glm-5.3 \
+            --trust-remote-code \
+            --host 192.0.2.21 \
+            --port 8000 \
+            --tensor-parallel-size 4 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.94 \
+            --kv-cache-dtype "${KV_CACHE_DTYPE:-fp8}" \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 1024 \
+            --max-num-seqs 256 \
+            --max-cudagraph-capture-size 1024 \
+            --enable-prompt-tokens-details \
+            --cpu-distributed-timeout-seconds 1800 \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            "${EXTRA_ARGS[@]}"
+      resources:
+        limits:
+          nvidia.com/gpu: "7"
+          cpu: "91"
+          memory: 1200Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          nvidia.com/gpu: "7"
+          cpu: "91"
+          memory: 1200Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: prev-wheels
+          mountPath: /prev-wheels
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      hostPath:
+        path: ${DEPLOY_DIR}
+        type: DirectoryOrCreate
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: prev-wheels
+      hostPath:
+        path: ${WHEELS_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-agg-attn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-agg
+    role: agg-rocm_accel
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-agg
+      image: ${IMAGE_REGISTRY}/vllm-openai-rocm:v0.34.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ROCM_USE_AITER
+          value: "1"
+        - name: AITER_USE_FLYDSL_MOE_SORTING
+          value: "1"
+        - name: AITER_QUICK_REDUCE_QUANTIZATION
+          value: "INT4"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        - name: ENABLE_MTP
+          value: "1"
+        - name: MTP_TOKENS
+          value: "3"
+        - name: RUN_ID
+          value: "${RUN_ID}"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          export LD_LIBRARY_PATH="/opt/rocm/lib:${PKG_PATH}/mooncake:${LD_LIBRARY_PATH:-}"
+
+          EXTRA_ARGS=()
+          if [ "${ENABLE_MTP:-1}" = "1" ]; then
+            EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS:-3}}")
+          fi
+
+          exec vllm serve ${MODEL_DIR_ATTN} \
+            --served-model-name glm-5.3 \
+            --trust-remote-code \
+            --host 192.0.2.11 \
+            --port 8000 \
+            --tensor-parallel-size 8 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.90 \
+            --kv-cache-dtype "${KV_CACHE_DTYPE:-fp8}" \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 16384 \
+            --max-num-seqs 128 \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            "${EXTRA_ARGS[@]}"
+      resources:
+        limits:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-agg-attn-1
+  namespace: afd-eval
+  labels:
+    app: glm53-agg
+    role: agg-rocm_accel
+spec:
+  restartPolicy: Never
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  automountServiceAccountToken: false
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-1
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-agg
+      image: ${IMAGE_REGISTRY}/vllm-openai-rocm:v0.34.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ROCM_USE_AITER
+          value: "1"
+        - name: AITER_USE_FLYDSL_MOE_SORTING
+          value: "1"
+        - name: AITER_QUICK_REDUCE_QUANTIZATION
+          value: "INT4"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        - name: ENABLE_MTP
+          value: "1"
+        - name: MTP_TOKENS
+          value: "3"
+        - name: RUN_ID
+          value: "${RUN_ID}"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          export LD_LIBRARY_PATH="/opt/rocm/lib:${PKG_PATH}/mooncake:${LD_LIBRARY_PATH:-}"
+
+          EXTRA_ARGS=()
+          if [ "${ENABLE_MTP:-1}" = "1" ]; then
+            EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS:-3}}")
+          fi
+
+          exec vllm serve ${MODEL_DIR_ATTN} \
+            --served-model-name glm-5.3 \
+            --trust-remote-code \
+            --host 192.0.2.12 \
+            --port 8000 \
+            --tensor-parallel-size 8 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.90 \
+            --kv-cache-dtype "${KV_CACHE_DTYPE:-fp8}" \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 16384 \
+            --max-num-seqs 128 \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            "${EXTRA_ARGS[@]}"
+      resources:
+        limits:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi
