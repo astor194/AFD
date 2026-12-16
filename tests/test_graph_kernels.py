@@ -460,6 +460,24 @@ class TestStaticGraphKernelsMultiArch(unittest.TestCase):
             self.assertEqual(list(toks), pt.tolist())
             self.assertTrue(np.array_equal(out_pt, pt))
 
+    def test_zero_token_batch_guard(self) -> None:
+        """Verify B_max=0 never launches Triton gridDimX=0 (ROCm hipErrorInvalidConfiguration guard)."""
+        H, E, K, F = 6144, 16, 4, 4
+        stride = get_wire_token_stride(XMESH_WIRE_FP8_BLK128, H, 1 + 2 * K)
+        send_np = np.zeros((1, F, stride * 4), dtype=np.uint8)
+        recv_np = np.zeros((2, 1, F, stride * 4), dtype=np.uint8)
+        e2f_np = np.array([e // 4 for e in range(E)], dtype=np.int32)
+        h0 = np.zeros((0, H), dtype=np.uint16)
+        ids0 = np.zeros((0, K), dtype=np.int32)
+        w0 = np.zeros((0, K), dtype=np.float32)
+        pt, nb, t2p = xmesh_a_pack_dispatch(h0, ids0, w0, e2f_np, send_np, mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128)
+        self.assertTrue(np.all(pt == 0))
+        self.assertTrue(np.all(nb == 0))
+        self.assertEqual(t2p.shape, (0, F))
+        out0 = np.zeros((0, H), dtype=np.uint16)
+        res0 = xmesh_a_combine_scatter_add(recv_np, pt, t2p, out0, mb_id=0, wire_dtype=XMESH_WIRE_FP8_BLK128)
+        self.assertEqual(res0.shape, (0, H))
+
     @unittest.skipUnless(
         HAS_TORCH and torch.cuda.is_available(),
         "CUDA/ROCm GPU required for Triton + CUDAGraph capture test",

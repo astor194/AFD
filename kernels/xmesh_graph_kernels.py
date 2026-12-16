@@ -743,8 +743,15 @@ def xmesh_a_pack_dispatch(
             out_peer_tokens.zero_()
         if out_peer_nbytes is None:
             out_peer_nbytes = torch.zeros((F,), dtype=torch.int64, device=dev)
+        else:
+            out_peer_nbytes.zero_()
         if out_tok_to_peer_pos is None:
             out_tok_to_peer_pos = torch.full((B_max, F), -1, dtype=torch.int32, device=dev)
+        else:
+            out_tok_to_peer_pos.fill_(-1)
+
+        if B_max == 0 or F == 0:
+            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
 
         if (
             prefer_triton
@@ -852,6 +859,10 @@ def xmesh_a_pack_dispatch(
         out_tok_to_peer_pos = np.full((B_max, F), -1, dtype=np.int32)
     else:
         out_tok_to_peer_pos.fill(-1)
+
+    if B_max == 0 or F == 0:
+        out_peer_nbytes.fill(0)
+        return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
 
     valid = (ids_np >= 0) & (ids_np < E)
     safe_ids = np.clip(ids_np, 0, E - 1)
@@ -1377,6 +1388,8 @@ def xmesh_a_combine_scatter_add(
     tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
 
     if HAS_TORCH and isinstance(out_residual, torch.Tensor):
+        if B_max == 0 or F == 0 or H == 0:
+            return out_residual
         dev = out_residual.device
         pt_i32 = peer_tokens.to(torch.int32)
         t2p_i32 = tok_to_peer_pos.to(torch.int32)
@@ -1430,6 +1443,8 @@ def xmesh_a_combine_scatter_add(
         return out_residual
 
     # NumPy CPU fallback
+    if B_max == 0 or F == 0 or H == 0:
+        return out_residual
     pt_np = np.asarray(peer_tokens, dtype=np.int32)
     t2p_np = np.asarray(tok_to_peer_pos, dtype=np.int32)
     if out_residual.dtype == np.uint16:

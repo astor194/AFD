@@ -1443,6 +1443,22 @@ def _pack_dispatch_v2(
     proxy_active = _use_proxy_rings(comm, proxy_handle)
 
     if static_pack or proxy_active:
+        if int(h_post.shape[0]) == 0:
+            pt = torch.zeros((num_f,), dtype=torch.int32, device=h_post.device)
+            t2p = torch.empty((0, num_f), dtype=torch.int32, device=h_post.device)
+            if proxy_active:
+                assert proxy_handle is not None
+                proxy_handle.ring_doorbell(0, mb_id, layer_idx, [0] * num_f, [0] * num_f, wire_dtype=wire_id)
+                return ("proxy_static", pt, t2p)
+            comm.dispatch_async(
+                mb_id=mb_id,
+                layer_id=layer_idx,
+                peer_activations=[None] * num_f,
+                peer_metadata=[None] * num_f,
+                sync_stream=True,
+            )
+            return ("static", pt, t2p)
+
         send_ring, _recv_ring, is_gpudirect = _get_a_ib_rings(
             comm, runner, num_f, h, meta_ints, int(h_post.shape[0]), max(2, mb_id + 1)
         )
@@ -1581,33 +1597,35 @@ def _combine_wait_and_scatter_v2(
         _, recv_ring, is_gpudirect = _get_a_ib_rings(
             comm, runner, len(toks), hidden_size, runner.spec.meta_ints_per_token, max(1, num_tokens), max(2, mb_id + 1)
         )
-        if not is_gpudirect:
-            assert comm._recv_host_buf is not None
-            act_b = _xgk.get_wire_act_bytes_per_token(wire_id, hidden_size)
-            host_recv = comm._recv_host_buf.view(
-                2, int(comm.cfg.max_microbatches), int(comm.num_peers), int(comm.slot_bytes)
+        if num_tokens > 0:
+            if not is_gpudirect:
+                assert comm._recv_host_buf is not None
+                act_b = _xgk.get_wire_act_bytes_per_token(wire_id, hidden_size)
+                host_recv = comm._recv_host_buf.view(
+                    2, int(comm.cfg.max_microbatches), int(comm.num_peers), int(comm.slot_bytes)
+                )
+                for f, cnt in enumerate(toks):
+                    if cnt > 0:
+                        nbytes = cnt * act_b
+                        recv_ring[1, mb_id, f, :nbytes].copy_(host_recv[1, mb_id, f, :nbytes].to(device))
+            _xgk.xmesh_a_combine_scatter_add(
+                recv_ring, pt_t, t2p, out, mb_id=mb_id, op_type=1, wire_dtype=wire_id, zero_init=True
             )
-            for f, cnt in enumerate(toks):
-                if cnt > 0:
-                    nbytes = cnt * act_b
-                    recv_ring[1, mb_id, f, :nbytes].copy_(host_recv[1, mb_id, f, :nbytes].to(device))
-        _xgk.xmesh_a_combine_scatter_add(
-            recv_ring, pt_t, t2p, out, mb_id=mb_id, op_type=1, wire_dtype=wire_id, zero_init=True
-        )
     elif mode == "static":
         _mode, pt_t, t2p = dispatch_handle
         wire_id = WIRE_FP8_BLK128 if fp8_wire else WIRE_BF16
         _, recv_ring = _ensure_a_rings(runner, len(toks), hidden_size, runner.spec.meta_ints_per_token, max(1, num_tokens), max(2, mb_id + 1))
         act_b = _xgk.get_wire_act_bytes_per_token(wire_id, hidden_size)
-        for f, act_f in enumerate(acts):
-            cnt = toks[f]
-            if act_f is not None and cnt > 0:
-                raw_u8 = act_f.to(device).contiguous().view(torch.uint8).reshape(-1)
-                nbytes = min(raw_u8.numel(), cnt * act_b)
-                recv_ring[1, mb_id, f, :nbytes].copy_(raw_u8[:nbytes])
-        _xgk.xmesh_a_combine_scatter_add(
-            recv_ring, pt_t, t2p, out, mb_id=mb_id, op_type=1, wire_dtype=wire_id, zero_init=True
-        )
+        if num_tokens > 0:
+            for f, act_f in enumerate(acts):
+                cnt = toks[f]
+                if act_f is not None and cnt > 0:
+                    raw_u8 = act_f.to(device).contiguous().view(torch.uint8).reshape(-1)
+                    nbytes = min(raw_u8.numel(), cnt * act_b)
+                    recv_ring[1, mb_id, f, :nbytes].copy_(raw_u8[:nbytes])
+            _xgk.xmesh_a_combine_scatter_add(
+                recv_ring, pt_t, t2p, out, mb_id=mb_id, op_type=1, wire_dtype=wire_id, zero_init=True
+            )
     else:
         _mode, peer_indices = dispatch_handle
         num_blocks = (hidden_size + 127) // 128
@@ -2237,22 +2255,23 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
 
             # Gate 0: always run reference s0_eager (with wire_dtype='bf16') and compare against active ablation!
             comm.barrier("gate0_start")
+            g0_batch = max(8, args.attn_tp * 2)
             orig_wire_dtype = comm.cfg.wire_dtype
             if args.ref_gate0 and Path(args.ref_gate0).exists():
                 comm.cfg.wire_dtype = orig_wire_dtype
                 g0_ref = torch.load(args.ref_gate0, map_location="cpu")
-                g0_act, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, 4, 1, ablation, seed=777)
+                g0_act, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, g0_batch, 1, ablation, seed=777)
                 comm.barrier("gate0_ref_done")
             else:
                 comm.cfg.wire_dtype = "bf16"
                 saved_abl = runner.ablation
                 runner.ablation = eager_ablation
-                g0_ref, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, 4, 1, eager_ablation, seed=777)
+                g0_ref, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, g0_batch, 1, eager_ablation, seed=777)
                 runner.ablation = saved_abl
                 comm.barrier("gate0_ref_done")
                 comm.cfg.wire_dtype = orig_wire_dtype
                 if ablation.stage_name != "s0_eager":
-                    g0_act, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, 4, 1, ablation, seed=777)
+                    g0_act, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, g0_batch, 1, ablation, seed=777)
                 else:
                     g0_act = g0_ref
             if args.dump_gate0:
@@ -2262,7 +2281,7 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
             gate0_report = compute_gate0_metrics(g0_act, g0_ref)
             gate0_report.update(
                 {
-                    "batch_tokens": 4,
+                    "batch_tokens": g0_batch,
                     "num_layers": num_layers,
                     "ablation_stage": ablation.stage_name,
                     "step_ms": round(g0_timings["total_step_ms"], 3),
