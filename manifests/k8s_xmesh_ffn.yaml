@@ -1,0 +1,98 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-xmesh-ffn-ffn-0
+  namespace: afd-ffn
+  labels:
+    app: glm53-xmesh-afd
+    role: ffn
+    node: "ffn-0"
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: ffn-node-0
+  containers:
+    - name: ffn
+      image: ${IMAGE_REGISTRY}/vllm-openai:v0.32.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: ENABLE_DFKV
+          value: "0"
+        - name: F_GPUS
+          value: "7"
+        - name: NUM_FFN_RANKS
+          value: "7"
+        - name: NUM_ATTENTION_RANKS
+          value: "16"
+        - name: NUM_REDUNDANT_EXPERTS
+          value: "3"
+        - name: FFN_HOST_IP
+          value: "192.0.2.21"
+        - name: XMESH_COORD_HOST
+          value: "198.51.100.11"
+        - name: XMESH_COORD_PORT
+          value: "29555"
+        - name: XMESH_CTRL_PORT
+          value: "29556"
+        - name: XMESH_DEVICES
+          value: "auto"
+        - name: XMESH_RAIL_AFFINITY
+          value: "pcie_1to1"
+        - name: XMESH_DIR
+          value: "${DEPLOY_DIR}/xmesh"
+        - name: BRIDGE_DIR
+          value: "${DEPLOY_DIR}/bridge"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          if [ "${ENABLE_DFKV:-0}" != "0" ]; then
+            echo "ERROR: ENABLE_DFKV must be 0" >&2
+            exit 1
+          fi
+          exec bash ${DEPLOY_DIR}/bridge/start_ffn-0_xmesh_ffn.sh
+      resources:
+        limits:
+          nvidia.com/gpu: "7"
+          cpu: "64"
+          memory: 768Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          nvidia.com/gpu: "7"
+          cpu: "64"
+          memory: 768Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: models
+          mountPath: /models
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: models
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 64Gi
