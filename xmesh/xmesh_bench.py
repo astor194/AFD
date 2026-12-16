@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Real-Hardware Microbenchmark Suite for xmesh_ibverbs (attn-0/attn-1 ROCm <-> ffn-0 CUDA).
+Real-Hardware Microbenchmark Suite for xmesh_ibverbs (ROCm Attention <-> CUDA FFN).
 
 Measures:
   1) 1-layer Dispatch+Combine RTT (P50 / P95 / P99 us) across B = 16,64,128,256,512,1024

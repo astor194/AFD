@@ -10,12 +10,6 @@ Unit tests for xmesh_ibverbs:
   7) Optional live libibverbs.so device probe if compiled on Linux host
 """
 
-import os as _os, sys as _sys
-_REPO_ROOT = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), '..'))
-for _sub in ('overlay', 'routing', 'xmesh', 'bridge', 'kernels', 'tests'):
-    _p = _os.path.join(_REPO_ROOT, _sub)
-    if _os.path.isdir(_p) and _p not in _sys.path:
-        _sys.path.insert(0, _p)
 import ctypes
 import gc
 import os
@@ -34,27 +28,38 @@ except ImportError:
     torch = None  # type: ignore
     HAS_TORCH = False
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "xmesh")))
 
 from xmesh_coord import XMeshCoordClient, XMeshCoordinatorServer, get_coord_timeout_s
 from xmesh_py import (
+    XMESH_ERR_IO,
+    XMESH_ERR_TIMEOUT,
+    XMESH_FAULT_READY_SEQ,
     XMESH_MAX_LAYER_ID,
     XMESH_MAX_MB,
     XMESH_MAX_TOKEN_CNT,
     XMESH_OP_COMBINE,
     XMESH_OP_DISPATCH,
+    XMESH_WIRE_BF16,
+    XMESH_WIRE_FP8_BLK128,
+    GraphProxyHandle,
     MockMeshBus,
     XMeshCConfig,
     XMeshCommunicator,
     XMeshConfig,
+    XMeshDoorbellSlot,
     XMeshRailEndpoint,
+    XMeshRecvReadySlot,
     XMeshStats,
+    XMeshV2Stats,
+    XMeshWatchdogError,
     build_m_to_n_dispatch_plan,
     list_ib_devices,
     pack_imm,
     resolve_pcie_affinity_devices,
     resolve_physical_gpu_id,
     unpack_imm,
+    wire_bytes_per_token,
 )
 
 
@@ -677,6 +682,185 @@ class TestOptionalCompiledLib(unittest.TestCase):
             self.skipTest("libxmesh_ibverbs.so not built on this dev host (expected on macOS)")
         devs = list_ib_devices(active_only=True, lib_path=so_path)
         self.assertIsInstance(devs, list)
+
+
+class TestV2GraphProxyAndWireDtype(unittest.TestCase):
+    def test_v2_ctypes_layout_and_wire_math(self) -> None:
+        self.assertEqual(ctypes.sizeof(XMeshDoorbellSlot), 832)
+        self.assertEqual(XMeshDoorbellSlot.go_seq.offset, 0)
+        self.assertEqual(XMeshDoorbellSlot.op_type.offset, 4)
+        self.assertEqual(XMeshDoorbellSlot.mb_id.offset, 8)
+        self.assertEqual(XMeshDoorbellSlot.layer_id.offset, 12)
+        self.assertEqual(XMeshDoorbellSlot.wire_dtype.offset, 16)
+        self.assertEqual(XMeshDoorbellSlot.peer_tokens.offset, 20)
+        self.assertEqual(XMeshDoorbellSlot.peer_nbytes.offset, 280)
+
+        self.assertEqual(ctypes.sizeof(XMeshRecvReadySlot), 320)
+        self.assertEqual(XMeshRecvReadySlot.ready_seq.offset, 0)
+        self.assertEqual(XMeshRecvReadySlot.matched_layer_id.offset, 4)
+        self.assertEqual(XMeshRecvReadySlot.peer_tokens.offset, 8)
+        self.assertEqual(XMeshRecvReadySlot.error_code.offset, 264)
+        self.assertEqual(ctypes.sizeof(XMeshV2Stats), 48)
+
+        self.assertEqual(wire_bytes_per_token(XMESH_WIRE_BF16, 6144, 68), 12356)
+        self.assertEqual(wire_bytes_per_token(XMESH_WIRE_FP8_BLK128, 6144, 68), 6404)
+        self.assertEqual(wire_bytes_per_token("bf16", 6144, 0), 12288)
+        self.assertEqual(wire_bytes_per_token("fp8_blk128", 6144, 0), 6336)
+
+    def _run_proxy_roundtrip_and_watchdog(self, backend: str) -> None:
+        import time
+
+        with GraphProxyHandle(
+            num_peers=8,
+            max_microbatches=2,
+            wire_dtype="fp8_blk128",
+            watchdog_timeout_ms=50,
+            backend=backend,
+            mock_loopback=True,
+        ) as proxy:
+            for layer in range(10):
+                mb = layer % 2
+                toks = [layer + p for p in range(8)]
+                nbytes = [128 if p == 0 else t * 6404 for p, t in enumerate(toks)]
+                seq = proxy.ring_doorbell(XMESH_OP_DISPATCH, mb, layer, toks, nbytes)
+                matched_layer, r_toks, err = proxy.wait_ready(XMESH_OP_DISPATCH, mb, expected_seq=seq, timeout_ms=2000)
+                self.assertEqual(err, 0)
+                self.assertEqual(matched_layer, layer)
+                self.assertEqual(r_toks, toks)
+
+            st = proxy.get_v2_stats()
+            self.assertEqual(st["proxy_doorbell_ops"], 10)
+            self.assertEqual(st["proxy_ready_wakeups"], 10)
+            self.assertGreaterEqual(st["proxy_inline_posts"], 10)
+
+            # Watchdog timeout test
+            proxy.set_mock_loopback(False)
+            t0 = time.monotonic()
+            proxy.ring_doorbell(XMESH_OP_DISPATCH, 0, 15, [4] * 8, [4 * 6404] * 8)
+            with self.assertRaises(XMeshWatchdogError) as ctx_err:
+                proxy.wait_ready(XMESH_OP_COMBINE, 0, timeout_ms=1000, raise_on_error=True)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertEqual(ctx_err.exception.error_code, XMESH_ERR_TIMEOUT)
+            self.assertGreaterEqual(elapsed_ms, 35.0)
+            self.assertLess(elapsed_ms, 300.0)
+
+            # Drain paired DISPATCH slot wakeup from timeout before fault test
+            _, _, err0 = proxy.wait_ready(XMESH_OP_DISPATCH, 0, timeout_ms=500, raise_on_error=False)
+            self.assertEqual(err0, XMESH_ERR_TIMEOUT)
+            self.assertEqual(int(proxy.arrays.recv_flags[0].ready_seq), XMESH_FAULT_READY_SEQ)
+
+            # [X2] Residual doorbells during latched error must fast-fail in <10ms
+            t_res = time.monotonic()
+            for ly in range(16, 40):
+                proxy.ring_doorbell(XMESH_OP_DISPATCH, ly % 2, ly, [2] * 8, [2 * 6404] * 8)
+                _, _, r_err = proxy.wait_ready(XMESH_OP_COMBINE, ly % 2, timeout_ms=200, raise_on_error=False)
+                self.assertEqual(r_err, XMESH_ERR_TIMEOUT)
+            self.assertLess((time.monotonic() - t_res) * 1000.0, 20.0)
+
+            # Reset fault & test async fault injection
+            proxy.reset_fault()
+            proxy.inject_fault(XMESH_ERR_IO)
+            _, _, err_inj = proxy.wait_ready(XMESH_OP_DISPATCH, 1, timeout_ms=500, raise_on_error=False)
+            self.assertEqual(err_inj, XMESH_ERR_IO)
+            self.assertEqual(int(proxy.arrays.recv_flags[1].ready_seq), XMESH_FAULT_READY_SEQ)
+
+            # Reset again and verify normal loopback resumes
+            proxy.reset_fault()
+            proxy.set_mock_loopback(True)
+            proxy.ring_doorbell(XMESH_OP_DISPATCH, 0, 77, [5] * 8, [5 * 6404] * 8)
+            ml2, rtoks2, err2 = proxy.wait_ready(XMESH_OP_DISPATCH, 0, timeout_ms=500)
+            self.assertEqual(err2, 0)
+            self.assertEqual(ml2, 77)
+            self.assertEqual(rtoks2, [5] * 8)
+
+    def test_graph_proxy_cpp_mock_and_py_mock(self) -> None:
+        self._run_proxy_roundtrip_and_watchdog("cpp_mock")
+        self._run_proxy_roundtrip_and_watchdog("py_mock")
+
+    def test_fp8_blk128_bidirectional_dispatch_and_combine(self) -> None:
+        """[X4] Verify XMeshCommunicator with wire_dtype='fp8_blk128' for both uint8 & auto-quantized BF16."""
+        bus = MockMeshBus()
+        H = 6144
+        K = 8
+        meta_ints = 1 + 2 * K  # 17 ints = 68 B/tok
+        per_tok_fp8 = 6336     # 6144 + 48*4
+
+        a_comm = XMeshCommunicator(
+            XMeshConfig(
+                role="A", role_rank=0, num_a=1, num_f=2,
+                hidden_size=H, meta_ints_per_token=meta_ints,
+                max_tokens_per_peer=16, max_microbatches=2,
+                device="cpu", backend="mock", wire_dtype="fp8_blk128",
+            ),
+            mock_bus=bus,
+        )
+        f_comms = [
+            XMeshCommunicator(
+                XMeshConfig(
+                    role="F", role_rank=f, num_a=1, num_f=2,
+                    hidden_size=H, meta_ints_per_token=meta_ints,
+                    max_tokens_per_peer=16, max_microbatches=2,
+                    device="cpu", backend="mock", wire_dtype="fp8_blk128",
+                ),
+                mock_bus=bus,
+            )
+            for f in range(2)
+        ]
+
+        # Test 1: Pre-encoded uint8 [tok, 6336] (like afd_v2_fused_bench s3/s4) + 0-token shard on F1
+        rng = np.random.default_rng(2026)
+        raw_u8 = rng.integers(0, 120, size=(4, per_tok_fp8), dtype=np.uint8)
+        meta_i32 = rng.integers(0, 100, size=(4, meta_ints), dtype=np.int32)
+        if HAS_TORCH:
+            act0 = torch.from_numpy(raw_u8)
+            m0 = torch.from_numpy(meta_i32)
+        else:
+            act0 = raw_u8
+            m0 = meta_i32
+
+        a_comm.dispatch_async(0, 3, [act0, None], peer_metadata=[m0, None], peer_token_counts=[4, 0], sync_stream=False)
+        for f in range(2):
+            r_acts, r_metas, r_toks = f_comms[f].wait_dispatch(0, meta_ints_per_token=meta_ints)
+            if f == 0:
+                self.assertEqual(r_toks, [4])
+                self.assertEqual(tuple(r_acts[0].shape), (4, per_tok_fp8))
+                got_u8 = r_acts[0].numpy() if HAS_TORCH else r_acts[0]
+                self.assertTrue(np.array_equal(got_u8, raw_u8))
+                f_comms[f].combine_async(0, 3, [r_acts[0]], peer_token_counts=[4], sync_stream=False)
+            else:
+                self.assertEqual(r_toks, [0])
+                self.assertEqual(tuple(r_acts[0].shape), (0, per_tok_fp8))
+                f_comms[f].combine_async(0, 3, [None], peer_token_counts=[0], sync_stream=False)
+
+        c_acts, _, c_toks = a_comm.wait_combine(0, meta_ints_per_token=0)
+        self.assertEqual(c_toks, [4, 0])
+        self.assertEqual(tuple(c_acts[0].shape), (4, per_tok_fp8))
+        self.assertEqual(tuple(c_acts[1].shape), (0, per_tok_fp8))
+        got_comb = c_acts[0].numpy() if HAS_TORCH else c_acts[0]
+        self.assertTrue(np.array_equal(got_comb, raw_u8))
+
+        st_a = a_comm.get_stats()
+        st_f0 = f_comms[0].get_stats()
+        self.assertEqual(st_a["dispatch_bytes"], 4 * 6404)
+        self.assertEqual(st_f0["combine_bytes"], 4 * 6336)
+
+        # Test 2: Auto-quantize BF16/float32 input -> FP8_BLK128 on dispatch_async
+        f32_in = rng.normal(0.0, 1.0, size=(3, H)).astype(np.float32)
+        in_bf16 = torch.from_numpy(f32_in).to(torch.bfloat16) if HAS_TORCH else ((f32_in.view(np.uint32) >> 16).astype(np.uint16))
+        m1_np = rng.integers(0, 100, size=(3, meta_ints), dtype=np.int32)
+        m1 = torch.from_numpy(m1_np) if HAS_TORCH else m1_np
+        a_comm.dispatch_async(1, 4, [None, in_bf16], peer_metadata=[None, m1], peer_token_counts=[0, 3], sync_stream=False)
+        for f in range(2):
+            r_acts, _, r_toks = f_comms[f].wait_dispatch(1, meta_ints_per_token=meta_ints)
+            if f == 1:
+                self.assertEqual(r_toks, [3])
+                self.assertEqual(tuple(r_acts[0].shape), (3, per_tok_fp8))
+            else:
+                self.assertEqual(r_toks, [0])
+
+        a_comm.close()
+        for fc in f_comms:
+            fc.close()
 
 
 if __name__ == "__main__":

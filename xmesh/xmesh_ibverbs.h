@@ -22,6 +22,11 @@ extern "C" {
 #define XMESH_RAIL_STRIPE     1
 #define XMESH_RAIL_AUTO       2
 
+/* Wire protocol dtype modes (v2) */
+#define XMESH_WIRE_BF16       0
+#define XMESH_WIRE_FP8_BLK128 1
+#define XMESH_FP8_BLOCK_SIZE  128
+
 /* Error codes */
 #define XMESH_OK              0
 #define XMESH_ERR_INVAL      -22
@@ -31,11 +36,15 @@ extern "C" {
 #define XMESH_ERR_NODEV      -19
 
 /* Limits */
-#define XMESH_MAX_RAILS       16
-#define XMESH_MAX_MB          8
-#define XMESH_MAX_LAYER_ID    511
-#define XMESH_MAX_TOKEN_CNT   ((1u << 18) - 1u) /* 262143 */
-#define XMESH_DEV_NAME_LEN    64
+#define XMESH_MAX_RAILS          16
+#define XMESH_MAX_MB             8
+#define XMESH_MAX_LAYER_ID       511
+#define XMESH_MAX_TOKEN_CNT      ((1u << 18) - 1u) /* 262143 */
+#define XMESH_DEV_NAME_LEN       64
+#define XMESH_MAX_DOORBELL_PEERS 64
+#define XMESH_DEFAULT_WATCHDOG_MS 50
+#define XMESH_INLINE_THRESHOLD   256
+#define XMESH_FAULT_READY_SEQ    0x3FFFFFFFu
 
 /*
  * 32-bit Immediate Data layout (wire: network byte order via htonl/ntohl):
@@ -70,6 +79,28 @@ static inline void xmesh_unpack_imm(
     if (mb_id)       *mb_id       = (imm >> 27) & 0x7u;
     if (layer_id)    *layer_id    = (imm >> 18) & 0x1FFu;
     if (token_count) *token_count = imm & 0x3FFFFu;
+}
+
+/*
+ * Exact wire bytes per token for a given wire_dtype, hidden_size, and metadata bytes/token:
+ *   - XMESH_WIRE_BF16:       hidden_size * 2 + meta_bytes_per_token
+ *   - XMESH_WIRE_FP8_BLK128: hidden_size * 1 + ceil(hidden_size / 128) * 4 + meta_bytes_per_token
+ * Example (GLM-5.3 hidden_size=6144, dispatch meta=68B, combine meta=0B):
+ *   - Dispatch BF16: 12,356 B/tok -> FP8_BLK128: 6,404 B/tok (-48.2%)
+ *   - Combine  BF16: 12,288 B/tok -> FP8_BLK128: 6,336 B/tok (-48.4%)
+ */
+static inline uint64_t xmesh_wire_bytes_per_token(
+    uint32_t wire_dtype,
+    uint32_t hidden_size,
+    uint32_t meta_bytes_per_token) {
+    uint64_t act_bytes = 0;
+    if (wire_dtype == XMESH_WIRE_FP8_BLK128) {
+        uint64_t num_blocks = ((uint64_t)hidden_size + XMESH_FP8_BLOCK_SIZE - 1u) / XMESH_FP8_BLOCK_SIZE;
+        act_bytes = (uint64_t)hidden_size + num_blocks * 4ULL;
+    } else {
+        act_bytes = (uint64_t)hidden_size * 2ULL;
+    }
+    return act_bytes + (uint64_t)meta_bytes_per_token;
 }
 
 typedef struct xmesh_rail_endpoint {
@@ -117,6 +148,42 @@ typedef struct xmesh_stats {
     uint64_t rx_reposts;
 } xmesh_stats_t;
 
+/*
+ * Graph-capturable doorbell descriptor placed in pinned, GPU-mapped host memory (64B aligned).
+ */
+typedef struct __attribute__((aligned(64))) xmesh_doorbell_slot {
+    volatile uint32_t go_seq;            /* GPU writes monotonic seq after writing send_buf */
+    uint32_t          op_type;           /* 0=DISPATCH, 1=COMBINE */
+    uint32_t          mb_id;             /* 0..XMESH_MAX_MB-1 */
+    uint32_t          layer_id;          /* 0..511 */
+    uint32_t          wire_dtype;        /* 0=BF16, 1=FP8_E4M3FN_BLK128 */
+    uint32_t          peer_tokens[XMESH_MAX_DOORBELL_PEERS]; /* filled by GPU pack kernel, zero host sync */
+    uint32_t          _pad0;             /* explicit 8-byte alignment padding */
+    uint64_t          peer_nbytes[XMESH_MAX_DOORBELL_PEERS]; /* payload byte count per peer */
+} xmesh_doorbell_slot_t;
+
+/*
+ * Graph-capturable receive readiness descriptor placed in pinned, GPU-mapped host memory (64B aligned).
+ */
+typedef struct __attribute__((aligned(64))) xmesh_recv_ready_slot {
+    volatile uint32_t ready_seq;         /* C++ proxy thread writes monotonic seq after all peer CQEs */
+    uint32_t          matched_layer_id;
+    uint32_t          peer_tokens[XMESH_MAX_DOORBELL_PEERS]; /* read directly by GPU unpack kernel */
+    volatile int32_t  error_code;        /* non-zero triggers fast-fail circuit breaker (M4) */
+} xmesh_recv_ready_slot_t;
+
+/*
+ * Extended v2 proxy telemetry (optional query via xmesh_get_v2_stats).
+ */
+typedef struct xmesh_v2_stats {
+    uint64_t proxy_doorbell_ops;
+    uint64_t proxy_inline_posts;
+    uint64_t proxy_chained_batches;
+    uint64_t proxy_ready_wakeups;
+    uint64_t proxy_watchdog_trips;
+    uint64_t proxy_async_faults;
+} xmesh_v2_stats_t;
+
 typedef struct xmesh_ctx xmesh_ctx_t;
 
 /*
@@ -131,6 +198,12 @@ int xmesh_list_devices(char* out_buf, size_t buf_len, int active_only);
  * Does NOT allocate or register ring buffers yet.
  */
 int xmesh_create(const xmesh_config_t* cfg, xmesh_ctx_t** out_ctx);
+
+/*
+ * Create an in-memory mock xmesh context (no IB hardware required; works on macOS & Linux).
+ * Supports xmesh_start_graph_proxy, million-op loopback stress, and watchdog fault injection.
+ */
+int xmesh_create_mock(const xmesh_config_t* cfg, xmesh_ctx_t** out_ctx);
 
 /*
  * Probe whether ibv_reg_mr succeeds on a GPU device pointer across all open rails.
@@ -255,9 +328,73 @@ int xmesh_wait_op(
 int xmesh_flush_sends(xmesh_ctx_t* ctx, int32_t mb_id, int32_t timeout_ms);
 
 /*
+ * v2 Graph-Safe Lockless Proxy Thread API (M1 / M2 / M4):
+ * Starts a dedicated NUMA-pinned C++ busy-poll proxy thread servicing
+ * send_doorbells[2 * max_microbatches] and recv_flags[2 * max_microbatches].
+ *   - cpu_core_id >= 0 pins thread via pthread_setaffinity_np on Linux.
+ *   - watchdog_timeout_ms <= 0 defaults to XMESH_DEFAULT_WATCHDOG_MS (50ms).
+ */
+int xmesh_start_graph_proxy(
+    xmesh_ctx_t* ctx,
+    int32_t cpu_core_id,
+    xmesh_doorbell_slot_t* send_doorbells,
+    xmesh_recv_ready_slot_t* recv_flags,
+    int32_t watchdog_timeout_ms);
+
+int xmesh_stop_graph_proxy(xmesh_ctx_t* ctx);
+
+/*
+ * Allocate / free 64B-aligned mlock'd doorbell & recv-ready arrays.
+ */
+int xmesh_alloc_doorbell_arrays(
+    int32_t max_microbatches,
+    xmesh_doorbell_slot_t** out_send_doorbells,
+    xmesh_recv_ready_slot_t** out_recv_flags);
+
+void xmesh_free_doorbell_arrays(
+    xmesh_doorbell_slot_t* send_doorbells,
+    xmesh_recv_ready_slot_t* recv_flags);
+
+/*
+ * Mock & Fault-Injection controls for Graph Proxy testing (M1/M4).
+ */
+int xmesh_graph_proxy_set_mock_loopback(xmesh_ctx_t* ctx, int32_t enable);
+int xmesh_graph_proxy_inject_fault(xmesh_ctx_t* ctx, int32_t error_code);
+int xmesh_graph_proxy_arm_watchdog(xmesh_ctx_t* ctx, int32_t op_type, int32_t mb_id);
+int xmesh_graph_proxy_reset_fault(xmesh_ctx_t* ctx);
+
+/*
+ * Acquire/Release host doorbell & poll helpers (C11/GCC atomic memory barriers).
+ */
+int xmesh_ring_doorbell_host(
+    xmesh_doorbell_slot_t* send_doorbells,
+    int32_t max_microbatches,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t layer_id,
+    uint32_t wire_dtype,
+    int32_t num_peers,
+    const uint32_t* peer_tokens,
+    const uint64_t* peer_nbytes,
+    uint32_t* out_go_seq);
+
+int xmesh_poll_ready_host(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code);
+
+/*
  * Retrieve runtime statistics and last error message.
  */
 void xmesh_get_stats(const xmesh_ctx_t* ctx, xmesh_stats_t* out_stats);
+void xmesh_get_v2_stats(const xmesh_ctx_t* ctx, xmesh_v2_stats_t* out_stats);
 const char* xmesh_last_error(const xmesh_ctx_t* ctx);
 int32_t xmesh_get_mr_mode(const xmesh_ctx_t* ctx);
 int32_t xmesh_get_num_rails(const xmesh_ctx_t* ctx);

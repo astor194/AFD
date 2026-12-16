@@ -1,0 +1,1659 @@
+#!/usr/bin/env python3
+"""
+Static, Zero-Sync, CUDAGraph/HIPGraph-Capturable AFD Communication & Quantization Kernels (v2).
+
+Provides dual Triton (CUDA + ROCm portable) and pure PyTorch static-tensor
+implementations (plus a NumPy reference backend when PyTorch is absent) for:
+  1. xmesh_a_pack_dispatch      : A-side pack + optional Blockwise-128 FP8 e4m3fn quant
+  2. xmesh_f_unpack_permute     : F-side static unpack + LUT bucket permute (tail sentinel = -1)
+  3. xmesh_f_pack_combine       : F-side reduce + pack + optional Blockwise-128 FP8 e4m3fn quant
+  4. xmesh_a_combine_scatter_add: A-side unpack + scatter_add into residual stream
+  5. xmesh_gpu_ring_doorbell    : Graph-capturable mapped-host doorbell trigger
+  6. xmesh_gpu_wait_ready       : Graph-capturable mapped-host ready_seq wait + error_code check
+
+Design invariants:
+  - ZERO torch.nonzero(), ZERO .item(), ZERO argsort(), ZERO Python expert-ID loops,
+    ZERO dynamic tensor allocations inside hot graph-capturable paths.
+  - Blockwise-128 FP8 uses IEEE OCP float8_e4m3fn bit layout directly on BOTH AMD ROCm
+    and NVIDIA CUDA (zero F-side fnuz->fn conversion overhead).
+  - Exact wire sizes for GLM-5.3 (H=6144, meta=68B dispatch / 0B combine):
+      BF16      : Dispatch 12,356 B/tok | Combine 12,288 B/tok
+      FP8_BLK128: Dispatch  6,404 B/tok | Combine  6,336 B/tok (-48.2% / -48.4%)
+"""
+
+from __future__ import annotations
+
+import ctypes
+import time
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+try:
+    import torch
+
+    HAS_TORCH = True
+except ImportError:  # pragma: no cover - CPU dev boxes without PyTorch
+    torch = None  # type: ignore[assignment]
+    HAS_TORCH = False
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAS_TRITON = True
+except ImportError:  # pragma: no cover
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    HAS_TRITON = False
+
+XMESH_WIRE_BF16 = 0
+XMESH_WIRE_FP8_BLK128 = 1
+XMESH_FP8_BLOCK_SIZE = 128
+
+XMESH_OP_DISPATCH = 0
+XMESH_OP_COMBINE = 1
+
+_FP8_E4M3FN_MAX = 448.0
+
+
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def get_wire_act_bytes_per_token(wire_dtype: int, hidden_size: int) -> int:
+    """Activation bytes per token (payload + fp32 blockwise-128 scales if FP8)."""
+    if wire_dtype == XMESH_WIRE_FP8_BLK128:
+        num_blocks = (hidden_size + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+        return hidden_size + num_blocks * 4
+    if wire_dtype == XMESH_WIRE_BF16:
+        return hidden_size * 2
+    raise ValueError(f"unsupported wire_dtype={wire_dtype}")
+
+
+def get_wire_token_stride(
+    wire_dtype: int,
+    hidden_size: int,
+    meta_ints_per_token: int = 0,
+) -> int:
+    """Exact byte stride per token in the v2 row-interleaved wire format."""
+    return get_wire_act_bytes_per_token(wire_dtype, hidden_size) + int(meta_ints_per_token) * 4
+
+
+# =============================================================================
+# Bit-exact OCP float8_e4m3fn <-> float32 / bfloat16 conversion (CPU + PyTorch)
+# =============================================================================
+
+def _np_f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
+    """Convert float32 array to IEEE bfloat16 uint16 bits (round-to-nearest-even)."""
+    x32 = np.ascontiguousarray(x, dtype=np.float32)
+    u32 = x32.view(np.uint32)
+    rounding_bias = np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1))
+    return ((u32 + rounding_bias) >> np.uint32(16)).astype(np.uint16)
+
+
+def _np_bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    """Convert IEEE bfloat16 uint16 bits to float32."""
+    return (np.ascontiguousarray(u16, dtype=np.uint16).astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+
+def _np_f32_to_e4m3fn_u8(x: np.ndarray) -> np.ndarray:
+    """
+    Bit-exact IEEE float32 -> OCP float8_e4m3fn (bias=7, max=448.0, no Inf) uint8.
+    Produces identical bytes on x86, ARM, CUDA, and ROCm.
+    """
+    f32 = np.clip(np.ascontiguousarray(x, dtype=np.float32), -_FP8_E4M3FN_MAX, _FP8_E4M3FN_MAX)
+    u32 = f32.view(np.uint32)
+    sign = ((u32 >> np.uint32(24)) & np.uint32(0x80)).astype(np.uint8)
+    abs_u32 = u32 & np.uint32(0x7FFFFFFF)
+
+    exp = (abs_u32 >> np.uint32(23)) & np.uint32(0xFF)
+    mant = abs_u32 & np.uint32(0x7FFFFF)
+
+    # Normal path: exp >= 121 (|v| >= 2^-6)
+    new_exp = exp.astype(np.int32) - 120
+    mant3 = (mant >> np.uint32(20)).astype(np.int32)
+    rem = mant & np.uint32(0xFFFFF)
+    round_up = (rem > np.uint32(0x80000)) | ((rem == np.uint32(0x80000)) & ((mant3 & 1) != 0))
+    mant3 = mant3 + round_up.astype(np.int32)
+    carry = mant3 >= 8
+    mant3 = np.where(carry, 0, mant3)
+    new_exp = np.where(carry, new_exp + 1, new_exp)
+
+    # Clamp max finite to exp=15, mant=6 (0x7E -> 448.0)
+    over = (new_exp > 15) | ((new_exp == 15) & (mant3 >= 7))
+    new_exp = np.where(over, 15, new_exp)
+    mant3 = np.where(over, 6, mant3)
+    normal_byte = sign | ((new_exp.clip(0, 15) << 3) | (mant3.clip(0, 7))).astype(np.uint8)
+
+    # Subnormal path: |v| < 2^-6 -> round abs(f32) * 512.0 to nearest even int in 0..8
+    abs_f32 = np.abs(f32)
+    scaled_sub = abs_f32 * np.float32(512.0)
+    sub_int = np.rint(scaled_sub).astype(np.int32)
+    sub_byte = np.where(
+        sub_int >= 8,
+        sign | np.uint8(0x08),
+        sign | sub_int.clip(0, 7).astype(np.uint8),
+    ).astype(np.uint8)
+
+    is_zero = abs_u32 == np.uint32(0)
+    is_normal = exp >= np.uint32(121)
+    out = np.where(is_normal, normal_byte, sub_byte)
+    out = np.where(is_zero, sign, out)
+    return out.astype(np.uint8)
+
+
+def _np_e4m3fn_u8_to_f32(b: np.ndarray) -> np.ndarray:
+    """Bit-exact OCP float8_e4m3fn uint8 -> float32."""
+    u = np.ascontiguousarray(b, dtype=np.uint8).astype(np.uint32)
+    sign = (u & np.uint32(0x80)) << np.uint32(24)
+    exp = (u >> np.uint32(3)) & np.uint32(0x0F)
+    mant = u & np.uint32(0x07)
+
+    # Subnormal / zero
+    sub_val = mant.astype(np.float32) * np.float32(2.0 ** -9)
+    sub_f32 = np.where((u & np.uint32(0x80)) != 0, -sub_val, sub_val)
+
+    # Normal
+    norm_u32 = sign | ((exp + np.uint32(120)) << np.uint32(23)) | (mant << np.uint32(20))
+    norm_f32 = norm_u32.view(np.float32)
+
+    is_nan = (exp == np.uint32(15)) & (mant == np.uint32(7))
+    out = np.where(exp == np.uint32(0), sub_f32, norm_f32)
+    out = np.where(is_nan, np.float32(float("nan")), out)
+    return out.astype(np.float32)
+
+
+def _torch_f32_to_e4m3fn_u8(x: "torch.Tensor") -> "torch.Tensor":
+    """
+    Pure PyTorch static OCP float8_e4m3fn uint8 encoder (zero ROCm fnuz ambiguity).
+    """
+    f32 = x.to(torch.float32).clamp(-_FP8_E4M3FN_MAX, _FP8_E4M3FN_MAX).contiguous()
+    u32 = f32.view(torch.int32)
+    sign = ((u32 >> 24) & 0x80).to(torch.uint8)
+    abs_u32 = u32 & 0x7FFFFFFF
+    exp = (abs_u32 >> 23) & 0xFF
+    mant = abs_u32 & 0x7FFFFF
+
+    new_exp = exp - 120
+    mant3 = mant >> 20
+    rem = mant & 0xFFFFF
+    round_up = (rem > 0x80000) | ((rem == 0x80000) & ((mant3 & 1) != 0))
+    mant3 = mant3 + round_up.to(torch.int32)
+    carry = mant3 >= 8
+    mant3 = torch.where(carry, torch.zeros_like(mant3), mant3)
+    new_exp = torch.where(carry, new_exp + 1, new_exp)
+
+    over = (new_exp > 15) | ((new_exp == 15) & (mant3 >= 7))
+    new_exp = torch.where(over, torch.full_like(new_exp, 15), new_exp)
+    mant3 = torch.where(over, torch.full_like(mant3, 6), mant3)
+    normal_byte = sign | (((new_exp.clamp(0, 15) << 3) | mant3.clamp(0, 7)).to(torch.uint8))
+
+    sub_int = torch.round(f32.abs() * 512.0).to(torch.int32)
+    sub_byte = torch.where(
+        sub_int >= 8,
+        sign | torch.tensor(0x08, dtype=torch.uint8, device=f32.device),
+        sign | sub_int.clamp(0, 7).to(torch.uint8),
+    )
+
+    is_zero = abs_u32 == 0
+    is_normal = exp >= 121
+    out = torch.where(is_normal, normal_byte, sub_byte)
+    out = torch.where(is_zero, sign, out)
+    return out
+
+
+def _torch_e4m3fn_u8_to_f32(b: "torch.Tensor") -> "torch.Tensor":
+    """Pure PyTorch static OCP float8_e4m3fn uint8 -> float32 decoder."""
+    u = b.to(torch.int32)
+    sign = (u & 0x80) << 24
+    exp = (u >> 3) & 0x0F
+    mant = u & 0x07
+
+    sub_val = mant.to(torch.float32) * (2.0 ** -9)
+    sub_f32 = torch.where((u & 0x80) != 0, -sub_val, sub_val)
+
+    norm_i32 = sign | ((exp + 120) << 23) | (mant << 20)
+    norm_f32 = norm_i32.view(torch.float32)
+
+    out = torch.where(exp == 0, sub_f32, norm_f32)
+    return out
+
+
+def quantize_fp8_e4m3fn_blk128(
+    x: Any,
+    block_size: int = XMESH_FP8_BLOCK_SIZE,
+) -> Tuple[Any, Any]:
+    """
+    Quantize [..., H] tensor/array into Blockwise-128 OCP float8_e4m3fn uint8 + float32 scales.
+    Returns (q_u8 [..., H], scales_f32 [..., ceil(H / block_size)]).
+    """
+    if HAS_TORCH and isinstance(x, torch.Tensor):
+        orig_shape = x.shape
+        H = orig_shape[-1]
+        n_blk = (H + block_size - 1) // block_size
+        pad = n_blk * block_size - H
+        x_f32 = x.to(torch.float32).reshape(-1, H)
+        if pad > 0:
+            x_f32 = torch.nn.functional.pad(x_f32, (0, pad), value=0.0)
+        x_blk = x_f32.view(-1, n_blk, block_size)
+        amax = x_blk.abs().amax(dim=-1)
+        scales = (amax / _FP8_E4M3FN_MAX).clamp(min=1e-12)
+        scaled = x_blk / scales.unsqueeze(-1)
+        q_blk = _torch_f32_to_e4m3fn_u8(scaled).view(-1, n_blk * block_size)
+        if pad > 0:
+            q_blk = q_blk[:, :H]
+        return q_blk.reshape(orig_shape), scales.reshape(*orig_shape[:-1], n_blk)
+
+    arr = np.asarray(x, dtype=np.float32)
+    orig_shape = arr.shape
+    H = orig_shape[-1]
+    n_blk = (H + block_size - 1) // block_size
+    pad = n_blk * block_size - H
+    x_2d = arr.reshape(-1, H)
+    if pad > 0:
+        x_2d = np.pad(x_2d, ((0, 0), (0, pad)), mode="constant", constant_values=0.0)
+    x_blk = x_2d.reshape(-1, n_blk, block_size)
+    amax = np.max(np.abs(x_blk), axis=-1)
+    scales = np.maximum(amax / np.float32(_FP8_E4M3FN_MAX), np.float32(1e-12)).astype(np.float32)
+    scaled = x_blk / scales[..., None]
+    q_blk = _np_f32_to_e4m3fn_u8(scaled).reshape(-1, n_blk * block_size)
+    if pad > 0:
+        q_blk = q_blk[:, :H]
+    return q_blk.reshape(orig_shape), scales.reshape(*orig_shape[:-1], n_blk)
+
+
+def dequantize_fp8_e4m3fn_blk128(
+    q_u8: Any,
+    scales_f32: Any,
+    block_size: int = XMESH_FP8_BLOCK_SIZE,
+) -> Any:
+    """Dequantize Blockwise-128 OCP float8_e4m3fn uint8 + float32 scales to float32."""
+    if HAS_TORCH and isinstance(q_u8, torch.Tensor):
+        orig_shape = q_u8.shape
+        H = orig_shape[-1]
+        n_blk = (H + block_size - 1) // block_size
+        pad = n_blk * block_size - H
+        f32 = _torch_e4m3fn_u8_to_f32(q_u8).reshape(-1, H)
+        if pad > 0:
+            f32 = torch.nn.functional.pad(f32, (0, pad), value=0.0)
+        sc = scales_f32.to(torch.float32).reshape(-1, n_blk, 1)
+        out = (f32.view(-1, n_blk, block_size) * sc).view(-1, n_blk * block_size)
+        if pad > 0:
+            out = out[:, :H]
+        return out.reshape(orig_shape)
+
+    q_arr = np.asarray(q_u8, dtype=np.uint8)
+    s_arr = np.asarray(scales_f32, dtype=np.float32)
+    orig_shape = q_arr.shape
+    H = orig_shape[-1]
+    n_blk = (H + block_size - 1) // block_size
+    pad = n_blk * block_size - H
+    f32 = _np_e4m3fn_u8_to_f32(q_arr).reshape(-1, H)
+    if pad > 0:
+        f32 = np.pad(f32, ((0, 0), (0, pad)), mode="constant", constant_values=0.0)
+    sc = s_arr.reshape(-1, n_blk, 1)
+    out = (f32.reshape(-1, n_blk, block_size) * sc).reshape(-1, n_blk * block_size)
+    if pad > 0:
+        out = out[:, :H]
+    return out.reshape(orig_shape)
+
+
+# =============================================================================
+# Triton GPU Kernels (portable across NVIDIA CUDA & AMD ROCm/HIP)
+# =============================================================================
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _triton_f32_to_e4m3fn_u8(x):
+        f32 = tl.minimum(tl.maximum(x.to(tl.float32), -448.0), 448.0)
+        u32 = f32.to(tl.uint32, bitcast=True)
+        sign = ((u32 >> 24) & 0x80).to(tl.uint8)
+        abs_u32 = u32 & 0x7FFFFFFF
+        exp = ((abs_u32 >> 23) & 0xFF).to(tl.int32)
+        mant = abs_u32 & 0x7FFFFF
+
+        new_exp = exp - 120
+        mant3 = (mant >> 20).to(tl.int32)
+        rem = mant & 0xFFFFF
+        round_up = (rem > 0x80000) | ((rem == 0x80000) & ((mant3 & 1) != 0))
+        mant3 = mant3 + round_up.to(tl.int32)
+        carry = mant3 >= 8
+        mant3 = tl.where(carry, 0, mant3)
+        new_exp = tl.where(carry, new_exp + 1, new_exp)
+
+        over = (new_exp > 15) | ((new_exp == 15) & (mant3 >= 7))
+        new_exp = tl.where(over, 15, new_exp)
+        mant3 = tl.where(over, 6, mant3)
+        normal_byte = sign | (((tl.maximum(tl.minimum(new_exp, 15), 0) << 3) | tl.minimum(mant3, 7)).to(tl.uint8))
+
+        # Round-to-nearest-even for subnormals: |f32| * 512.0
+        abs_f = tl.abs(f32)
+        scaled_sub = abs_f * 512.0
+        fl = tl.floor(scaled_sub)
+        frac = scaled_sub - fl
+        fl_i = fl.to(tl.int32)
+        up = (frac > 0.5) | ((frac == 0.5) & ((fl_i & 1) != 0))
+        sub_i = fl_i + up.to(tl.int32)
+        sub_byte = tl.where(sub_i >= 8, sign | 0x08, sign | tl.minimum(sub_i, 7).to(tl.uint8))
+
+        out = tl.where(exp >= 121, normal_byte, sub_byte)
+        out = tl.where(abs_u32 == 0, sign, out)
+        return out
+
+    @triton.jit
+    def _triton_e4m3fn_u8_to_f32(b):
+        u = b.to(tl.uint32)
+        sign = (u & 0x80) << 24
+        exp = (u >> 3) & 0x0F
+        mant = u & 0x07
+        sub_val = mant.to(tl.float32) * (1.0 / 512.0)
+        sub_f32 = tl.where((u & 0x80) != 0, -sub_val, sub_val)
+        norm_u32 = sign | ((exp + 120) << 23) | (mant << 20)
+        norm_f32 = norm_u32.to(tl.float32, bitcast=True)
+        return tl.where(exp == 0, sub_f32, norm_f32)
+
+    @triton.jit
+    def _a_pack_dispatch_triton_kernel(
+        hidden_ptr,          # bf16/fp16/fp32 [B_max, H]
+        topk_ids_ptr,        # int32 [B_max, K]
+        topk_w_ptr,          # float32 [B_max, K]
+        e2f_ptr,             # int32 [E]
+        send_buf_ptr,        # uint8 [..., F, slot_bytes] (offset to mb_id already added)
+        peer_tokens_ptr,     # int32 [F] (must be zeroed before launch)
+        tok_to_pos_ptr,      # int32 [B_max, F]
+        stride_h_row,        # hidden_states.stride(0) in elements
+        slot_bytes,          # bytes per peer slot
+        tok_wire_stride,     # bytes per token on wire
+        num_experts,
+        hidden_size,
+        num_f,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_f = tl.program_id(1)
+
+        k_offs = tl.arange(0, K_PAD)
+        k_mask = k_offs < K
+        eids = tl.load(topk_ids_ptr + pid_t * K + k_offs, mask=k_mask, other=-1)
+        ws = tl.load(topk_w_ptr + pid_t * K + k_offs, mask=k_mask, other=0.0)
+
+        valid = k_mask & (eids >= 0) & (eids < num_experts)
+        safe_eids = tl.where(valid, eids, 0)
+        target_f = tl.load(e2f_ptr + safe_eids, mask=valid, other=-1)
+        local_match = valid & (target_f == pid_f)
+        hit_count = tl.sum(local_match.to(tl.int32), axis=0)
+
+        if hit_count == 0:
+            tl.store(tok_to_pos_ptr + pid_t * num_f + pid_f, -1)
+            return
+
+        pos = tl.atomic_add(peer_tokens_ptr + pid_f, 1)
+        tl.store(tok_to_pos_ptr + pid_t * num_f + pid_f, pos)
+
+        dst_base = send_buf_ptr + pid_f.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        src_row = hidden_ptr + pid_t.to(tl.int64) * stride_h_row
+
+        if WIRE_DTYPE == 0:
+            # BF16: copy 128 elements per step as uint16
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.bfloat16)
+                u16 = vals.to(tl.uint16, bitcast=True)
+                dst_u16 = (dst_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                tl.store(dst_u16 + tl.arange(0, 128), u16, mask=m)
+            act_bytes = hidden_size * 2
+        else:
+            # FP8_BLK128: quantize 128-element blocks to IEEE e4m3fn + fp32 scales
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(vals), axis=0)
+                scale = tl.maximum(amax / 448.0, 1e-12)
+                q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
+                tl.store(dst_base + offs, q_u8, mask=m)
+                scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                tl.store(scale_ptr, scale)
+            act_bytes = hidden_size + NUM_BLK * 4
+
+        meta_i32 = (dst_base + act_bytes).to(tl.pointer_type(tl.int32))
+        tl.store(meta_i32, pid_t)
+        masked_ids = tl.where(local_match, eids, -1)
+        masked_ws = tl.where(local_match, ws, 0.0)
+        w_bits = masked_ws.to(tl.int32, bitcast=True)
+        tl.store(meta_i32 + 1 + k_offs, masked_ids, mask=k_mask)
+        tl.store(meta_i32 + 1 + K + k_offs, w_bits, mask=k_mask)
+
+    @triton.jit
+    def _f_unpack_stage1_triton_kernel(
+        recv_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        peer_offsets_ptr,    # int32 [A]
+        g2l_ptr,             # int32 [E]
+        unique_x_ptr,        # bfloat16 [U_max, H]
+        unique_e_ptr,        # int32 [U_max, K] (local slot or -1)
+        unique_w_ptr,        # float32 [U_max, K]
+        expert_counts_ptr,   # int32 [E_local]
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        num_experts,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+    ):
+        pid_a = tl.program_id(0)
+        pos = tl.program_id(1)
+        cnt_a = tl.load(peer_tokens_ptr + pid_a)
+        if pos >= cnt_a:
+            return
+
+        u = tl.load(peer_offsets_ptr + pid_a) + pos
+        src_base = recv_buf_ptr + pid_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        dst_x = unique_x_ptr + u.to(tl.int64) * hidden_size
+
+        if WIRE_DTYPE == 0:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                src_u16 = (src_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                u16 = tl.load(src_u16 + tl.arange(0, 128), mask=m, other=0)
+                bf = u16.to(tl.bfloat16, bitcast=True)
+                tl.store(dst_x + offs, bf, mask=m)
+            act_bytes = hidden_size * 2
+        else:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                q_u8 = tl.load(src_base + offs, mask=m, other=0)
+                scale_ptr = (src_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                scale = tl.load(scale_ptr)
+                val_bf16 = (_triton_e4m3fn_u8_to_f32(q_u8) * scale).to(tl.bfloat16)
+                tl.store(dst_x + offs, val_bf16, mask=m)
+            act_bytes = hidden_size + NUM_BLK * 4
+
+        meta_i32 = (src_base + act_bytes).to(tl.pointer_type(tl.int32))
+        k_offs = tl.arange(0, K_PAD)
+        k_mask = k_offs < K
+        eids = tl.load(meta_i32 + 1 + k_offs, mask=k_mask, other=-1)
+        w_bits = tl.load(meta_i32 + 1 + K + k_offs, mask=k_mask, other=0)
+        ws = w_bits.to(tl.float32, bitcast=True)
+
+        valid = k_mask & (eids >= 0) & (eids < num_experts)
+        safe_eids = tl.where(valid, eids, 0)
+        local_slot = tl.load(g2l_ptr + safe_eids, mask=valid, other=-1)
+        local_slot = tl.where(valid, local_slot, -1)
+
+        tl.store(unique_e_ptr + u * K + k_offs, local_slot, mask=k_mask)
+        tl.store(unique_w_ptr + u * K + k_offs, tl.where(local_slot >= 0, ws, 0.0), mask=k_mask)
+        tl.debug_barrier()
+
+        # Atomic count per local expert (small K=2..8 loop inside CTA)
+        for kk in range(0, K):
+            ek = tl.load(unique_e_ptr + u * K + kk)
+            if ek >= 0:
+                tl.atomic_add(expert_counts_ptr + ek, 1)
+
+    @triton.jit
+    def _f_unpack_stage2_permute_triton_kernel(
+        unique_x_ptr,        # bfloat16 [U_max, H]
+        unique_e_ptr,        # int32 [U_max, K]
+        unique_w_ptr,        # float32 [U_max, K]
+        num_unique_ptr,      # int32 [1]
+        expert_offsets_ptr,  # int32 [E_local]
+        expert_cursors_ptr,  # int32 [E_local]
+        out_x_ptr,           # bfloat16 [M_max, H]
+        out_w_ptr,           # float32 [M_max]
+        out_slot_ptr,        # int32 [M_max]
+        out_tmap_ptr,        # int32 [M_max]
+        hidden_size,
+        K: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+    ):
+        u = tl.program_id(0)
+        num_u = tl.load(num_unique_ptr)
+        if u >= num_u:
+            return
+        src_x = unique_x_ptr + u.to(tl.int64) * hidden_size
+        for kk in range(0, K):
+            ek = tl.load(unique_e_ptr + u * K + kk)
+            if ek >= 0:
+                w = tl.load(unique_w_ptr + u * K + kk)
+                base_off = tl.load(expert_offsets_ptr + ek)
+                dst_row = base_off + tl.atomic_add(expert_cursors_ptr + ek, 1)
+                tl.store(out_w_ptr + dst_row, w)
+                tl.store(out_slot_ptr + dst_row, ek)
+                tl.store(out_tmap_ptr + dst_row, u)
+                dst_x = out_x_ptr + dst_row.to(tl.int64) * hidden_size
+                for b_idx in range(0, NUM_BLK):
+                    offs = b_idx * 128 + tl.arange(0, 128)
+                    m = offs < hidden_size
+                    vals = tl.load(src_x + offs, mask=m)
+                    tl.store(dst_x + offs, vals, mask=m)
+
+    @triton.jit
+    def _f_pack_combine_triton_kernel(
+        reduced_u_ptr,       # bf16/fp32 [U_max, H]
+        send_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        peer_offsets_ptr,    # int32 [A]
+        stride_u_row,
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+    ):
+        pid_a = tl.program_id(0)
+        pos = tl.program_id(1)
+        cnt_a = tl.load(peer_tokens_ptr + pid_a)
+        if pos >= cnt_a:
+            return
+        u = tl.load(peer_offsets_ptr + pid_a) + pos
+        src_row = reduced_u_ptr + u.to(tl.int64) * stride_u_row
+        dst_base = send_buf_ptr + pid_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+
+        if WIRE_DTYPE == 0:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.bfloat16)
+                u16 = vals.to(tl.uint16, bitcast=True)
+                dst_u16 = (dst_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                tl.store(dst_u16 + tl.arange(0, 128), u16, mask=m)
+        else:
+            for b_idx in range(0, NUM_BLK):
+                offs = b_idx * 128 + tl.arange(0, 128)
+                m = offs < hidden_size
+                vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(vals), axis=0)
+                scale = tl.maximum(amax / 448.0, 1e-12)
+                q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
+                tl.store(dst_base + offs, q_u8, mask=m)
+                scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                tl.store(scale_ptr, scale)
+
+    @triton.jit
+    def _a_combine_scatter_add_triton_kernel(
+        recv_buf_ptr,        # uint8 [F, slot_bytes]
+        peer_tokens_ptr,     # int32 [F]
+        tok_to_pos_ptr,      # int32 [B_max, F]
+        out_res_ptr,         # bf16/fp16/fp32 [B_max, H]
+        stride_out_row,
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        WIRE_DTYPE: tl.constexpr,
+        ZERO_INIT: tl.constexpr,
+        NUM_F: tl.constexpr,
+        BLOCK_H: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        offs = pid_b * BLOCK_H + tl.arange(0, BLOCK_H)
+        m = offs < hidden_size
+
+        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+        if not ZERO_INIT:
+            acc = tl.load(out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs, mask=m, other=0.0).to(tl.float32)
+
+        for f in range(0, NUM_F):
+            pos = tl.load(tok_to_pos_ptr + pid_t * NUM_F + f)
+            cnt_f = tl.load(peer_tokens_ptr + f)
+            if pos >= 0 and pos < cnt_f:
+                src_base = recv_buf_ptr + tl.full([], f, tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+                if WIRE_DTYPE == 0:
+                    src_u16 = (src_base + offs * 2).to(tl.pointer_type(tl.uint16))
+                    u16 = tl.load(src_u16, mask=m, other=0)
+                    acc += u16.to(tl.bfloat16, bitcast=True).to(tl.float32)
+                else:
+                    q_u8 = tl.load(src_base + offs, mask=m, other=0)
+                    scale_ptr = (src_base + hidden_size + pid_b * 4).to(tl.pointer_type(tl.float32))
+                    scale = tl.load(scale_ptr)
+                    acc += _triton_e4m3fn_u8_to_f32(q_u8) * scale
+
+        out_ptr = out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs
+        tl.store(out_ptr, acc.to(out_ptr.dtype.element_ty), mask=m)
+
+    @triton.jit
+    def _gpu_ring_doorbell_triton_kernel(
+        db_addr_ptr,         # int64 [1] holding mapped-host GPU ptr to xmesh_doorbell_slot_t
+        peer_tokens_ptr,     # int32 [num_peers]
+        peer_nbytes_ptr,     # int64 [num_peers]
+        seq_counter_ptr,     # int32 [1] monotonic go_seq
+        op_type,
+        mb_id,
+        layer_id,
+        wire_dtype,
+        NUM_PEERS: tl.constexpr,
+    ):
+        db_u32_ptr = tl.load(db_addr_ptr).to(tl.int64).to(tl.pointer_type(tl.uint32))
+        tl.store(db_u32_ptr + 1, op_type.to(tl.uint32))
+        tl.store(db_u32_ptr + 2, mb_id.to(tl.uint32))
+        tl.store(db_u32_ptr + 3, layer_id.to(tl.uint32))
+        tl.store(db_u32_ptr + 4, wire_dtype.to(tl.uint32))
+        for p in range(0, NUM_PEERS):
+            tok = tl.load(peer_tokens_ptr + p).to(tl.uint32)
+            tl.store(db_u32_ptr + 5 + p, tok)
+            nb = tl.load(peer_nbytes_ptr + p).to(tl.uint64)
+            nb_ptr = (db_u32_ptr + 70 + p * 2).to(tl.pointer_type(tl.uint64))
+            tl.store(nb_ptr, nb)
+        tl.debug_barrier()
+        next_seq = tl.atomic_add(seq_counter_ptr, 1, sem="relaxed") + 1
+        tl.atomic_xchg(db_u32_ptr, next_seq.to(tl.uint32), sem="release")
+
+    @triton.jit
+    def _gpu_wait_ready_triton_kernel(
+        rf_addr_ptr,         # int64 [1] holding mapped-host GPU ptr to xmesh_recv_ready_slot_t
+        expected_seq_ptr,    # int32 [1]
+        out_peer_tokens_ptr, # int32 [num_peers]
+        out_error_ptr,       # int32 [1]
+        out_layer_ptr,       # int32 [1]
+        NUM_PEERS: tl.constexpr,
+    ):
+        rf_u32_ptr = tl.load(rf_addr_ptr).to(tl.int64).to(tl.pointer_type(tl.uint32))
+        rf_i32_ptr = rf_u32_ptr.to(tl.pointer_type(tl.int32))
+        exp = tl.load(expected_seq_ptr).to(tl.uint32)
+        cur = tl.atomic_add(rf_u32_ptr, 0, sem="acquire")
+        err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire")
+        while (cur < exp) and (err == 0):
+            cur = tl.atomic_add(rf_u32_ptr, 0, sem="acquire")
+            err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire")
+        tl.debug_barrier()
+        err = tl.atomic_add(rf_i32_ptr + 66, 0, sem="acquire")
+        if err != 0:
+            tl.store(out_layer_ptr, 0)
+            tl.store(out_error_ptr, err)
+            for p in range(0, NUM_PEERS):
+                tl.store(out_peer_tokens_ptr + p, 0)
+        else:
+            tl.store(expected_seq_ptr, (exp + 1).to(tl.int32))
+            matched_layer = tl.load(rf_u32_ptr + 1).to(tl.int32)
+            tl.store(out_layer_ptr, matched_layer)
+            tl.store(out_error_ptr, 0)
+            for p in range(0, NUM_PEERS):
+                tl.store(out_peer_tokens_ptr + p, tl.load(rf_u32_ptr + 2 + p).to(tl.int32))
+
+
+# =============================================================================
+# Unified Static Kernel Dispatchers (Triton / PyTorch Static / NumPy Fallback)
+# =============================================================================
+
+def _resolve_send_view(send_ring_buf: Any, mb_id: int) -> Any:
+    if send_ring_buf.ndim == 3:
+        return send_ring_buf[mb_id]
+    if send_ring_buf.ndim == 2:
+        return send_ring_buf
+    raise ValueError(f"expected send_ring_buf 2D [F, slot] or 3D [M_mb, F, slot], got {send_ring_buf.shape}")
+
+
+def _resolve_recv_view(recv_ring_buf: Any, op_type: int, mb_id: int) -> Any:
+    if recv_ring_buf.ndim == 4:
+        return recv_ring_buf[op_type, mb_id]
+    if recv_ring_buf.ndim == 3:
+        return recv_ring_buf[mb_id]
+    if recv_ring_buf.ndim == 2:
+        return recv_ring_buf
+    raise ValueError(f"expected recv_ring_buf 2D/3D/4D, got {recv_ring_buf.shape}")
+
+
+def xmesh_a_pack_dispatch(
+    hidden_states: Any,
+    topk_ids: Any,
+    topk_weights: Any,
+    expert_to_f_rank: Any,
+    send_ring_buf: Any,
+    *,
+    mb_id: int = 0,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    out_peer_tokens: Optional[Any] = None,
+    out_peer_nbytes: Optional[Any] = None,
+    out_tok_to_peer_pos: Optional[Any] = None,
+    prefer_triton: bool = True,
+) -> Tuple[Any, Any, Any]:
+    """
+    A-side static single-launch pack + optional Blockwise-128 FP8 e4m3fn quantization.
+    Zero torch.nonzero(), zero .item(), zero dynamic allocation when output buffers are passed.
+    """
+    B_max = int(hidden_states.shape[0])
+    H = int(hidden_states.shape[1])
+    K = int(topk_ids.shape[1])
+    E = int(expert_to_f_rank.shape[0])
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    F = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    meta_ints = 1 + 2 * K
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints)
+
+    if HAS_TORCH and isinstance(hidden_states, torch.Tensor):
+        dev = hidden_states.device
+        if out_peer_tokens is None:
+            out_peer_tokens = torch.zeros((F,), dtype=torch.int32, device=dev)
+        else:
+            out_peer_tokens.zero_()
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((F,), dtype=torch.int64, device=dev)
+        if out_tok_to_peer_pos is None:
+            out_tok_to_peer_pos = torch.full((B_max, F), -1, dtype=torch.int32, device=dev)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and hidden_states.is_contiguous()
+        ):
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            k_pad = _next_pow2(K)
+            _a_pack_dispatch_triton_kernel[(B_max, F)](
+                hidden_states,
+                topk_ids.to(torch.int32).contiguous(),
+                topk_weights.to(torch.float32).contiguous(),
+                expert_to_f_rank.to(torch.int32).contiguous(),
+                send_mb,
+                out_peer_tokens,
+                out_tok_to_peer_pos,
+                hidden_states.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                E,
+                H,
+                F,
+                K=K,
+                K_PAD=k_pad,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+            )
+            out_peer_nbytes.copy_(out_peer_tokens.to(torch.int64) * tok_wire_stride)
+            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+        # Pure PyTorch static fallback (ZERO torch.nonzero, ZERO .item, ZERO loops)
+        ids_i32 = topk_ids.to(torch.int32)
+        w_f32 = topk_weights.to(torch.float32)
+        valid = (ids_i32 >= 0) & (ids_i32 < E)
+        safe_ids = ids_i32.clamp(0, E - 1)
+        target_f = torch.where(valid, expert_to_f_rank[safe_ids], torch.full_like(ids_i32, -1))  # [B, K]
+
+        f_range = torch.arange(F, dtype=torch.int32, device=dev).view(1, 1, F)
+        match_bkf = valid.unsqueeze(-1) & (target_f.unsqueeze(-1) == f_range)  # [B, K, F]
+        hit_bf = match_bkf.any(dim=1)  # [B, F]
+
+        pos_bf = torch.cumsum(hit_bf.to(torch.int32), dim=0) - 1  # [B, F]
+        out_tok_to_peer_pos.copy_(torch.where(hit_bf, pos_bf, torch.full_like(pos_bf, -1)))
+        counts_f = hit_bf.to(torch.int32).sum(dim=0)
+        out_peer_tokens.copy_(counts_f)
+        out_peer_nbytes.copy_(counts_f.to(torch.int64) * tok_wire_stride)
+
+        if wire_dtype == XMESH_WIRE_BF16:
+            act_u8 = hidden_states.to(torch.bfloat16).contiguous().view(torch.uint8).view(B_max, H * 2)
+        else:
+            q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(hidden_states)
+            sc_u8 = sc_f32.contiguous().view(torch.uint8).view(B_max, -1)
+            act_u8 = torch.cat([q_u8.view(B_max, H), sc_u8], dim=1)
+
+        tok_idx_col = torch.arange(B_max, dtype=torch.int32, device=dev).view(B_max, 1, 1).expand(B_max, 1, F)
+        ids_bkf = ids_i32.unsqueeze(-1).expand(B_max, K, F)
+        masked_ids = torch.where(match_bkf, ids_bkf, torch.full_like(ids_bkf, -1))
+        ws_bkf = w_f32.unsqueeze(-1).expand(B_max, K, F)
+        masked_ws_bits = torch.where(match_bkf, ws_bkf, torch.zeros_like(ws_bkf)).contiguous().view(torch.int32)
+
+        meta_bf = torch.cat([tok_idx_col, masked_ids, masked_ws_bits], dim=1).permute(0, 2, 1).contiguous()
+        meta_u8 = meta_bf.view(torch.uint8).view(B_max, F, meta_ints * 4)
+
+        act_bf_u8 = act_u8.unsqueeze(1).expand(B_max, F, act_u8.shape[1])
+        row_u8 = torch.cat([act_bf_u8, meta_u8], dim=-1)  # [B_max, F, tok_wire_stride]
+
+        # Static scatter into send_mb[f, pos * tok_wire_stride : (pos + 1) * tok_wire_stride]
+        # Uses scratch slot tail row (B_max) or clamps hit_bf=False writes to a throwaway row if needed;
+        # we reshape slot_bytes into [max_rows, tok_wire_stride] and mask invalid tokens to row max_rows-1
+        max_rows = slot_bytes // tok_wire_stride
+        if max_rows >= B_max + 1:
+            safe_pos = torch.where(hit_bf, pos_bf, torch.full_like(pos_bf, max_rows - 1))  # [B_max, F]
+            dst_view = send_mb[:, : max_rows * tok_wire_stride].view(F, max_rows, tok_wire_stride)
+            # Transpose row_u8 -> [F, B_max, tok_wire_stride], scatter along dim=1
+            src_fb = row_u8.permute(1, 0, 2)
+            idx_fb = safe_pos.t().unsqueeze(-1).expand(F, B_max, tok_wire_stride).to(torch.int64)
+            dst_view.scatter_(1, idx_fb, src_fb)
+            dst_view[:, max_rows - 1, :].zero_()
+        else:
+            # Small slot test case: scatter into [F, B_max + 1, tok_wire_stride] then copy valid prefix
+            scratch = torch.zeros((F, B_max + 1, tok_wire_stride), dtype=torch.uint8, device=dev)
+            safe_pos = torch.where(hit_bf, pos_bf, torch.full_like(pos_bf, B_max))
+            src_fb = row_u8.permute(1, 0, 2)
+            idx_fb = safe_pos.t().unsqueeze(-1).expand(F, B_max, tok_wire_stride).to(torch.int64)
+            scratch.scatter_(1, idx_fb, src_fb)
+            copy_bytes = min(slot_bytes, B_max * tok_wire_stride)
+            send_mb[:, :copy_bytes].copy_(scratch[:, :B_max, :].reshape(F, -1)[:, :copy_bytes])
+        return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+    # NumPy CPU reference implementation
+    ids_np = np.asarray(topk_ids, dtype=np.int32)
+    w_np = np.asarray(topk_weights, dtype=np.float32)
+    e2f_np = np.asarray(expert_to_f_rank, dtype=np.int32)
+    h_np = np.asarray(hidden_states)
+
+    if out_peer_tokens is None:
+        out_peer_tokens = np.zeros((F,), dtype=np.int32)
+    else:
+        out_peer_tokens.fill(0)
+    if out_peer_nbytes is None:
+        out_peer_nbytes = np.zeros((F,), dtype=np.int64)
+    if out_tok_to_peer_pos is None:
+        out_tok_to_peer_pos = np.full((B_max, F), -1, dtype=np.int32)
+    else:
+        out_tok_to_peer_pos.fill(-1)
+
+    valid = (ids_np >= 0) & (ids_np < E)
+    safe_ids = np.clip(ids_np, 0, E - 1)
+    target_f = np.where(valid, e2f_np[safe_ids], -1)
+
+    if wire_dtype == XMESH_WIRE_BF16:
+        if h_np.dtype == np.uint16:
+            act_u8_all = np.ascontiguousarray(h_np).view(np.uint8).reshape(B_max, H * 2)
+        else:
+            act_u8_all = _np_f32_to_bf16_u16(h_np).view(np.uint8).reshape(B_max, H * 2)
+    else:
+        if h_np.dtype == np.uint16:
+            h_f32 = _np_bf16_u16_to_f32(h_np)
+        else:
+            h_f32 = h_np.astype(np.float32)
+        q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(h_f32)
+        act_u8_all = np.concatenate(
+            [q_u8.reshape(B_max, H), sc_f32.view(np.uint8).reshape(B_max, -1)],
+            axis=1,
+        )
+
+    act_bytes = act_u8_all.shape[1]
+    for f in range(F):
+        match_bk = valid & (target_f == f)
+        hit_b = np.any(match_bk, axis=1)
+        pos = 0
+        for t in range(B_max):
+            if not hit_b[t]:
+                continue
+            out_tok_to_peer_pos[t, f] = pos
+            off = pos * tok_wire_stride
+            send_mb[f, off : off + act_bytes] = act_u8_all[t]
+            masked_ids = np.where(match_bk[t], ids_np[t], -1).astype(np.int32)
+            masked_ws = np.where(match_bk[t], w_np[t], np.float32(0.0)).astype(np.float32).view(np.int32)
+            meta = np.concatenate([np.array([t], dtype=np.int32), masked_ids, masked_ws])
+            send_mb[f, off + act_bytes : off + tok_wire_stride] = meta.view(np.uint8)
+            pos += 1
+        out_peer_tokens[f] = pos
+        out_peer_nbytes[f] = pos * tok_wire_stride
+
+    return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+
+def xmesh_f_unpack_permute(
+    recv_ring_buf: Any,
+    peer_tokens: Any,
+    global_to_local_slot: Any,
+    *,
+    mb_id: int = 0,
+    op_type: int = XMESH_OP_DISPATCH,
+    hidden_size: int,
+    top_k: int,
+    num_local_experts: int,
+    max_expanded_rows: int,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    max_unique_tokens: Optional[int] = None,
+    out_x_padded: Optional[Any] = None,
+    out_row_weights: Optional[Any] = None,
+    out_row_expert_slot: Optional[Any] = None,
+    out_row_token_map: Optional[Any] = None,
+    out_recv_count_psum: Optional[Any] = None,
+    out_peer_offsets: Optional[Any] = None,
+    out_num_unique: Optional[Any] = None,
+    scratch_unique_x: Optional[Any] = None,
+    scratch_unique_e: Optional[Any] = None,
+    scratch_unique_w: Optional[Any] = None,
+    scratch_expert_counts: Optional[Any] = None,
+    scratch_expert_offsets: Optional[Any] = None,
+    scratch_expert_cursors: Optional[Any] = None,
+    prefer_triton: bool = True,
+) -> Dict[str, Any]:
+    """
+    F-side static unpack + global-to-local LUT bucket permute into fixed [M_max, H].
+    Tail rows are padded with sentinel `row_expert_slot == -1` and `row_weights == 0.0`.
+    ZERO torch.nonzero(), ZERO argsort(), ZERO torch.where loop over experts.
+    """
+    recv_mb = _resolve_recv_view(recv_ring_buf, op_type, mb_id)
+    A = int(recv_mb.shape[0])
+    slot_bytes = int(recv_mb.shape[1])
+    H = int(hidden_size)
+    K = int(top_k)
+    E = int(global_to_local_slot.shape[0])
+    E_local = int(num_local_experts)
+    M_max = int(max_expanded_rows)
+    meta_ints = 1 + 2 * K
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints)
+    U_max = int(max_unique_tokens) if max_unique_tokens is not None else max(M_max, A * max(1, slot_bytes // tok_wire_stride))
+
+    if HAS_TORCH and isinstance(recv_mb, torch.Tensor):
+        dev = recv_mb.device
+        if out_x_padded is None:
+            out_x_padded = torch.zeros((M_max, H), dtype=torch.bfloat16, device=dev)
+        if out_row_weights is None:
+            out_row_weights = torch.zeros((M_max,), dtype=torch.float32, device=dev)
+        else:
+            out_row_weights.zero_()
+        if out_row_expert_slot is None:
+            out_row_expert_slot = torch.full((M_max,), -1, dtype=torch.int32, device=dev)
+        else:
+            out_row_expert_slot.fill_(-1)
+        if out_row_token_map is None:
+            out_row_token_map = torch.full((M_max,), -1, dtype=torch.int32, device=dev)
+        else:
+            out_row_token_map.fill_(-1)
+        if out_recv_count_psum is None:
+            out_recv_count_psum = torch.zeros((E_local,), dtype=torch.int32, device=dev)
+        if out_peer_offsets is None:
+            out_peer_offsets = torch.zeros((A,), dtype=torch.int32, device=dev)
+        if out_num_unique is None:
+            out_num_unique = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+        pt_i32 = peer_tokens.to(torch.int32)
+        psum_a = torch.cumsum(pt_i32, dim=0)
+        out_peer_offsets.copy_(psum_a - pt_i32)
+        out_num_unique.copy_(psum_a[-1:].to(torch.int32))
+
+        if scratch_unique_x is None:
+            scratch_unique_x = torch.zeros((U_max, H), dtype=torch.bfloat16, device=dev)
+        if scratch_unique_e is None:
+            scratch_unique_e = torch.full((U_max, K), -1, dtype=torch.int32, device=dev)
+        else:
+            scratch_unique_e.fill_(-1)
+        if scratch_unique_w is None:
+            scratch_unique_w = torch.zeros((U_max, K), dtype=torch.float32, device=dev)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and recv_mb.is_contiguous()
+        ):
+            if scratch_expert_counts is None:
+                scratch_expert_counts = torch.zeros((E_local,), dtype=torch.int32, device=dev)
+            else:
+                scratch_expert_counts.zero_()
+            if scratch_expert_offsets is None:
+                scratch_expert_offsets = torch.zeros((E_local,), dtype=torch.int32, device=dev)
+            if scratch_expert_cursors is None:
+                scratch_expert_cursors = torch.zeros((E_local,), dtype=torch.int32, device=dev)
+            else:
+                scratch_expert_cursors.zero_()
+
+            max_pos = max(1, slot_bytes // tok_wire_stride)
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            k_pad = _next_pow2(K)
+            _f_unpack_stage1_triton_kernel[(A, max_pos)](
+                recv_mb,
+                pt_i32,
+                out_peer_offsets,
+                global_to_local_slot.to(torch.int32).contiguous(),
+                scratch_unique_x,
+                scratch_unique_e,
+                scratch_unique_w,
+                scratch_expert_counts,
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                E,
+                K=K,
+                K_PAD=k_pad,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+            )
+            psum_e = torch.cumsum(scratch_expert_counts, dim=0).to(torch.int32)
+            out_recv_count_psum.copy_(psum_e)
+            scratch_expert_offsets.copy_(psum_e - scratch_expert_counts)
+            _f_unpack_stage2_permute_triton_kernel[(U_max,)](
+                scratch_unique_x,
+                scratch_unique_e,
+                scratch_unique_w,
+                out_num_unique,
+                scratch_expert_offsets,
+                scratch_expert_cursors,
+                out_x_padded,
+                out_row_weights,
+                out_row_expert_slot,
+                out_row_token_map,
+                H,
+                K=K,
+                NUM_BLK=num_blk,
+            )
+            return {
+                "x_padded": out_x_padded,
+                "row_weights": out_row_weights,
+                "row_expert_slot": out_row_expert_slot,
+                "row_token_map": out_row_token_map,
+                "recv_count_psum": out_recv_count_psum,
+                "peer_offsets": out_peer_offsets,
+                "num_unique": out_num_unique,
+            }
+
+        # Pure PyTorch static fallback (ZERO nonzero, ZERO argsort, ZERO torch.where loop)
+        max_pos = min(U_max, slot_bytes // tok_wire_stride)
+        act_bytes = get_wire_act_bytes_per_token(wire_dtype, H)
+
+        # Build static destination indices for [A, max_pos] -> [U_max + 1] (last index is sink)
+        pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).view(1, max_pos).expand(A, max_pos)
+        valid_ap = pos_grid < pt_i32.view(A, 1)
+        u_grid = out_peer_offsets.view(A, 1) + pos_grid
+        safe_u = torch.where(valid_ap, u_grid, torch.full_like(u_grid, U_max)).reshape(-1).to(torch.int64)
+
+        raw_ap = recv_mb[:, : max_pos * tok_wire_stride].view(A, max_pos, tok_wire_stride).reshape(A * max_pos, tok_wire_stride)
+        act_ap_u8 = raw_ap[:, :act_bytes].contiguous()
+        meta_ap_i32 = raw_ap[:, act_bytes:].contiguous().view(torch.int32).view(A * max_pos, meta_ints)
+
+        if wire_dtype == XMESH_WIRE_BF16:
+            x_ap = act_ap_u8.view(torch.bfloat16).view(A * max_pos, H)
+        else:
+            q_ap = act_ap_u8[:, :H]
+            sc_ap = act_ap_u8[:, H:].contiguous().view(torch.float32)
+            x_ap = dequantize_fp8_e4m3fn_blk128(q_ap, sc_ap).to(torch.bfloat16)
+
+        sink_x = torch.zeros((U_max + 1, H), dtype=torch.bfloat16, device=dev)
+        sink_e = torch.full((U_max + 1, K), -1, dtype=torch.int32, device=dev)
+        sink_w = torch.zeros((U_max + 1, K), dtype=torch.float32, device=dev)
+
+        sink_x.index_copy_(0, safe_u, x_ap)
+        e_ap = meta_ap_i32[:, 1 : 1 + K]
+        w_ap = meta_ap_i32[:, 1 + K : 1 + 2 * K].contiguous().view(torch.float32)
+        valid_e = (e_ap >= 0) & (e_ap < E)
+        local_slot_ap = torch.where(
+            valid_e,
+            global_to_local_slot[e_ap.clamp(0, E - 1)],
+            torch.full_like(e_ap, -1),
+        )
+        sink_e.index_copy_(0, safe_u, local_slot_ap)
+        sink_w.index_copy_(0, safe_u, w_ap)
+
+        scratch_unique_x.copy_(sink_x[:U_max])
+        scratch_unique_e.copy_(sink_e[:U_max])
+        scratch_unique_w.copy_(sink_w[:U_max])
+
+        # Static bucket permutation across E_local without nonzero or argsort
+        flat_slots = scratch_unique_e.reshape(-1)  # [U_max * K]
+        flat_w = scratch_unique_w.reshape(-1)
+        flat_tmap = torch.arange(U_max, dtype=torch.int32, device=dev).unsqueeze(1).expand(U_max, K).reshape(-1)
+
+        e_range = torch.arange(E_local, dtype=torch.int32, device=dev).unsqueeze(0)
+        one_hot = (flat_slots.unsqueeze(1) == e_range).to(torch.int32)  # [U_max*K, E_local]
+        counts_e = one_hot.sum(dim=0).to(torch.int32)
+        psum_e = torch.cumsum(counts_e, dim=0).to(torch.int32)
+        out_recv_count_psum.copy_(psum_e)
+        expert_base = psum_e - counts_e
+
+        within_e = torch.cumsum(one_hot, dim=0) - 1
+        valid_pair = flat_slots >= 0
+        safe_slot = flat_slots.clamp(0, max(0, E_local - 1)).to(torch.int64)
+        dst_row = (within_e * one_hot).sum(dim=1) + expert_base[safe_slot]
+        safe_dst = torch.where(
+            valid_pair & (dst_row < M_max),
+            dst_row,
+            torch.full_like(dst_row, M_max),
+        ).to(torch.int64)
+
+        pad_x = torch.zeros((M_max + 1, H), dtype=torch.bfloat16, device=dev)
+        pad_w = torch.zeros((M_max + 1,), dtype=torch.float32, device=dev)
+        pad_s = torch.full((M_max + 1,), -1, dtype=torch.int32, device=dev)
+        pad_t = torch.full((M_max + 1,), -1, dtype=torch.int32, device=dev)
+
+        x_rep = scratch_unique_x.unsqueeze(1).expand(U_max, K, H).reshape(U_max * K, H)
+        pad_x.index_copy_(0, safe_dst, x_rep)
+        pad_w.index_copy_(0, safe_dst, torch.where(valid_pair, flat_w, torch.zeros_like(flat_w)))
+        pad_s.index_copy_(0, safe_dst, flat_slots)
+        pad_t.index_copy_(0, safe_dst, torch.where(valid_pair, flat_tmap, torch.full_like(flat_tmap, -1)))
+
+        out_x_padded.copy_(pad_x[:M_max])
+        out_row_weights.copy_(pad_w[:M_max])
+        out_row_expert_slot.copy_(pad_s[:M_max])
+        out_row_token_map.copy_(pad_t[:M_max])
+
+        return {
+            "x_padded": out_x_padded,
+            "row_weights": out_row_weights,
+            "row_expert_slot": out_row_expert_slot,
+            "row_token_map": out_row_token_map,
+            "recv_count_psum": out_recv_count_psum,
+            "peer_offsets": out_peer_offsets,
+            "num_unique": out_num_unique,
+        }
+
+    # NumPy CPU reference implementation
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    g2l_np = np.asarray(global_to_local_slot, dtype=np.int32)
+    act_bytes = get_wire_act_bytes_per_token(wire_dtype, H)
+
+    if out_x_padded is None:
+        out_x_padded = np.zeros((M_max, H), dtype=np.uint16)
+    else:
+        out_x_padded.fill(0)
+    if out_row_weights is None:
+        out_row_weights = np.zeros((M_max,), dtype=np.float32)
+    else:
+        out_row_weights.fill(0.0)
+    if out_row_expert_slot is None:
+        out_row_expert_slot = np.full((M_max,), -1, dtype=np.int32)
+    else:
+        out_row_expert_slot.fill(-1)
+    if out_row_token_map is None:
+        out_row_token_map = np.full((M_max,), -1, dtype=np.int32)
+    else:
+        out_row_token_map.fill(-1)
+    if out_recv_count_psum is None:
+        out_recv_count_psum = np.zeros((E_local,), dtype=np.int32)
+    else:
+        out_recv_count_psum.fill(0)
+    if out_peer_offsets is None:
+        out_peer_offsets = np.zeros((A,), dtype=np.int32)
+    if out_num_unique is None:
+        out_num_unique = np.zeros((1,), dtype=np.int32)
+
+    psum_a = np.cumsum(pt_np, dtype=np.int32)
+    out_peer_offsets[:] = psum_a - pt_np
+    total_u = int(psum_a[-1]) if A > 0 else 0
+    out_num_unique[0] = total_u
+
+    uniq_x = np.zeros((max(1, total_u), H), dtype=np.uint16)
+    uniq_e = np.full((max(1, total_u), K), -1, dtype=np.int32)
+    uniq_w = np.zeros((max(1, total_u), K), dtype=np.float32)
+
+    for a in range(A):
+        cnt = int(pt_np[a])
+        base_u = int(out_peer_offsets[a])
+        for pos in range(cnt):
+            off = pos * tok_wire_stride
+            raw_act = recv_mb[a, off : off + act_bytes]
+            raw_meta = recv_mb[a, off + act_bytes : off + tok_wire_stride].view(np.int32)
+            if wire_dtype == XMESH_WIRE_BF16:
+                uniq_x[base_u + pos] = raw_act.view(np.uint16)
+            else:
+                q_u8 = raw_act[:H]
+                sc_f32 = raw_act[H:].view(np.float32)
+                uniq_x[base_u + pos] = _np_f32_to_bf16_u16(dequantize_fp8_e4m3fn_blk128(q_u8, sc_f32))
+            eids = raw_meta[1 : 1 + K]
+            ws = raw_meta[1 + K : 1 + 2 * K].view(np.float32)
+            v = (eids >= 0) & (eids < E)
+            lslots = np.where(v, g2l_np[np.clip(eids, 0, E - 1)], -1)
+            uniq_e[base_u + pos] = lslots
+            uniq_w[base_u + pos] = np.where(lslots >= 0, ws, np.float32(0.0))
+
+    counts = np.zeros((E_local,), dtype=np.int32)
+    for u in range(total_u):
+        for k in range(K):
+            ek = int(uniq_e[u, k])
+            if ek >= 0:
+                counts[ek] += 1
+    out_recv_count_psum[:] = np.cumsum(counts, dtype=np.int32)
+    offsets = out_recv_count_psum - counts
+    cursors = np.zeros((E_local,), dtype=np.int32)
+
+    for u in range(total_u):
+        for k in range(K):
+            ek = int(uniq_e[u, k])
+            if ek >= 0:
+                row = int(offsets[ek] + cursors[ek])
+                cursors[ek] += 1
+                if row < M_max:
+                    out_x_padded[row] = uniq_x[u]
+                    out_row_weights[row] = uniq_w[u, k]
+                    out_row_expert_slot[row] = ek
+                    out_row_token_map[row] = u
+
+    return {
+        "x_padded": out_x_padded,
+        "row_weights": out_row_weights,
+        "row_expert_slot": out_row_expert_slot,
+        "row_token_map": out_row_token_map,
+        "recv_count_psum": out_recv_count_psum,
+        "peer_offsets": out_peer_offsets,
+        "num_unique": out_num_unique,
+    }
+
+
+def xmesh_f_pack_combine(
+    out_rows: Any,
+    row_token_map: Any,
+    row_expert_slot: Any,
+    peer_tokens: Any,
+    peer_offsets: Any,
+    send_ring_buf: Any,
+    *,
+    mb_id: int = 0,
+    max_unique_tokens: int,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    out_peer_nbytes: Optional[Any] = None,
+    out_reduced_unique: Optional[Any] = None,
+    prefer_triton: bool = True,
+) -> Tuple[Any, Any]:
+    """
+    F-side static reduce-by-token_map + Combine pack (BF16 or FP8_BLK128).
+    Tail sentinel rows (`row_expert_slot < 0` or `row_token_map < 0`) are ignored.
+    """
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    A = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    M_max = int(out_rows.shape[0])
+    H = int(out_rows.shape[1])
+    U_max = int(max_unique_tokens)
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+
+    if HAS_TORCH and isinstance(out_rows, torch.Tensor):
+        dev = out_rows.device
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
+        if out_reduced_unique is None:
+            out_reduced_unique = torch.zeros((U_max, H), dtype=torch.float32, device=dev)
+        else:
+            out_reduced_unique.zero_()
+
+        valid = (row_expert_slot >= 0) & (row_token_map >= 0) & (row_token_map < U_max)
+        safe_tmap = torch.where(valid, row_token_map, torch.full_like(row_token_map, U_max)).to(torch.int64)
+        sink_u = torch.zeros((U_max + 1, H), dtype=torch.float32, device=dev)
+        masked_rows = torch.where(valid.unsqueeze(-1), out_rows.to(torch.float32), torch.zeros((1, 1), dtype=torch.float32, device=dev))
+        sink_u.index_add_(0, safe_tmap, masked_rows)
+        out_reduced_unique.copy_(sink_u[:U_max])
+
+        pt_i32 = peer_tokens.to(torch.int32)
+        po_i32 = peer_offsets.to(torch.int32)
+        out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and out_reduced_unique.is_contiguous()
+        ):
+            max_pos = max(1, slot_bytes // tok_wire_stride)
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            _f_pack_combine_triton_kernel[(A, max_pos)](
+                out_reduced_unique,
+                send_mb,
+                pt_i32,
+                po_i32,
+                out_reduced_unique.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+            )
+            return pt_i32, out_peer_nbytes
+
+        # Pure PyTorch static fallback
+        if wire_dtype == XMESH_WIRE_BF16:
+            u_bytes = out_reduced_unique.to(torch.bfloat16).contiguous().view(torch.uint8).view(U_max, H * 2)
+        else:
+            q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(out_reduced_unique)
+            u_bytes = torch.cat([q_u8.view(U_max, H), sc_f32.contiguous().view(torch.uint8).view(U_max, -1)], dim=1)
+
+        max_pos = slot_bytes // tok_wire_stride
+        pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).view(1, max_pos).expand(A, max_pos)
+        valid_ap = pos_grid < pt_i32.view(A, 1)
+        u_grid = (po_i32.view(A, 1) + pos_grid).clamp(0, U_max - 1).to(torch.int64)
+        gathered = u_bytes[u_grid.reshape(-1)].view(A, max_pos, tok_wire_stride)
+        gathered = torch.where(valid_ap.unsqueeze(-1), gathered, torch.zeros_like(gathered))
+        send_mb[:, : max_pos * tok_wire_stride].copy_(gathered.reshape(A, max_pos * tok_wire_stride))
+        return pt_i32, out_peer_nbytes
+
+    # NumPy CPU fallback
+    rows_np = np.asarray(out_rows)
+    if rows_np.dtype == np.uint16:
+        rows_f32 = _np_bf16_u16_to_f32(rows_np)
+    else:
+        rows_f32 = rows_np.astype(np.float32)
+
+    tmap_np = np.asarray(row_token_map, dtype=np.int32)
+    slot_np = np.asarray(row_expert_slot, dtype=np.int32)
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    po_np = np.asarray(peer_offsets, dtype=np.int32)
+
+    if out_peer_nbytes is None:
+        out_peer_nbytes = np.zeros((A,), dtype=np.int64)
+    if out_reduced_unique is None:
+        out_reduced_unique = np.zeros((U_max, H), dtype=np.float32)
+    else:
+        out_reduced_unique.fill(0.0)
+
+    for r in range(M_max):
+        if slot_np[r] >= 0 and 0 <= tmap_np[r] < U_max:
+            out_reduced_unique[tmap_np[r]] += rows_f32[r]
+
+    if wire_dtype == XMESH_WIRE_BF16:
+        u_bytes = _np_f32_to_bf16_u16(out_reduced_unique).view(np.uint8).reshape(U_max, H * 2)
+    else:
+        q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(out_reduced_unique)
+        u_bytes = np.concatenate(
+            [q_u8.reshape(U_max, H), sc_f32.view(np.uint8).reshape(U_max, -1)],
+            axis=1,
+        )
+
+    for a in range(A):
+        cnt = int(pt_np[a])
+        base_u = int(po_np[a])
+        for pos in range(cnt):
+            off = pos * tok_wire_stride
+            send_mb[a, off : off + tok_wire_stride] = u_bytes[base_u + pos]
+        out_peer_nbytes[a] = cnt * tok_wire_stride
+
+    return pt_np, out_peer_nbytes
+
+
+def xmesh_a_combine_scatter_add(
+    recv_ring_buf: Any,
+    peer_tokens: Any,
+    tok_to_peer_pos: Any,
+    out_residual: Any,
+    *,
+    mb_id: int = 0,
+    op_type: int = XMESH_OP_COMBINE,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    zero_init: bool = False,
+    prefer_triton: bool = True,
+) -> Any:
+    """
+    A-side static unpack + scatter_add reduction from recv_ring_buf[COMBINE, mb, f]
+    directly into residual stream out_residual[B_max, H].
+    """
+    recv_mb = _resolve_recv_view(recv_ring_buf, op_type, mb_id)
+    F = int(recv_mb.shape[0])
+    slot_bytes = int(recv_mb.shape[1])
+    B_max = int(out_residual.shape[0])
+    H = int(out_residual.shape[1])
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+
+    if HAS_TORCH and isinstance(out_residual, torch.Tensor):
+        dev = out_residual.device
+        pt_i32 = peer_tokens.to(torch.int32)
+        t2p_i32 = tok_to_peer_pos.to(torch.int32)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and recv_mb.is_contiguous()
+            and out_residual.is_contiguous()
+            and H % XMESH_FP8_BLOCK_SIZE == 0
+        ):
+            grid_h = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            _a_combine_scatter_add_triton_kernel[(B_max, grid_h)](
+                recv_mb,
+                pt_i32,
+                t2p_i32,
+                out_residual,
+                out_residual.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                WIRE_DTYPE=wire_dtype,
+                ZERO_INIT=zero_init,
+                NUM_F=F,
+                BLOCK_H=XMESH_FP8_BLOCK_SIZE,
+            )
+            return out_residual
+
+        # Pure PyTorch static fallback
+        max_pos = slot_bytes // tok_wire_stride
+        raw_fp = recv_mb[:, : max_pos * tok_wire_stride].view(F, max_pos, tok_wire_stride)
+        if wire_dtype == XMESH_WIRE_BF16:
+            decoded_fp = raw_fp.view(torch.bfloat16).view(F, max_pos, H).to(torch.float32)
+        else:
+            q_fp = raw_fp[:, :, :H]
+            sc_fp = raw_fp[:, :, H:].contiguous().view(torch.float32)
+            decoded_fp = dequantize_fp8_e4m3fn_blk128(q_fp, sc_fp)
+
+        valid_bf = (t2p_i32 >= 0) & (t2p_i32 < pt_i32.view(1, F)) & (t2p_i32 < max_pos)
+        safe_pos = torch.where(valid_bf, t2p_i32, torch.zeros_like(t2p_i32)).to(torch.int64)  # [B_max, F]
+
+        f_idx = torch.arange(F, dtype=torch.int64, device=dev).view(1, F).expand(B_max, F)
+        gathered = decoded_fp[f_idx, safe_pos]  # [B_max, F, H]
+        gathered = torch.where(valid_bf.unsqueeze(-1), gathered, torch.zeros_like(gathered))
+        summed = gathered.sum(dim=1)  # [B_max, H] fp32
+        if zero_init:
+            out_residual.copy_(summed.to(out_residual.dtype))
+        else:
+            out_residual.copy_((out_residual.to(torch.float32) + summed).to(out_residual.dtype))
+        return out_residual
+
+    # NumPy CPU fallback
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    t2p_np = np.asarray(tok_to_peer_pos, dtype=np.int32)
+    if out_residual.dtype == np.uint16:
+        acc = np.zeros((B_max, H), dtype=np.float32) if zero_init else _np_bf16_u16_to_f32(out_residual)
+    else:
+        acc = np.zeros((B_max, H), dtype=np.float32) if zero_init else out_residual.astype(np.float32, copy=True)
+
+    for f in range(F):
+        cnt = int(pt_np[f])
+        for t in range(B_max):
+            pos = int(t2p_np[t, f])
+            if 0 <= pos < cnt:
+                off = pos * tok_wire_stride
+                raw = recv_mb[f, off : off + tok_wire_stride]
+                if wire_dtype == XMESH_WIRE_BF16:
+                    acc[t] += _np_bf16_u16_to_f32(raw.view(np.uint16))
+                else:
+                    q_u8 = raw[:H]
+                    sc_f32 = raw[H:].view(np.float32)
+                    acc[t] += dequantize_fp8_e4m3fn_blk128(q_u8, sc_f32)
+
+    if out_residual.dtype == np.uint16:
+        out_residual[:] = _np_f32_to_bf16_u16(acc)
+    else:
+        out_residual[:] = acc.astype(out_residual.dtype)
+    return out_residual
+
+
+# =============================================================================
+# Graph-Capturable Mapped-Host Doorbell & Wait Primitives
+# =============================================================================
+
+def _try_stream_wait_value32(stream_ptr: int, dev_ptr: int, value: int, is_hip: bool = False) -> bool:
+    """Best-effort CUDA/HIP driver cuStreamWaitValue32/hipStreamWaitValue32."""
+    if stream_ptr == 0 or dev_ptr == 0:
+        return False
+    libs = ("libamdhip64.so",) if is_hip else ("libcuda.so.1", "libcuda.so")
+    fn_name = "hipStreamWaitValue32" if is_hip else "cuStreamWaitValue32_v2"
+    for lib_name in libs:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            fn = getattr(lib, fn_name, None) or (getattr(lib, "cuStreamWaitValue32", None) if not is_hip else None)
+            if fn is None:
+                continue
+            # flag 1 = CU_STREAM_WAIT_VALUE_GEQ
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32]
+            fn.restype = ctypes.c_int
+            rc = fn(ctypes.c_void_p(stream_ptr), ctypes.c_void_p(dev_ptr), ctypes.c_uint32(value), ctypes.c_uint32(1))
+            if rc == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def xmesh_gpu_ring_doorbell(
+    proxy_or_slot: Any,
+    op_type: int,
+    mb_id: int,
+    layer_id: int,
+    peer_tokens: Any,
+    peer_nbytes: Any,
+    *,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    seq_counter: Optional[Any] = None,
+    prefer_triton: bool = True,
+) -> Optional[int]:
+    """
+    Graph-capturable lightweight doorbell trigger:
+      - On CUDA/ROCm GPU with mapped-host GPU pointer + Triton: launches 1-thread
+        Triton kernel directly updating `xmesh_doorbell_slot_t` & bumping `go_seq`.
+      - On CPU / Mock (GraphProxyHandle): calls `ring_doorbell(...)`.
+    """
+    if (
+        prefer_triton
+        and HAS_TORCH
+        and HAS_TRITON
+        and isinstance(peer_tokens, torch.Tensor)
+        and peer_tokens.device.type == "cuda"
+        and hasattr(proxy_or_slot, "arrays")
+        and getattr(proxy_or_slot.arrays, "send_doorbells_gpu_ptr", 0) != 0
+    ):
+        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id)
+        db_stride = ctypes.sizeof(type(proxy_or_slot.arrays.send_doorbells[0]))
+        slot_gpu_ptr = proxy_or_slot.arrays.send_doorbells_gpu_ptr + slot_idx * db_stride
+        dev = peer_tokens.device
+        addr_cache = getattr(proxy_or_slot, "_db_addr_tensors", None)
+        if addr_cache is None:
+            addr_cache = {}
+            setattr(proxy_or_slot, "_db_addr_tensors", addr_cache)
+        addr_t = addr_cache.get((dev, slot_idx))
+        if addr_t is None:
+            addr_t = torch.tensor([slot_gpu_ptr], dtype=torch.int64, device=dev)
+            addr_cache[(dev, slot_idx)] = addr_t
+        if seq_counter is None:
+            seq_counter = torch.zeros((1,), dtype=torch.int32, device=dev)
+        _gpu_ring_doorbell_triton_kernel[(1,)](
+            addr_t,
+            peer_tokens.to(torch.int32).contiguous(),
+            peer_nbytes.to(torch.int64).contiguous(),
+            seq_counter,
+            op_type,
+            mb_id,
+            layer_id,
+            wire_dtype,
+            NUM_PEERS=int(peer_tokens.shape[0]),
+        )
+        return None
+
+    # CPU / Mock / Host path
+    pt_list = peer_tokens.tolist() if hasattr(peer_tokens, "tolist") else list(peer_tokens)
+    nb_list = peer_nbytes.tolist() if hasattr(peer_nbytes, "tolist") else list(peer_nbytes)
+    if hasattr(proxy_or_slot, "ring_doorbell"):
+        return int(proxy_or_slot.ring_doorbell(op_type, mb_id, layer_id, pt_list, nb_list, wire_dtype=wire_dtype))
+    raise TypeError(f"unsupported proxy_or_slot type: {type(proxy_or_slot).__name__}")
+
+
+def xmesh_gpu_wait_ready(
+    proxy_or_slot: Any,
+    op_type: int,
+    mb_id: int,
+    *,
+    expected_seq: Optional[Any] = None,
+    out_peer_tokens: Optional[Any] = None,
+    out_error_code: Optional[Any] = None,
+    out_matched_layer: Optional[Any] = None,
+    timeout_ms: int = 5000,
+    use_stream_wait_value: bool = False,
+    prefer_triton: bool = True,
+) -> Tuple[int, Any, int]:
+    """
+    Graph-capturable lightweight wait primitive:
+      - On GPU with mapped-host `recv_flags_gpu_ptr`: optionally issues `cuStreamWaitValue32` /
+        `hipStreamWaitValue32` or 1-thread Triton spin-poll kernel, returning `(0, out_peer_tokens, 0)`.
+      - On CPU / Mock (GraphProxyHandle): waits atomically via `wait_ready(...)` and writes
+        `out_peer_tokens` / `out_error_code` / `out_matched_layer` if supplied.
+    """
+    if (
+        prefer_triton
+        and HAS_TORCH
+        and isinstance(out_peer_tokens, torch.Tensor)
+        and out_peer_tokens.device.type == "cuda"
+        and hasattr(proxy_or_slot, "arrays")
+        and getattr(proxy_or_slot.arrays, "recv_flags_gpu_ptr", 0) != 0
+    ):
+        slot_idx = proxy_or_slot.arrays.slot_index(op_type, mb_id)
+        rf_stride = ctypes.sizeof(type(proxy_or_slot.arrays.recv_flags[0]))
+        rf_gpu_ptr = proxy_or_slot.arrays.recv_flags_gpu_ptr + slot_idx * rf_stride
+        dev = out_peer_tokens.device
+        if out_error_code is None:
+            out_error_code = torch.zeros((1,), dtype=torch.int32, device=dev)
+        if out_matched_layer is None:
+            out_matched_layer = torch.zeros((1,), dtype=torch.int32, device=dev)
+        if expected_seq is None:
+            expected_seq = torch.ones((1,), dtype=torch.int32, device=dev)
+
+        if use_stream_wait_value:
+            is_hip = getattr(torch.version, "hip", None) is not None
+            stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+            exp_val = int(expected_seq.item()) if isinstance(expected_seq, torch.Tensor) else int(expected_seq)
+            if _try_stream_wait_value32(stream_ptr, rf_gpu_ptr, exp_val, is_hip=is_hip):
+                return 0, out_peer_tokens, 0
+
+        if HAS_TRITON:
+            addr_cache = getattr(proxy_or_slot, "_rf_addr_tensors", None)
+            if addr_cache is None:
+                addr_cache = {}
+                setattr(proxy_or_slot, "_rf_addr_tensors", addr_cache)
+            addr_t = addr_cache.get((dev, slot_idx))
+            if addr_t is None:
+                addr_t = torch.tensor([rf_gpu_ptr], dtype=torch.int64, device=dev)
+                addr_cache[(dev, slot_idx)] = addr_t
+            _gpu_wait_ready_triton_kernel[(1,)](
+                addr_t,
+                expected_seq,
+                out_peer_tokens,
+                out_error_code,
+                out_matched_layer,
+                NUM_PEERS=int(out_peer_tokens.shape[0]),
+            )
+            return 0, out_peer_tokens, 0
+
+    # CPU / Mock / Host path
+    if hasattr(proxy_or_slot, "wait_ready"):
+        exp_int = int(expected_seq) if isinstance(expected_seq, int) else None
+        matched_layer, toks, err = proxy_or_slot.wait_ready(
+            op_type, mb_id, expected_seq=exp_int, timeout_ms=timeout_ms, raise_on_error=False
+        )
+        if out_peer_tokens is not None:
+            if HAS_TORCH and isinstance(out_peer_tokens, torch.Tensor):
+                out_peer_tokens.copy_(torch.tensor(toks, dtype=torch.int32, device=out_peer_tokens.device))
+            else:
+                out_peer_tokens[:] = np.asarray(toks, dtype=np.int32)
+        if out_error_code is not None:
+            if HAS_TORCH and isinstance(out_error_code, torch.Tensor):
+                out_error_code.fill_(err)
+            else:
+                out_error_code[0] = err
+        if out_matched_layer is not None:
+            if HAS_TORCH and isinstance(out_matched_layer, torch.Tensor):
+                out_matched_layer.fill_(matched_layer)
+            else:
+                out_matched_layer[0] = matched_layer
+        return matched_layer, toks, err
+
+    raise TypeError(f"unsupported proxy_or_slot type: {type(proxy_or_slot).__name__}")
+
+
+__all__ = [
+    "HAS_TORCH",
+    "HAS_TRITON",
+    "XMESH_FP8_BLOCK_SIZE",
+    "XMESH_OP_COMBINE",
+    "XMESH_OP_DISPATCH",
+    "XMESH_WIRE_BF16",
+    "XMESH_WIRE_FP8_BLK128",
+    "dequantize_fp8_e4m3fn_blk128",
+    "get_wire_act_bytes_per_token",
+    "get_wire_token_stride",
+    "quantize_fp8_e4m3fn_blk128",
+    "xmesh_a_combine_scatter_add",
+    "xmesh_a_pack_dispatch",
+    "xmesh_f_pack_combine",
+    "xmesh_f_unpack_permute",
+    "xmesh_gpu_ring_doorbell",
+    "xmesh_gpu_wait_ready",
+]

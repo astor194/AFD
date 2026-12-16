@@ -15,6 +15,7 @@ Supports:
 import ctypes
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -42,10 +43,36 @@ XMESH_RAIL_HASH = 0
 XMESH_RAIL_STRIPE = 1
 XMESH_RAIL_AUTO = 2
 
+XMESH_WIRE_BF16 = 0
+XMESH_WIRE_FP8_BLK128 = 1
+XMESH_FP8_BLOCK_SIZE = 128
+
+XMESH_OK = 0
+XMESH_ERR_IO = -5
+XMESH_ERR_NOMEM = -12
+XMESH_ERR_NODEV = -19
+XMESH_ERR_INVAL = -22
+XMESH_ERR_TIMEOUT = -110
+
 XMESH_MAX_MB = 8
 XMESH_MAX_LAYER_ID = 511
 XMESH_MAX_TOKEN_CNT = (1 << 18) - 1
 XMESH_DEV_NAME_LEN = 64
+XMESH_MAX_DOORBELL_PEERS = 64
+XMESH_DEFAULT_WATCHDOG_MS = 50
+XMESH_INLINE_THRESHOLD = 256
+XMESH_FAULT_READY_SEQ = 0x3FFFFFFF
+
+WIRE_DTYPE_MAP = {
+    "bf16": XMESH_WIRE_BF16,
+    "fp8_blk128": XMESH_WIRE_FP8_BLK128,
+    "fp8_e4m3fn_blk128": XMESH_WIRE_FP8_BLK128,
+}
+
+WIRE_DTYPE_NAMES = {
+    XMESH_WIRE_BF16: "bf16",
+    XMESH_WIRE_FP8_BLK128: "fp8_blk128",
+}
 
 RAIL_MODE_MAP = {
     "hash": XMESH_RAIL_HASH,
@@ -193,6 +220,76 @@ class XMeshStats(ctypes.Structure):
     ]
 
 
+class XMeshDoorbellSlot(ctypes.Structure):
+    _align_ = 64
+    _fields_ = [
+        ("go_seq", ctypes.c_uint32),
+        ("op_type", ctypes.c_uint32),
+        ("mb_id", ctypes.c_uint32),
+        ("layer_id", ctypes.c_uint32),
+        ("wire_dtype", ctypes.c_uint32),
+        ("peer_tokens", ctypes.c_uint32 * XMESH_MAX_DOORBELL_PEERS),
+        ("_pad0", ctypes.c_uint32),
+        ("peer_nbytes", ctypes.c_uint64 * XMESH_MAX_DOORBELL_PEERS),
+        ("_pad_tail", ctypes.c_uint8 * 40),  # pad 792 -> 832 bytes (multiple of 64)
+    ]
+
+
+class XMeshRecvReadySlot(ctypes.Structure):
+    _align_ = 64
+    _fields_ = [
+        ("ready_seq", ctypes.c_uint32),
+        ("matched_layer_id", ctypes.c_uint32),
+        ("peer_tokens", ctypes.c_uint32 * XMESH_MAX_DOORBELL_PEERS),
+        ("error_code", ctypes.c_int32),
+        ("_pad_tail", ctypes.c_uint8 * 52),  # pad 268 -> 320 bytes (multiple of 64)
+    ]
+
+
+class XMeshV2Stats(ctypes.Structure):
+    _fields_ = [
+        ("proxy_doorbell_ops", ctypes.c_uint64),
+        ("proxy_inline_posts", ctypes.c_uint64),
+        ("proxy_chained_batches", ctypes.c_uint64),
+        ("proxy_ready_wakeups", ctypes.c_uint64),
+        ("proxy_watchdog_trips", ctypes.c_uint64),
+        ("proxy_async_faults", ctypes.c_uint64),
+    ]
+
+
+def resolve_wire_dtype_id(wire_dtype: Union[int, str]) -> int:
+    if isinstance(wire_dtype, int):
+        if wire_dtype not in (XMESH_WIRE_BF16, XMESH_WIRE_FP8_BLK128):
+            raise ValueError(f"invalid wire_dtype id: {wire_dtype}")
+        return wire_dtype
+    key = str(wire_dtype).strip().lower()
+    if key not in WIRE_DTYPE_MAP:
+        raise ValueError(f"unknown wire_dtype: {wire_dtype!r}")
+    return WIRE_DTYPE_MAP[key]
+
+
+def wire_bytes_per_token(
+    wire_dtype: Union[int, str],
+    hidden_size: int,
+    meta_bytes_per_token: int = 0,
+) -> int:
+    wtype = resolve_wire_dtype_id(wire_dtype)
+    if wtype == XMESH_WIRE_FP8_BLK128:
+        num_blocks = (hidden_size + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+        act_bytes = hidden_size + num_blocks * 4
+    else:
+        act_bytes = hidden_size * 2
+    return act_bytes + int(meta_bytes_per_token)
+
+
+class XMeshWatchdogError(RuntimeError):
+    """Raised when the Graph Proxy watchdog or async IB fault trips."""
+
+    def __init__(self, error_code: int, message: str = "") -> None:
+        self.error_code = int(error_code)
+        super().__init__(message or f"XMesh Graph Proxy error_code={self.error_code}")
+
+
 def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     if lib_path is None:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -204,6 +301,9 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
 
     lib.xmesh_create.argtypes = [ctypes.POINTER(XMeshCConfig), ctypes.POINTER(ctypes.c_void_p)]
     lib.xmesh_create.restype = ctypes.c_int
+
+    lib.xmesh_create_mock.argtypes = [ctypes.POINTER(XMeshCConfig), ctypes.POINTER(ctypes.c_void_p)]
+    lib.xmesh_create_mock.restype = ctypes.c_int
 
     lib.xmesh_probe_gpu_mr.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
     lib.xmesh_probe_gpu_mr.restype = ctypes.c_int
@@ -278,6 +378,74 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
 
     lib.xmesh_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(XMeshStats)]
     lib.xmesh_get_stats.restype = None
+
+    lib.xmesh_get_v2_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(XMeshV2Stats)]
+    lib.xmesh_get_v2_stats.restype = None
+
+    lib.xmesh_start_graph_proxy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(XMeshDoorbellSlot),
+        ctypes.POINTER(XMeshRecvReadySlot),
+        ctypes.c_int32,
+    ]
+    lib.xmesh_start_graph_proxy.restype = ctypes.c_int
+
+    lib.xmesh_stop_graph_proxy.argtypes = [ctypes.c_void_p]
+    lib.xmesh_stop_graph_proxy.restype = ctypes.c_int
+
+    lib.xmesh_alloc_doorbell_arrays.argtypes = [
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.POINTER(XMeshDoorbellSlot)),
+        ctypes.POINTER(ctypes.POINTER(XMeshRecvReadySlot)),
+    ]
+    lib.xmesh_alloc_doorbell_arrays.restype = ctypes.c_int
+
+    lib.xmesh_free_doorbell_arrays.argtypes = [
+        ctypes.POINTER(XMeshDoorbellSlot),
+        ctypes.POINTER(XMeshRecvReadySlot),
+    ]
+    lib.xmesh_free_doorbell_arrays.restype = None
+
+    lib.xmesh_graph_proxy_set_mock_loopback.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.xmesh_graph_proxy_set_mock_loopback.restype = ctypes.c_int
+
+    lib.xmesh_graph_proxy_inject_fault.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.xmesh_graph_proxy_inject_fault.restype = ctypes.c_int
+
+    lib.xmesh_graph_proxy_arm_watchdog.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32]
+    lib.xmesh_graph_proxy_arm_watchdog.restype = ctypes.c_int
+
+    lib.xmesh_graph_proxy_reset_fault.argtypes = [ctypes.c_void_p]
+    lib.xmesh_graph_proxy_reset_fault.restype = ctypes.c_int
+
+    lib.xmesh_ring_doorbell_host.argtypes = [
+        ctypes.POINTER(XMeshDoorbellSlot),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    lib.xmesh_ring_doorbell_host.restype = ctypes.c_int
+
+    lib.xmesh_poll_ready_host.argtypes = [
+        ctypes.POINTER(XMeshRecvReadySlot),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.xmesh_poll_ready_host.restype = ctypes.c_int
 
     lib.xmesh_last_error.argtypes = [ctypes.c_void_p]
     lib.xmesh_last_error.restype = ctypes.c_char_p
@@ -589,6 +757,9 @@ class XMeshConfig:
     backend: str = "ibverbs"           # "ibverbs" (real) | "mock" (unit tests only)
     lib_path: Optional[str] = None
     start_embedded_coord: bool = False # True if this rank hosts TCP coordinator
+    wire_dtype: str = "bf16"           # "bf16" | "fp8_blk128"
+    watchdog_timeout_ms: int = XMESH_DEFAULT_WATCHDOG_MS
+    proxy_cpu_core_id: int = -1
 
     @property
     def num_peers(self) -> int:
@@ -602,10 +773,20 @@ class XMeshConfig:
     def global_rank(self) -> int:
         return self.role_rank if self.role == "A" else (self.num_a + self.role_rank)
 
+    @property
+    def resolved_wire_dtype(self) -> int:
+        return resolve_wire_dtype_id(self.wire_dtype)
+
     def resolved_slot_bytes(self) -> int:
         if self.slot_bytes > 0:
             return ((self.slot_bytes + 4095) // 4096) * 4096
-        act_bytes = ((self.max_tokens_per_peer * self.hidden_size * 2 + 63) // 64) * 64
+        wtype = self.resolved_wire_dtype
+        if wtype == XMESH_WIRE_FP8_BLK128:
+            n_blk = (self.hidden_size + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            per_tok_act = self.hidden_size + n_blk * 4
+        else:
+            per_tok_act = self.hidden_size * 2
+        act_bytes = ((self.max_tokens_per_peer * per_tok_act + 63) // 64) * 64
         meta_bytes = ((self.max_tokens_per_peer * self.meta_ints_per_token * 4 + 63) // 64) * 64
         raw = max(4096, act_bytes + meta_bytes)
         return ((raw + 4095) // 4096) * 4096
@@ -739,6 +920,7 @@ class XMeshCommunicator:
             "dispatch_bytes": 0,
             "combine_bytes": 0,
         }
+        self._graph_proxy: Optional["GraphProxyHandle"] = None
 
         if self.backend == "mock":
             if self._mock_bus is None:
@@ -922,8 +1104,45 @@ class XMeshCommunicator:
         return MR_MODE_NAMES.get(self._mr_mode_resolved, "unknown")
 
     @property
+    def wire_dtype(self) -> int:
+        return self.cfg.resolved_wire_dtype
+
+    @property
+    def wire_dtype_name(self) -> str:
+        return WIRE_DTYPE_NAMES.get(self.wire_dtype, "bf16")
+
+    @property
     def is_gpudirect(self) -> bool:
         return self._mr_mode_resolved == XMESH_MR_GPUDIRECT
+
+    def start_graph_proxy(
+        self,
+        cpu_core_id: Optional[int] = None,
+        watchdog_timeout_ms: Optional[int] = None,
+        mock_loopback: bool = False,
+        register_gpu_mapped: bool = True,
+    ) -> "GraphProxyHandle":
+        if self._closed:
+            raise RuntimeError("communicator is closed")
+        if self._graph_proxy is not None and self._graph_proxy.is_running:
+            return self._graph_proxy
+        core = self.cfg.proxy_cpu_core_id if cpu_core_id is None else int(cpu_core_id)
+        wd_ms = self.cfg.watchdog_timeout_ms if watchdog_timeout_ms is None else int(watchdog_timeout_ms)
+        handle = GraphProxyHandle.from_communicator(
+            self,
+            cpu_core_id=core,
+            watchdog_timeout_ms=wd_ms,
+            mock_loopback=mock_loopback,
+            register_gpu_mapped=register_gpu_mapped,
+        )
+        handle.start()
+        self._graph_proxy = handle
+        return handle
+
+    def stop_graph_proxy(self) -> None:
+        if self._graph_proxy is not None:
+            self._graph_proxy.close()
+            self._graph_proxy = None
 
     def barrier(self, tag: str = "sync") -> None:
         if self.backend == "ibverbs" and self._coord_client is not None:
@@ -959,6 +1178,93 @@ class XMeshCommunicator:
         assert self._recv_host_buf is not None
         return self._recv_host_buf[base : base + length]
 
+    def _per_tok_act_bytes(self) -> int:
+        return wire_bytes_per_token(self.wire_dtype, self.cfg.hidden_size, 0)
+
+    def _encode_wire_activations(self, activations: Any, token_count: int) -> Any:
+        """
+        Normalize activations to raw wire byte tensor/array matching self.wire_dtype:
+          - XMESH_WIRE_BF16:       [token_count, hidden_size * 2] uint8
+          - XMESH_WIRE_FP8_BLK128: [token_count, hidden_size + ceil(H/128)*4] uint8
+        """
+        per_tok = self._per_tok_act_bytes()
+        expected = token_count * per_tok
+        if HAS_TORCH and isinstance(activations, torch.Tensor):
+            if self.wire_dtype == XMESH_WIRE_FP8_BLK128 and activations.dtype != torch.uint8:
+                # Auto-quantize BF16/FP16/FP32 -> OCP FP8_BLK128 bytes
+                H = self.cfg.hidden_size
+                n_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+                pad = n_blk * XMESH_FP8_BLOCK_SIZE - H
+                x_f32 = activations.to(torch.float32).reshape(token_count, H)
+                if pad > 0:
+                    x_f32 = torch.nn.functional.pad(x_f32, (0, pad), value=0.0)
+                x_blk = x_f32.view(token_count, n_blk, XMESH_FP8_BLOCK_SIZE)
+                scales = (x_blk.abs().amax(dim=-1) / 448.0).clamp(min=1e-12)
+                scaled = (x_blk / scales.unsqueeze(-1)).clamp(-448.0, 448.0)
+                u32 = scaled.contiguous().view(torch.int32)
+                sign = ((u32 >> 24) & 0x80).to(torch.uint8)
+                abs_u32 = u32 & 0x7FFFFFFF
+                exp = (abs_u32 >> 23) & 0xFF
+                mant = abs_u32 & 0x7FFFFF
+                new_exp = exp - 120
+                mant3 = mant >> 20
+                rem = mant & 0xFFFFF
+                rnd = (rem > 0x80000) | ((rem == 0x80000) & ((mant3 & 1) != 0))
+                mant3 = mant3 + rnd.to(torch.int32)
+                carry = mant3 >= 8
+                mant3 = torch.where(carry, torch.zeros_like(mant3), mant3)
+                new_exp = torch.where(carry, new_exp + 1, new_exp)
+                over = (new_exp > 15) | ((new_exp == 15) & (mant3 >= 7))
+                new_exp = torch.where(over, torch.full_like(new_exp, 15), new_exp)
+                mant3 = torch.where(over, torch.full_like(mant3, 6), mant3)
+                norm_b = sign | (((new_exp.clamp(0, 15) << 3) | mant3.clamp(0, 7)).to(torch.uint8))
+                sub_i = torch.round(scaled.abs() * 512.0).to(torch.int32)
+                sub_b = torch.where(sub_i >= 8, sign | torch.tensor(0x08, dtype=torch.uint8, device=scaled.device), sign | sub_i.clamp(0, 7).to(torch.uint8))
+                q_u8 = torch.where(abs_u32 == 0, sign, torch.where(exp >= 121, norm_b, sub_b)).view(token_count, n_blk * XMESH_FP8_BLOCK_SIZE)[:, :H]
+                return torch.cat([q_u8, scales.contiguous().view(torch.uint8).view(token_count, n_blk * 4)], dim=1).contiguous().view(-1)
+            flat = activations.contiguous().view(torch.uint8).view(-1)
+            if flat.numel() != expected:
+                raise ValueError(f"activations byte mismatch: got {flat.numel()} expected {expected}")
+            return flat
+
+        arr = np.ascontiguousarray(activations)
+        if self.wire_dtype == XMESH_WIRE_FP8_BLK128 and arr.dtype != np.uint8:
+            H = self.cfg.hidden_size
+            n_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            pad = n_blk * XMESH_FP8_BLOCK_SIZE - H
+            f32 = (arr.astype(np.uint32) << np.uint32(16)).view(np.float32) if arr.dtype == np.uint16 else arr.astype(np.float32)
+            x2 = f32.reshape(token_count, H)
+            if pad > 0:
+                x2 = np.pad(x2, ((0, 0), (0, pad)), mode="constant")
+            xb = x2.reshape(token_count, n_blk, XMESH_FP8_BLOCK_SIZE)
+            sc = np.maximum(np.max(np.abs(xb), axis=-1) / np.float32(448.0), np.float32(1e-12)).astype(np.float32)
+            scaled = np.clip(xb / sc[..., None], -448.0, 448.0).astype(np.float32)
+            u32 = scaled.view(np.uint32)
+            sign = ((u32 >> np.uint32(24)) & np.uint32(0x80)).astype(np.uint8)
+            abs_u32 = u32 & np.uint32(0x7FFFFFFF)
+            exp = (abs_u32 >> np.uint32(23)) & np.uint32(0xFF)
+            mant = abs_u32 & np.uint32(0x7FFFFF)
+            ne = exp.astype(np.int32) - 120
+            m3 = (mant >> np.uint32(20)).astype(np.int32)
+            rem = mant & np.uint32(0xFFFFF)
+            m3 = m3 + ((rem > np.uint32(0x80000)) | ((rem == np.uint32(0x80000)) & ((m3 & 1) != 0))).astype(np.int32)
+            car = m3 >= 8
+            m3 = np.where(car, 0, m3)
+            ne = np.where(car, ne + 1, ne)
+            ov = (ne > 15) | ((ne == 15) & (m3 >= 7))
+            ne = np.where(ov, 15, ne)
+            m3 = np.where(ov, 6, m3)
+            nb = sign | ((ne.clip(0, 15) << 3) | m3.clip(0, 7)).astype(np.uint8)
+            si = np.rint(np.abs(scaled) * np.float32(512.0)).astype(np.int32)
+            sb = np.where(si >= 8, sign | np.uint8(0x08), sign | si.clip(0, 7).astype(np.uint8)).astype(np.uint8)
+            q_u8 = np.where(abs_u32 == 0, sign, np.where(exp >= 121, nb, sb)).reshape(token_count, n_blk * XMESH_FP8_BLOCK_SIZE)[:, :H]
+            return np.ascontiguousarray(np.concatenate([q_u8, sc.view(np.uint8).reshape(token_count, n_blk * 4)], axis=1)).ravel()
+
+        raw = arr.view(np.uint8).ravel()
+        if raw.size != expected:
+            raise ValueError(f"activations byte mismatch: got {raw.size} expected {expected}")
+        return raw
+
     def _pack_peer_payload(
         self,
         mb_id: int,
@@ -968,12 +1274,12 @@ class XMeshCommunicator:
         token_count: int,
     ) -> int:
         """
-        Copy activations (BF16) and optional metadata (int32) into send slot (mb_id, peer_idx).
+        Copy activations (BF16 or FP8_BLK128) and optional metadata (int32) into send slot (mb_id, peer_idx).
         Returns total payload bytes.
         """
         if token_count == 0:
             return 0
-        act_bytes = token_count * self.cfg.hidden_size * 2
+        act_bytes = token_count * self._per_tok_act_bytes()
         meta_bytes = 0
         if metadata is not None:
             meta_numel = metadata.numel() if (HAS_TORCH and isinstance(metadata, torch.Tensor)) else int(np.asarray(metadata).size)
@@ -991,16 +1297,14 @@ class XMeshCommunicator:
             )
 
         if self.backend == "mock":
+            if activations is not None and act_bytes > 0:
+                self._encode_wire_activations(activations, token_count)
             return total_bytes
 
         slot = self.get_send_slot_tensor(mb_id, peer_idx, total_bytes)
         nb = self.is_gpudirect  # D2D into GPU slot is batched and synced once after loop
         if activations is not None and act_bytes > 0:
-            act_flat = activations.contiguous().view(torch.uint8).view(-1)
-            if act_flat.numel() != act_bytes:
-                raise ValueError(
-                    f"activations byte mismatch: got {act_flat.numel()} expected {act_bytes}"
-                )
+            act_flat = self._encode_wire_activations(activations, token_count)
             slot[:act_bytes].copy_(act_flat, non_blocking=nb)
         if metadata is not None and meta_bytes > 0:
             meta_flat = metadata.contiguous().view(torch.uint8).view(-1)
@@ -1066,12 +1370,13 @@ class XMeshCommunicator:
                 meta_p = peer_metadata[p] if peer_metadata is not None else None
                 buf = bytearray(nbytes_arr[p])
                 if tok_arr[p] > 0:
-                    act_bytes = tok_arr[p] * self.cfg.hidden_size * 2
+                    act_bytes = tok_arr[p] * self._per_tok_act_bytes()
                     if act_p is not None:
-                        if HAS_TORCH and isinstance(act_p, torch.Tensor):
-                            raw_a = act_p.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes()
+                        enc = self._encode_wire_activations(act_p, tok_arr[p])
+                        if HAS_TORCH and isinstance(enc, torch.Tensor):
+                            raw_a = enc.detach().cpu().contiguous().numpy().tobytes()
                         else:
-                            raw_a = np.ascontiguousarray(act_p).view(np.uint8).tobytes()
+                            raw_a = np.ascontiguousarray(enc).tobytes()
                         buf[:act_bytes] = raw_a[:act_bytes]
                     if meta_p is not None:
                         if HAS_TORCH and isinstance(meta_p, torch.Tensor):
@@ -1176,24 +1481,40 @@ class XMeshCommunicator:
                     metas_out.append(None)
                     continue
                 if tok_cnt == 0:
+                    per_tok_act = self._per_tok_act_bytes()
+                    if self.wire_dtype == XMESH_WIRE_FP8_BLK128:
+                        if HAS_TORCH:
+                            acts_out.append(torch.empty((0, per_tok_act), dtype=torch.uint8, device=target_dev))
+                        else:
+                            acts_out.append(np.empty((0, per_tok_act), dtype=np.uint8))
+                    else:
+                        if HAS_TORCH:
+                            acts_out.append(torch.empty((0, H), dtype=torch.bfloat16, device=target_dev))
+                        else:
+                            acts_out.append(np.empty((0, H), dtype=np.uint16))
                     if HAS_TORCH:
-                        acts_out.append(torch.empty((0, H), dtype=torch.bfloat16, device=target_dev))
                         metas_out.append(
                             torch.empty((0, m_ints), dtype=torch.int32, device=target_dev)
                             if m_ints > 0
                             else None
                         )
                     else:
-                        acts_out.append(np.empty((0, H), dtype=np.uint16))
                         metas_out.append(np.empty((0, m_ints), dtype=np.int32) if m_ints > 0 else None)
                 else:
-                    act_bytes = tok_cnt * H * 2
+                    per_tok_act = self._per_tok_act_bytes()
+                    act_bytes = tok_cnt * per_tok_act
                     arr_a = np.frombuffer(payload[:act_bytes], dtype=np.uint8).copy()
-                    if HAS_TORCH:
-                        t_a = torch.from_numpy(arr_a).view(torch.bfloat16).view(tok_cnt, H).to(target_dev)
-                        acts_out.append(t_a)
+                    if self.wire_dtype == XMESH_WIRE_FP8_BLK128:
+                        if HAS_TORCH:
+                            acts_out.append(torch.from_numpy(arr_a).view(tok_cnt, per_tok_act).to(target_dev))
+                        else:
+                            acts_out.append(arr_a.reshape(tok_cnt, per_tok_act))
                     else:
-                        acts_out.append(arr_a.view(np.uint16).reshape(tok_cnt, H))
+                        if HAS_TORCH:
+                            t_a = torch.from_numpy(arr_a).view(torch.bfloat16).view(tok_cnt, H).to(target_dev)
+                            acts_out.append(t_a)
+                        else:
+                            acts_out.append(arr_a.view(np.uint16).reshape(tok_cnt, H))
                     if m_ints > 0:
                         act_aligned = _align64(act_bytes)
                         meta_bytes = tok_cnt * m_ints * 4
@@ -1234,20 +1555,27 @@ class XMeshCommunicator:
         metas_out = []
         target_dev = self.cfg.device if (self.cfg.device.startswith("cuda") and torch.cuda.is_available()) else "cpu"
 
+        per_tok_act = self._per_tok_act_bytes()
         for p, tok_cnt in enumerate(toks_out):
             if tok_cnt == 0:
-                acts_out.append(torch.empty((0, H), dtype=torch.bfloat16, device=target_dev))
+                if self.wire_dtype == XMESH_WIRE_FP8_BLK128:
+                    acts_out.append(torch.empty((0, per_tok_act), dtype=torch.uint8, device=target_dev))
+                else:
+                    acts_out.append(torch.empty((0, H), dtype=torch.bfloat16, device=target_dev))
                 metas_out.append(
                     torch.empty((0, m_ints), dtype=torch.int32, device=target_dev)
                     if m_ints > 0
                     else None
                 )
                 continue
-            act_bytes = tok_cnt * H * 2
+            act_bytes = tok_cnt * per_tok_act
             act_aligned = _align64(act_bytes)
             meta_bytes = tok_cnt * m_ints * 4 if m_ints > 0 else 0
             slot = self.get_recv_slot_tensor(op_type, mb_id, p, act_aligned + meta_bytes)
-            t_a = slot[:act_bytes].view(torch.bfloat16).view(tok_cnt, H)
+            if self.wire_dtype == XMESH_WIRE_FP8_BLK128:
+                t_a = slot[:act_bytes].view(tok_cnt, per_tok_act)
+            else:
+                t_a = slot[:act_bytes].view(torch.bfloat16).view(tok_cnt, H)
             if not self.is_gpudirect and target_dev != "cpu":
                 t_a = t_a.to(target_dev, non_blocking=False)
             acts_out.append(t_a)
@@ -1401,6 +1729,12 @@ class XMeshCommunicator:
             return
         self._closed = True
         try:
+            if self._graph_proxy is not None:
+                try:
+                    self._graph_proxy.close()
+                except Exception:
+                    pass
+                self._graph_proxy = None
             if self.backend == "ibverbs" and self._ctx.value and self._lib is not None:
                 try:
                     self._lib.xmesh_flush_sends(self._ctx, -1, 2000)
@@ -1424,6 +1758,671 @@ class XMeshCommunicator:
 
     def __enter__(self) -> "XMeshCommunicator":
         return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+def _try_register_gpu_mapped_host(host_ptr: int, nbytes: int) -> Tuple[int, Optional[str]]:
+    """
+    Attempt to register pinned host memory as GPU-mapped (cudaHostRegisterMapped / hipHostRegisterMapped)
+    and return (device_ptr, runtime_kind). Returns (0, None) if unavailable or unsupported.
+    """
+    if not HAS_TORCH or not torch.cuda.is_available() or host_ptr == 0 or nbytes <= 0:
+        return 0, None
+
+    is_hip = getattr(torch.version, "hip", None) is not None
+    # Try torch.cuda.cudart() first (CUDA), then ctypes libcudart / libamdhip64
+    if not is_hip and hasattr(torch.cuda, "cudart"):
+        try:
+            rt = torch.cuda.cudart()
+            # cudaHostRegisterMapped = 0x02, cudaHostRegisterPortable = 0x01
+            rc = rt.cudaHostRegister(host_ptr, nbytes, 0x03)
+            if rc in (0, 712):  # 0=success, 712=cudaErrorHostMemoryAlreadyRegistered
+                dev_ptr = ctypes.c_void_p(0)
+                if hasattr(rt, "cudaHostGetDevicePointer"):
+                    rc2 = rt.cudaHostGetDevicePointer(ctypes.byref(dev_ptr), host_ptr, 0)
+                    if rc2 == 0 and dev_ptr.value:
+                        return int(dev_ptr.value), "cuda"
+        except Exception:
+            pass
+
+    lib_names = ("libamdhip64.so",) if is_hip else ("libcudart.so", "libcudart.so.12", "libcudart.so.11.0")
+    for name in lib_names:
+        try:
+            rt_lib = ctypes.CDLL(name)
+            reg_fn = rt_lib.hipHostRegister if is_hip else rt_lib.cudaHostRegister
+            get_fn = rt_lib.hipHostGetDevicePointer if is_hip else rt_lib.cudaHostGetDevicePointer
+            reg_fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+            reg_fn.restype = ctypes.c_int
+            get_fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+            get_fn.restype = ctypes.c_int
+            rc = reg_fn(ctypes.c_void_p(host_ptr), ctypes.c_size_t(nbytes), 0x03)
+            if rc == 0 or (not is_hip and rc == 712):
+                dev_ptr = ctypes.c_void_p(0)
+                rc2 = get_fn(ctypes.byref(dev_ptr), ctypes.c_void_p(host_ptr), 0)
+                if rc2 == 0 and dev_ptr.value:
+                    return int(dev_ptr.value), ("hip" if is_hip else "cuda")
+        except Exception:
+            continue
+    return 0, None
+
+
+def _try_unregister_gpu_mapped_host(host_ptr: int, runtime_kind: Optional[str]) -> None:
+    if host_ptr == 0 or not runtime_kind:
+        return
+    try:
+        if runtime_kind == "cuda" and hasattr(torch, "cuda") and hasattr(torch.cuda, "cudart"):
+            rt = torch.cuda.cudart()
+            rt.cudaHostUnregister(host_ptr)
+            return
+    except Exception:
+        pass
+    lib_names = ("libamdhip64.so",) if runtime_kind == "hip" else ("libcudart.so", "libcudart.so.12")
+    for name in lib_names:
+        try:
+            rt_lib = ctypes.CDLL(name)
+            fn = rt_lib.hipHostUnregister if runtime_kind == "hip" else rt_lib.cudaHostUnregister
+            fn.argtypes = [ctypes.c_void_p]
+            fn.restype = ctypes.c_int
+            fn(ctypes.c_void_p(host_ptr))
+            return
+        except Exception:
+            continue
+
+
+class MappedHostDoorbellArrays:
+    """
+    64-byte aligned, page-locked (and optionally GPU-mapped) doorbell & recv-ready arrays
+    of length `2 * max_microbatches`, indexed by `op_type * max_microbatches + mb_id`.
+    """
+
+    def __init__(
+        self,
+        max_microbatches: int,
+        lib: Optional[ctypes.CDLL] = None,
+        register_gpu_mapped: bool = True,
+    ) -> None:
+        if not (1 <= max_microbatches <= XMESH_MAX_MB):
+            raise ValueError(f"max_microbatches must be in [1, {XMESH_MAX_MB}]")
+        self.max_microbatches = int(max_microbatches)
+        self.num_slots = 2 * self.max_microbatches
+        self._lib = lib
+        self._closed = False
+        self._owns_c_alloc = False
+        self._gpu_runtime_kind: Optional[str] = None
+
+        db_stride = ctypes.sizeof(XMeshDoorbellSlot)
+        rf_stride = ctypes.sizeof(XMeshRecvReadySlot)
+        self.db_bytes = self.num_slots * db_stride
+        self.rf_bytes = self.num_slots * rf_stride
+
+        if lib is not None:
+            db_ptr = ctypes.POINTER(XMeshDoorbellSlot)()
+            rf_ptr = ctypes.POINTER(XMeshRecvReadySlot)()
+            rc = lib.xmesh_alloc_doorbell_arrays(
+                self.max_microbatches, ctypes.byref(db_ptr), ctypes.byref(rf_ptr)
+            )
+            if rc != 0 or not db_ptr or not rf_ptr:
+                raise RuntimeError(f"xmesh_alloc_doorbell_arrays failed rc={rc}")
+            self._owns_c_alloc = True
+            self._db_c_ptr = db_ptr
+            self._rf_c_ptr = rf_ptr
+            self.send_doorbells_ptr = ctypes.cast(db_ptr, ctypes.c_void_p).value or 0
+            self.recv_flags_ptr = ctypes.cast(rf_ptr, ctypes.c_void_p).value or 0
+            self.send_doorbells = (XMeshDoorbellSlot * self.num_slots).from_address(self.send_doorbells_ptr)
+            self.recv_flags = (XMeshRecvReadySlot * self.num_slots).from_address(self.recv_flags_ptr)
+        else:
+            # Pure-Python aligned allocation fallback (64B aligned)
+            self._raw_db_buf = np.zeros(self.db_bytes + 64, dtype=np.uint8)
+            self._raw_rf_buf = np.zeros(self.rf_bytes + 64, dtype=np.uint8)
+            db_base = self._raw_db_buf.ctypes.data
+            rf_base = self._raw_rf_buf.ctypes.data
+            db_off = (64 - (db_base % 64)) % 64
+            rf_off = (64 - (rf_base % 64)) % 64
+            self.send_doorbells_ptr = db_base + db_off
+            self.recv_flags_ptr = rf_base + rf_off
+            self.send_doorbells = (XMeshDoorbellSlot * self.num_slots).from_address(self.send_doorbells_ptr)
+            self.recv_flags = (XMeshRecvReadySlot * self.num_slots).from_address(self.recv_flags_ptr)
+            self._db_c_ptr = ctypes.cast(self.send_doorbells, ctypes.POINTER(XMeshDoorbellSlot))
+            self._rf_c_ptr = ctypes.cast(self.recv_flags, ctypes.POINTER(XMeshRecvReadySlot))
+
+        db_arr = (ctypes.c_uint32 * (self.db_bytes // 4)).from_address(self.send_doorbells_ptr)
+        rf_arr = (ctypes.c_uint32 * (self.rf_bytes // 4)).from_address(self.recv_flags_ptr)
+        self.send_doorbells_np = np.ctypeslib.as_array(db_arr)
+        self.recv_flags_np = np.ctypeslib.as_array(rf_arr)
+
+        self.send_doorbells_tensor: Optional["torch.Tensor"] = None
+        self.recv_flags_tensor: Optional["torch.Tensor"] = None
+        if HAS_TORCH:
+            self.send_doorbells_tensor = torch.from_numpy(self.send_doorbells_np.view(np.int32))
+            self.recv_flags_tensor = torch.from_numpy(self.recv_flags_np.view(np.int32))
+
+        self.send_doorbells_gpu_ptr: int = 0
+        self.recv_flags_gpu_ptr: int = 0
+        if register_gpu_mapped:
+            dptr1, kind1 = _try_register_gpu_mapped_host(self.send_doorbells_ptr, self.db_bytes)
+            dptr2, _ = _try_register_gpu_mapped_host(self.recv_flags_ptr, self.rf_bytes)
+            if dptr1 and dptr2:
+                self.send_doorbells_gpu_ptr = dptr1
+                self.recv_flags_gpu_ptr = dptr2
+                self._gpu_runtime_kind = kind1
+
+    def slot_index(self, op_type: int, mb_id: int) -> int:
+        if op_type not in (XMESH_OP_DISPATCH, XMESH_OP_COMBINE):
+            raise ValueError(f"invalid op_type={op_type}")
+        if not (0 <= mb_id < self.max_microbatches):
+            raise ValueError(f"invalid mb_id={mb_id}")
+        return op_type * self.max_microbatches + mb_id
+
+    def get_send_slot(self, op_type: int, mb_id: int) -> XMeshDoorbellSlot:
+        return self.send_doorbells[self.slot_index(op_type, mb_id)]
+
+    def get_recv_slot(self, op_type: int, mb_id: int) -> XMeshRecvReadySlot:
+        return self.recv_flags[self.slot_index(op_type, mb_id)]
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._gpu_runtime_kind:
+            _try_unregister_gpu_mapped_host(self.send_doorbells_ptr, self._gpu_runtime_kind)
+            _try_unregister_gpu_mapped_host(self.recv_flags_ptr, self._gpu_runtime_kind)
+            self._gpu_runtime_kind = None
+        self.send_doorbells_tensor = None
+        self.recv_flags_tensor = None
+        if self._owns_c_alloc and self._lib is not None:
+            self._lib.xmesh_free_doorbell_arrays(self._db_c_ptr, self._rf_c_ptr)
+            self._owns_c_alloc = False
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class GraphProxyHandle:
+    """
+    Python handle for the M1/M2/M4 Graph-Safe Lockless Proxy Thread (`xmesh_comm_thread`).
+
+    Supports three modes seamlessly:
+      1) Real IB (`libxmesh_ibverbs.so` + live `xmesh_ctx_t*`)
+      2) C++ Mock (`libxmesh_ibverbs.so` + `xmesh_create_mock`, works on macOS & Linux)
+      3) Pure-Python Mock (fallback when C++ lib isn't loaded or paired with `MockMeshBus`)
+    """
+
+    def __init__(
+        self,
+        num_peers: int,
+        max_microbatches: int = 2,
+        *,
+        wire_dtype: Union[int, str] = XMESH_WIRE_FP8_BLK128,
+        cpu_core_id: int = -1,
+        watchdog_timeout_ms: int = XMESH_DEFAULT_WATCHDOG_MS,
+        backend: str = "cpp_mock",
+        lib_path: Optional[str] = None,
+        mock_loopback: bool = False,
+        register_gpu_mapped: bool = True,
+        comm: Optional[XMeshCommunicator] = None,
+    ) -> None:
+        self.num_peers = int(num_peers)
+        self.max_microbatches = int(max_microbatches)
+        self.wire_dtype_id = resolve_wire_dtype_id(wire_dtype)
+        self.cpu_core_id = int(cpu_core_id)
+        self.watchdog_timeout_ms = int(watchdog_timeout_ms) if watchdog_timeout_ms > 0 else XMESH_DEFAULT_WATCHDOG_MS
+        self.backend = backend
+        self._comm = comm
+        self._lib: Optional[ctypes.CDLL] = None
+        self._ctx = ctypes.c_void_p(0)
+        self._owns_ctx = False
+        self._running = False
+        self._closed = False
+
+        # Pure-Python mock fallback state
+        self._py_thread: Optional[threading.Thread] = None
+        self._py_stop = threading.Event()
+        self._py_lock = threading.Lock()
+        self._py_loopback = bool(mock_loopback)
+        self._py_fault = 0
+        self._py_latched_error = 0
+        self._py_reset_req = False
+        self._py_arm_mask = 0
+        self._py_stats = {
+            "proxy_doorbell_ops": 0,
+            "proxy_inline_posts": 0,
+            "proxy_chained_batches": 0,
+            "proxy_ready_wakeups": 0,
+            "proxy_watchdog_trips": 0,
+            "proxy_async_faults": 0,
+        }
+
+        if comm is not None and comm.backend == "ibverbs" and comm._ctx.value:
+            self._lib = comm._lib
+            self._ctx = comm._ctx
+            self._owns_ctx = False
+            self.backend = "ibverbs"
+        elif backend in ("ibverbs", "cpp_mock"):
+            try:
+                self._lib = _load_lib(lib_path or (comm.cfg.lib_path if comm else None))
+            except OSError:
+                if backend == "ibverbs":
+                    raise
+                self._lib = None
+                self.backend = "py_mock"
+
+        if self._lib is not None and not self._ctx.value:
+            c_cfg = XMeshCConfig()
+            c_cfg.local_global_rank = comm.cfg.global_rank if comm else 0
+            c_cfg.num_peers = self.num_peers
+            c_cfg.num_rails = 1
+            c_cfg.max_microbatches = self.max_microbatches
+            c_cfg.slot_bytes = comm.slot_bytes if comm else 65536
+            c_cfg.rail_mode = XMESH_RAIL_AUTO
+            c_cfg.stripe_threshold = 65536
+            c_cfg.port_num = 1
+            c_cfg.cq_depth = 4096
+            c_cfg.sq_depth = 512
+            c_cfg.rx_depth = 512
+            c_cfg.dev_names_csv = None
+            ctx_ptr = ctypes.c_void_p(0)
+            rc = self._lib.xmesh_create_mock(ctypes.byref(c_cfg), ctypes.byref(ctx_ptr))
+            if rc != 0 or not ctx_ptr.value:
+                raise RuntimeError(f"xmesh_create_mock failed rc={rc}")
+            self._ctx = ctx_ptr
+            self._owns_ctx = True
+            self.backend = "cpp_mock"
+
+        self.arrays = MappedHostDoorbellArrays(
+            self.max_microbatches,
+            lib=self._lib,
+            register_gpu_mapped=register_gpu_mapped,
+        )
+        self._last_go_seq = [0] * (2 * self.max_microbatches)
+        self._last_seen_ready = [0] * (2 * self.max_microbatches)
+
+        if mock_loopback:
+            self.set_mock_loopback(True)
+
+    @classmethod
+    def from_communicator(
+        cls,
+        comm: XMeshCommunicator,
+        *,
+        cpu_core_id: int = -1,
+        watchdog_timeout_ms: int = XMESH_DEFAULT_WATCHDOG_MS,
+        mock_loopback: bool = False,
+        register_gpu_mapped: bool = True,
+    ) -> "GraphProxyHandle":
+        backend = "ibverbs" if comm.backend == "ibverbs" else "cpp_mock"
+        return cls(
+            num_peers=comm.num_peers,
+            max_microbatches=comm.cfg.max_microbatches,
+            wire_dtype=comm.wire_dtype,
+            cpu_core_id=cpu_core_id,
+            watchdog_timeout_ms=watchdog_timeout_ms,
+            backend=backend,
+            lib_path=comm.cfg.lib_path,
+            mock_loopback=mock_loopback,
+            register_gpu_mapped=register_gpu_mapped,
+            comm=comm,
+        )
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def send_doorbells_ptr(self) -> int:
+        return self.arrays.send_doorbells_ptr
+
+    @property
+    def recv_flags_ptr(self) -> int:
+        return self.arrays.recv_flags_ptr
+
+    def start(self) -> "GraphProxyHandle":
+        if self._closed:
+            raise RuntimeError("GraphProxyHandle is closed")
+        if self._running:
+            return self
+        if self._lib is not None and self._ctx.value:
+            rc = self._lib.xmesh_start_graph_proxy(
+                self._ctx,
+                self.cpu_core_id,
+                self.arrays._db_c_ptr,
+                self.arrays._rf_c_ptr,
+                self.watchdog_timeout_ms,
+            )
+            if rc != 0:
+                err = self._lib.xmesh_last_error(self._ctx).decode("utf-8", errors="replace")
+                raise RuntimeError(f"xmesh_start_graph_proxy failed rc={rc}: {err}")
+        else:
+            self._py_stop.clear()
+            ready_evt = threading.Event()
+            self._py_thread = threading.Thread(
+                target=self._py_proxy_loop,
+                args=(ready_evt,),
+                name="xmesh-py-proxy",
+                daemon=True,
+            )
+            self._py_thread.start()
+            ready_evt.wait(timeout=2.0)
+        self._running = True
+        return self
+
+    def stop(self) -> None:
+        if not self._running:
+            return
+        self._running = False
+        if self._lib is not None and self._ctx.value:
+            self._lib.xmesh_stop_graph_proxy(self._ctx)
+        elif self._py_thread is not None:
+            self._py_stop.set()
+            self._py_thread.join(timeout=3.0)
+            self._py_thread = None
+
+    def set_mock_loopback(self, enable: bool) -> None:
+        if self._lib is not None and self._ctx.value:
+            rc = self._lib.xmesh_graph_proxy_set_mock_loopback(self._ctx, 1 if enable else 0)
+            if rc != 0:
+                raise RuntimeError(f"xmesh_graph_proxy_set_mock_loopback failed rc={rc}")
+        else:
+            with self._py_lock:
+                self._py_loopback = bool(enable)
+
+    def inject_fault(self, error_code: int = XMESH_ERR_IO) -> None:
+        if self._lib is not None and self._ctx.value:
+            rc = self._lib.xmesh_graph_proxy_inject_fault(self._ctx, int(error_code))
+            if rc != 0:
+                raise RuntimeError(f"xmesh_graph_proxy_inject_fault failed rc={rc}")
+        else:
+            with self._py_lock:
+                self._py_fault = int(error_code)
+
+    def arm_watchdog(self, op_type: int, mb_id: int) -> None:
+        if self._lib is not None and self._ctx.value:
+            rc = self._lib.xmesh_graph_proxy_arm_watchdog(self._ctx, int(op_type), int(mb_id))
+            if rc != 0:
+                raise RuntimeError(f"xmesh_graph_proxy_arm_watchdog failed rc={rc}")
+        else:
+            slot = self.arrays.slot_index(op_type, mb_id)
+            with self._py_lock:
+                self._py_arm_mask |= (1 << slot)
+
+    def reset_fault(self) -> None:
+        if self._lib is not None and self._ctx.value:
+            rc = self._lib.xmesh_graph_proxy_reset_fault(self._ctx)
+            if rc != 0:
+                raise RuntimeError(f"xmesh_graph_proxy_reset_fault failed rc={rc}")
+        else:
+            with self._py_lock:
+                self._py_reset_req = True
+                self._py_fault = 0
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                with self._py_lock:
+                    if not self._py_reset_req:
+                        break
+                time.sleep(0.0001)
+        for s in range(self.arrays.num_slots):
+            self._last_seen_ready[s] = int(self.arrays.recv_flags[s].ready_seq)
+            self._last_go_seq[s] = int(self.arrays.send_doorbells[s].go_seq)
+
+    def ring_doorbell(
+        self,
+        op_type: int,
+        mb_id: int,
+        layer_id: int,
+        peer_tokens: Sequence[int],
+        peer_nbytes: Sequence[int],
+        wire_dtype: Optional[Union[int, str]] = None,
+    ) -> int:
+        if len(peer_tokens) != self.num_peers or len(peer_nbytes) != self.num_peers:
+            raise ValueError(f"expected {self.num_peers} peers")
+        slot_idx = self.arrays.slot_index(op_type, mb_id)
+        wd = self.wire_dtype_id if wire_dtype is None else resolve_wire_dtype_id(wire_dtype)
+        if self._lib is not None:
+            c_toks = (ctypes.c_uint32 * self.num_peers)(*[int(x) for x in peer_tokens])
+            c_nbytes = (ctypes.c_uint64 * self.num_peers)(*[int(x) for x in peer_nbytes])
+            out_seq = ctypes.c_uint32(0)
+            rc = self._lib.xmesh_ring_doorbell_host(
+                self.arrays._db_c_ptr,
+                self.max_microbatches,
+                int(op_type),
+                int(mb_id),
+                int(layer_id),
+                int(wd),
+                self.num_peers,
+                c_toks,
+                c_nbytes,
+                ctypes.byref(out_seq),
+            )
+            if rc != 0:
+                raise RuntimeError(f"xmesh_ring_doorbell_host failed rc={rc}")
+            self._last_go_seq[slot_idx] = int(out_seq.value)
+            return int(out_seq.value)
+
+        db = self.arrays.send_doorbells[slot_idx]
+        db.op_type = int(op_type)
+        db.mb_id = int(mb_id)
+        db.layer_id = int(layer_id)
+        db.wire_dtype = wd
+        for p in range(self.num_peers):
+            db.peer_tokens[p] = int(peer_tokens[p])
+            db.peer_nbytes[p] = int(peer_nbytes[p])
+        self._last_go_seq[slot_idx] += 1
+        db.go_seq = self._last_go_seq[slot_idx]
+        return self._last_go_seq[slot_idx]
+
+    def poll_ready(
+        self,
+        op_type: int,
+        mb_id: int,
+        expected_seq: Optional[int] = None,
+    ) -> Optional[Tuple[int, List[int], int]]:
+        slot_idx = self.arrays.slot_index(op_type, mb_id)
+        target = (self._last_seen_ready[slot_idx] + 1) if expected_seq is None else int(expected_seq)
+        if self._lib is not None:
+            out_seq = ctypes.c_uint32(0)
+            out_layer = ctypes.c_uint32(0)
+            out_toks = (ctypes.c_uint32 * self.num_peers)()
+            out_err = ctypes.c_int32(0)
+            rc = self._lib.xmesh_poll_ready_host(
+                self.arrays._rf_c_ptr,
+                self.max_microbatches,
+                int(op_type),
+                int(mb_id),
+                int(target),
+                self.num_peers,
+                ctypes.byref(out_seq),
+                ctypes.byref(out_layer),
+                out_toks,
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                return None
+            self._last_seen_ready[slot_idx] = int(out_seq.value)
+            toks = [int(out_toks[p]) for p in range(self.num_peers)]
+            return int(out_layer.value), toks, int(out_err.value)
+
+        rf = self.arrays.recv_flags[slot_idx]
+        cur = int(rf.ready_seq)
+        err = int(rf.error_code)
+        if cur < target and err == 0:
+            return None
+        self._last_seen_ready[slot_idx] = cur
+        toks = [int(rf.peer_tokens[p]) for p in range(self.num_peers)]
+        return int(rf.matched_layer_id), toks, err
+
+    def wait_ready(
+        self,
+        op_type: int,
+        mb_id: int,
+        expected_seq: Optional[int] = None,
+        timeout_ms: int = 5000,
+        raise_on_error: bool = True,
+    ) -> Tuple[int, List[int], int]:
+        slot_idx = self.arrays.slot_index(op_type, mb_id)
+        target = (self._last_seen_ready[slot_idx] + 1) if expected_seq is None else int(expected_seq)
+        deadline = None if timeout_ms < 0 else (time.monotonic() + timeout_ms / 1000.0)
+        while True:
+            res = self.poll_ready(op_type, mb_id, expected_seq=target)
+            if res is not None:
+                matched_layer, toks, err = res
+                if err != 0 and raise_on_error:
+                    raise XMeshWatchdogError(err)
+                return matched_layer, toks, err
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"GraphProxyHandle.wait_ready timeout op={op_type} mb={mb_id}")
+            time.sleep(0.0001)
+
+    def get_v2_stats(self) -> Dict[str, int]:
+        if self._lib is not None and self._ctx.value:
+            st = XMeshV2Stats()
+            self._lib.xmesh_get_v2_stats(self._ctx, ctypes.byref(st))
+            return {
+                "proxy_doorbell_ops": int(st.proxy_doorbell_ops),
+                "proxy_inline_posts": int(st.proxy_inline_posts),
+                "proxy_chained_batches": int(st.proxy_chained_batches),
+                "proxy_ready_wakeups": int(st.proxy_ready_wakeups),
+                "proxy_watchdog_trips": int(st.proxy_watchdog_trips),
+                "proxy_async_faults": int(st.proxy_async_faults),
+            }
+        with self._py_lock:
+            return dict(self._py_stats)
+
+    def _py_proxy_loop(self, ready_evt: threading.Event) -> None:
+        num_slots = self.arrays.num_slots
+        last_go = [int(self.arrays.send_doorbells[s].go_seq) for s in range(num_slots)]
+        next_ready = [int(self.arrays.recv_flags[s].ready_seq) for s in range(num_slots)]
+        wd_active = [False] * num_slots
+        wd_start = [0.0] * num_slots
+        wd_sec = self.watchdog_timeout_ms / 1000.0
+        ready_evt.set()
+
+        def _latch_py_fault(err_code: int) -> None:
+            with self._py_lock:
+                self._py_latched_error = err_code
+                self._py_stats["proxy_ready_wakeups"] += num_slots
+            for idx in range(num_slots):
+                rf = self.arrays.recv_flags[idx]
+                rf.matched_layer_id = 0
+                for p in range(self.num_peers):
+                    rf.peer_tokens[p] = 0
+                rf.error_code = err_code
+                next_ready[idx] = XMESH_FAULT_READY_SEQ
+                rf.ready_seq = XMESH_FAULT_READY_SEQ
+                wd_active[idx] = False
+
+        while not self._py_stop.is_set():
+            did_work = False
+            with self._py_lock:
+                reset_req = self._py_reset_req
+                self._py_reset_req = False
+                inj = self._py_fault
+                self._py_fault = 0
+                arm_mask = self._py_arm_mask
+                self._py_arm_mask = 0
+                loopback = self._py_loopback
+                latched = self._py_latched_error
+
+            if reset_req:
+                with self._py_lock:
+                    self._py_latched_error = 0
+                for idx in range(num_slots):
+                    last_go[idx] = int(self.arrays.send_doorbells[idx].go_seq)
+                    next_ready[idx] = 0
+                    self.arrays.recv_flags[idx].error_code = 0
+                    self.arrays.recv_flags[idx].ready_seq = 0
+                    wd_active[idx] = False
+                continue
+
+            if inj != 0:
+                with self._py_lock:
+                    self._py_stats["proxy_async_faults"] += 1
+                _latch_py_fault(inj)
+                continue
+
+            if latched != 0:
+                for s in range(num_slots):
+                    cur_go = int(self.arrays.send_doorbells[s].go_seq)
+                    if cur_go != last_go[s]:
+                        last_go[s] = cur_go
+                time.sleep(0.0002)
+                continue
+
+            now = time.monotonic()
+            if arm_mask:
+                for s in range(num_slots):
+                    if arm_mask & (1 << s):
+                        wd_active[s] = True
+                        wd_start[s] = now
+
+            for s in range(num_slots):
+                db = self.arrays.send_doorbells[s]
+                cur_go = int(db.go_seq)
+                if cur_go == last_go[s]:
+                    continue
+                last_go[s] = cur_go
+                did_work = True
+                inline_cnt = sum(1 for p in range(self.num_peers) if 0 < int(db.peer_nbytes[p]) <= XMESH_INLINE_THRESHOLD)
+                with self._py_lock:
+                    self._py_stats["proxy_doorbell_ops"] += 1
+                    self._py_stats["proxy_inline_posts"] += inline_cnt
+                    if self.num_peers > 1:
+                        self._py_stats["proxy_chained_batches"] += 1
+
+                if loopback:
+                    rf = self.arrays.recv_flags[s]
+                    rf.matched_layer_id = int(db.layer_id)
+                    for p in range(self.num_peers):
+                        rf.peer_tokens[p] = int(db.peer_tokens[p])
+                    rf.error_code = 0
+                    next_ready[s] += 1
+                    rf.ready_seq = next_ready[s]
+                    wd_active[s] = False
+                    if int(db.op_type) == XMESH_OP_DISPATCH:
+                        wd_active[self.max_microbatches + (s % self.max_microbatches)] = False
+                    with self._py_lock:
+                        self._py_stats["proxy_ready_wakeups"] += 1
+                elif int(db.op_type) == XMESH_OP_DISPATCH:
+                    partner = self.max_microbatches + (s % self.max_microbatches)
+                    wd_active[partner] = True
+                    wd_start[partner] = now
+                    wd_active[s] = True
+                    wd_start[s] = now
+
+            for s in range(num_slots):
+                if wd_active[s] and (now - wd_start[s]) >= wd_sec:
+                    with self._py_lock:
+                        self._py_stats["proxy_watchdog_trips"] += 1
+                    _latch_py_fault(XMESH_ERR_TIMEOUT)
+                    did_work = True
+                    break
+
+            if not did_work:
+                time.sleep(0.0002)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.stop()
+        finally:
+            if self._owns_ctx and self._lib is not None and self._ctx.value:
+                self._lib.xmesh_destroy(self._ctx)
+                self._ctx = ctypes.c_void_p(0)
+            self.arrays.close()
+
+    def __enter__(self) -> "GraphProxyHandle":
+        return self.start()
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
