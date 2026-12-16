@@ -1,0 +1,139 @@
+# Cross-Vendor Heterogeneous Disaggregated Inference & AFD (`AFD`)
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+跨厂商异构分离推理与 Attention-FFN Disaggregation（AFD）全栈开源实现，涵盖 **跨厂 FP8 KV 格式转换 Overlay**、**动态溢出与加权调度路由**、**纯 C++17 `libibverbs` 无锁 Graph Proxy 数据面引擎 (`xmesh`)**、**零同步静态 GPU 融合算子 (`kernels`)** 以及 **多架构 AFD 推理连接器 (`bridge`)**。
+
+> **设计原则**：零专有集合通信库依赖（绕开单厂商 NCCL/RCCL 跨厂不兼容）、无侵入式挂载（无需魔改上游推理镜像）、支持 `ROCm-Accelerator`（Attention / Prefill 池）与 `CUDA-Accelerator`（`FP4-Engine` / `FP8-Engine` FFN / Decode 池）协同推理。
+
+---
+
+## 1. 整体架构（Architecture Overview）
+
+```
++-----------------------------------------------------------------------+
+|                       Client / OpenAI API Gateway                     |
++-----------------------------------+-----------------------------------+
+                                    |
+                                    v
++-----------------------------------------------------------------------+
+|  routing/ : Weighted LB & Dynamic Overflow Proxy (PD / AFD / Direct)  |
++-------------------+-----------------------------------+---------------+
+                    |                                   |
+        Prefill / Attention Pool                Decode / FFN Pool
+   (ROCm-Accelerator, FP8-Engine)         (CUDA-Accelerator, FP4-Engine)
++-------------------+-------------------+   +-----------+---------------+
+|  bridge/ : XMeshAFDConnectorV2        |   | bridge/ : XMeshAFDConnectorV2
+|            Lookahead t+1 & Watchdog   |   |            EPLBSyncManager |
+|  kernels/: Zero-Sync Graph Pack/Attn  |   | kernels/: Static Unpack/Perm
+|  xmesh/  : C++17 Lock-Free Graph Proxy|<=>| xmesh/  : FP8 Blk128 Wire |
+|            (PCIe 1:1 + 50ms Watchdog) |IB |           (-48.4% Bytes)  |
++-------------------+-------------------+   +---------------------------+
+                    |
+                    v
++-----------------------------------------------------------------------+
+|  L3 KV Cache (MultiConnector: MooncakeConnector + L3 Store / LMCache) |
++-----------------------------------------------------------------------+
+```
+
+### 核心技术演进（Milestones）
+
+1. **R1 — Cross-Vendor FP8 KV Overlay (`overlay/`)**
+   - 解决 `ROCm-Accelerator`（`fp8_e4m3fnuz` + `16x16 SHUFFLE` 布局）与 `CUDA-Accelerator`（`fp8_e4m3fn` + `NORMAL` 布局）之间 RDMA 传输后的二进制 KV 格式对齐问题。
+   - 提供 `gate0_cross_vendor_verify.py` 进行端到端数值一致性（Gate 0）验收。
+2. **R2 — Batched Async Overlay v2, Dynamic Overflow Proxy & L3 Cache (`overlay/`, `routing/`)**
+   - `mooncake_cross_vendor_overlay_v2.py`：全层批处理异步 Triton Kernel，消除逐层 Launch 与 H2D 索引拷贝开销。
+   - `mooncake_cross_vendor_reverse_overlay.py` & `mooncake_cross_vendor_pull_adapter.py`：支持双向异构 PD（`CUDA -> ROCm` 反向 Overlay 与跨版本 Pull 模式）。
+   - `exp5_dynamic_proxy.py` & `scheme_b_dp7_pd_proxy.py`：基于排队/在途负载的动态溢出代理与 DP-aware 路由。
+   - `MultiConnector` 幂等兼容：支持叠加外部 L3 KV 缓存实现热前缀跨节点复用。
+3. **R3 — `xmesh-ibverbs` C++17 RDMA Engine & `XMeshAFDConnector` (`xmesh/`, `bridge/`)**
+   - 纯 C++17 `libibverbs` 多轨 RDMA 引擎（`RDMA_WRITE_WITH_IMM` + GPUDirect / Pinned-Host 自动探测回退 + `pcie_1to1` 亲和绑定消除跨 NUMA P2P DMA）。
+   - 轻量级 TCP/IPoIB 控制面 `XMeshAFDControlPlane` 与双端 ABI 兼容注入（`bridge/sitecustomize.py`）。
+4. **R4 — Multi-Node Scaling & Weighted Least-Inflight LB (`routing/direct_lb.py`, `routing/scripts/`)**
+   - 多节点 `pcie_1to1` 扩展启动脚本与按算力权重分配的 `WeightedDecodeLB` 负载均衡器。
+5. **R5 — AFD v2 Graph-Native Engine, FP8 Wire Compression & Multi-Arch (`xmesh/`, `kernels/`, `bridge/`)**
+   - **M1（无锁 C++ Graph Proxy + 零同步静态融合核）**：`xmesh_start_graph_proxy` 绑核轮询 `xmesh_doorbell_slot_t` / `xmesh_recv_ready_slot_t`，配合 `kernels/xmesh_graph_kernels.py`（Triton + PyTorch + NumPy 三重实现，零 `torch.nonzero` / `.item()` / `argsort`）实现全图 `CUDAGraph` / `HIPGraph` 捕获与零拷贝 Paged Decode Attention。
+   - **M2（FP8 Blockwise-128 线协议与微批硬件重叠）**：`XMESH_WIRE_FP8_BLK128` 直接按 IEEE `fp8_e4m3fn` + block-128 scale 传输激活（Dispatch/Combine 线负载分别降低 `48.2%` / `48.4%`），结合 `IBV_SEND_INLINE`、链式 `ibv_post_send`、双流 `S=2` 重叠与 `Lookahead t+1` 后台控制面预发。
+   - **M3（动态路由热切换与流隔离）**：`EPLBSyncManager` 基于专家命中直方图通过 `route_epoch` 在步间边界原子切换 GPU LUT，`AKVReceiveStreamIsolator` 隔离 KV 接收流。
+   - **M4（亚 50ms 看门狗与故障隔离）**：C++ 侧 `watchdog_timeout_ms` 超时与 `IBV_EVENT_PORT_ERR/QP_FATAL` 异步检测主动写入错误码并唤醒 `ready_seq` 防 GPU 死锁；`CellHealthWatchdog` 支持无状态 FFN 池热备切换保活 Attention KV 缓存。
+   - **多架构抽象层（`bridge/model_adapters.py`）**：原生支持 5 类代表性大模型架构及 HF `config.json` 自动识别：
+     - `glm53_mla_dsa`（MLA + DSA Indexer + Dense/MoE）
+     - `deepseek_v3_mla`（MLA + Dense/MoE）
+     - `qwen3_235b_gqa`（标准 GQA + 全 MoE）
+     - `mixtral_llama4_gqa`（GQA + 交替 Dense/MoE）
+     - `hybrid_kda_moe`（混合线性注意力/SSM + 全注意力 + MoE，显式分离 KV Cache 与固定尺寸 Recurrent State 账本）
+
+---
+
+## 2. 仓库目录结构（Repository Layout）
+
+```text
+AFD/
+├── LICENSE                 # Apache-2.0 License
+├── README.md               # Project overview & quickstart
+├── xmesh/                  # C++17 libibverbs RDMA + lock-free Graph Proxy & Python bindings
+├── kernels/                # CUDAGraph/HIPGraph-safe static GPU pack/unpack & FP8 wire kernels
+├── bridge/                 # XMeshAFDConnector v1/v2, multi-arch adapters, EPLB, Watchdog & bench
+├── overlay/                # Cross-vendor FP8 KV layout/dtype overlay & Gate 0 verifier
+├── routing/                # Dynamic overflow proxy, DP-aware proxy & weighted LB
+├── manifests/              # Parameterized Kubernetes YAML templates
+├── docs/                   # Technical deep-dives (Dual-ABI, P1 unlock, L3 isolation)
+└── tests/                  # Unit & integration test suite (CPU/Mock & GPU)
+```
+
+---
+
+## 3. 快速开始（Quick Start）
+
+### 3.1 编译 `xmesh` 共享库与运行单元测试
+
+```bash
+# 1. 编译 C++17 libibverbs 数据面引擎（Linux 环境需安装 libibverbs-dev）
+make -C xmesh all
+
+# 2. 运行 C++ v2 Graph Proxy & Watchdog 单测
+make -C xmesh test_graph_proxy
+
+# 3. 运行 Python 单元测试（支持 CPU Mock 模式）
+python3 -m unittest discover -s tests -p "test_xmesh_unit.py" -v
+python3 tests/test_graph_kernels.py -v
+python3 tests/test_bridge_v2_unit.py
+pytest -q tests/test_bridge_unit.py
+```
+
+### 3.2 参数化环境变量配置
+
+部署前请根据实际集群配置导出以下环境变量（模板严禁硬编码内网 IP 或个人路径）：
+
+```bash
+export MODEL_DIR="/path/to/models"
+export MODEL_DIR_ATTN="${MODEL_DIR}/GLM-5.3"
+export MODEL_DIR_FFN="${MODEL_DIR}/GLM-5.3-NVFP4"
+export COORD_HOST="<ip-or-hostname-of-coordinator>"
+export IB_DEVICES="mlx5_0,mlx5_1,mlx5_2,mlx5_3"
+export IMAGE_REGISTRY="<your-container-registry>"
+```
+
+### 3.3 多架构融合评测与弹性干跑（Bench & Dry-Run）
+
+```bash
+# 预览多节点 Attention <-> FFN 拓扑与 EPLB 配置（不触碰集群）
+bash bridge/launch_scale_afd.sh --a-nodes 2 --f-gpus 8 --path both --dry-run
+
+# 查看 v2 多架构融合评测 Harness CLI 参数（支持 glm53_mla_dsa / deepseek_v3_mla / qwen3_235b_gqa / mixtral_llama4_gqa / hybrid_kda_moe）
+python3 bridge/afd_v2_fused_bench.py --help
+```
+
+---
+
+## 4. 延伸技术文档（Documentation）
+
+- [Dual-ABI 审计与 `XMeshAFDConnector` 桥接架构](docs/dual-abi-audit.md)
+- [AFD FP8 Payload 解锁与 Speculative Decoding 对齐指南](docs/afd-p1-unlock.md)
+- [L3 KV Cache (`MultiConnector`) 与跨厂商 Keyspace 隔离指南](docs/dfkv-l3-integration.md)
+
+---
+
+## 5. License
+
+本项目采用 [Apache License 2.0](LICENSE) 开源。
