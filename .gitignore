@@ -1,0 +1,45 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# C/C++ build artifacts
+*.o
+*.so
+*.dylib
+*.a
+xmesh/libxmesh_ibverbs.so
+xmesh/libxmesh_ibverbs.dylib
+xmesh/xmesh_probe
+xmesh/test_xmesh_unit
+
+# Runtime logs, dumps & results
+*.log
+*.jsonl
+results/
+tmp/
+/tmp/
+
+# Secrets, credentials & local configs
+*.pem
+*.key
+*.crt
+*kubeconfig*
+.env
+.env.*
+!.env.example
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
