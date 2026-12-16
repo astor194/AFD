@@ -624,14 +624,14 @@ class MultiArchAttentionRunner:
             "attn_kernel_backend": self.attn_kernel_backend,
         }
 
-    def _run_fused_mla_attn(self, layer_idx: int, q_c: torch.Tensor) -> torch.Tensor:
+    def _run_fused_mla_attn(self, layer_idx: int, q_c: torch.Tensor, seq_offset: int = 0) -> torch.Tensor:
         assert self.mla_kv_cache is not None
         b = q_c.shape[0]
         num_slots = int(self.mla_kv_cache.shape[1])
         topk = min(self.spec.indexer_topk, num_slots)
         max_start = max(1, num_slots - topk)
-        stride = max(topk, max_start // max(1, b))
-        starts = (torch.arange(b, device=self.device, dtype=torch.int64) * stride) % max_start
+        fixed_stride = max(1, max_start // 512)
+        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
 
         d_lat = self.spec.kv_lora_rank
         scale = 1.0 / math.sqrt(d_lat)
@@ -690,7 +690,7 @@ class MultiArchAttentionRunner:
         probs = F.softmax(scores, dim=-1)
         return torch.bmm(probs, kv_lat).squeeze(1).to(torch.bfloat16)
 
-    def _run_fused_gqa_attn(self, layer_idx: int, q: torch.Tensor) -> torch.Tensor:
+    def _run_fused_gqa_attn(self, layer_idx: int, q: torch.Tensor, seq_offset: int = 0) -> torch.Tensor:
         assert self.gqa_k_cache is not None and self.gqa_v_cache is not None
         b = q.shape[0]
         full_layers = int(self.gqa_k_cache.shape[0])
@@ -698,8 +698,8 @@ class MultiArchAttentionRunner:
         num_slots = int(self.gqa_k_cache.shape[1])
         topk = min(self.spec.indexer_topk, num_slots)
         max_start = max(1, num_slots - topk)
-        stride = max(topk, max_start // max(1, b))
-        starts = (torch.arange(b, device=self.device, dtype=torch.int64) * stride) % max_start
+        fixed_stride = max(1, max_start // 512)
+        starts = ((int(seq_offset) + torch.arange(b, device=self.device, dtype=torch.int64)) * fixed_stride) % max_start
         q_heads = q.view(b, self.heads_local, self.spec.head_dim)
 
         if self.ablation.fused_attn and self.device.type == "cuda" and HAS_TRITON and torch.cuda.is_available():
@@ -736,7 +736,7 @@ class MultiArchAttentionRunner:
         out = torch.einsum("bhn,bnhd->bhd", probs, v_exp).to(torch.bfloat16)
         return out.reshape(b, -1)
 
-    def run_attention_only(self, layer_idx: int, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def run_attention_only(self, layer_idx: int, x: torch.Tensor, seq_offset: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
         lw = self.layers[layer_idx]
         h_in = F.rms_norm(x, (self.spec.hidden_size,), lw.input_norm, self.spec.norm_eps)
 
@@ -745,7 +745,7 @@ class MultiArchAttentionRunner:
             q_c = F.linear(h_in, lw.q_a_proj)
             _q = F.linear(q_c, lw.q_b_proj)
             kv_c = F.linear(h_in, lw.kv_a_proj)
-            ctx_lat = self._run_fused_mla_attn(layer_idx, q_c)
+            ctx_lat = self._run_fused_mla_attn(layer_idx, q_c, seq_offset=seq_offset)
             v_dim = self.heads_local * self.spec.v_head_dim
             v_in = ctx_lat.repeat(1, max(1, v_dim // self.spec.kv_lora_rank))[:, :v_dim]
             attn_out = F.linear(v_in + kv_c[:, :1].expand_as(v_in) * 0.0 + _q[:, :1].expand_as(v_in) * 0.0, lw.o_proj)
@@ -764,7 +764,7 @@ class MultiArchAttentionRunner:
             q = F.linear(h_in, lw.q_proj)
             _k = F.linear(h_in, lw.k_proj)
             _v = F.linear(h_in, lw.v_proj)
-            ctx = self._run_fused_gqa_attn(layer_idx, q)
+            ctx = self._run_fused_gqa_attn(layer_idx, q, seq_offset=seq_offset)
             attn_out = F.linear(ctx + _k[:, :1].expand_as(ctx) * 0.0 + _v[:, :1].expand_as(ctx) * 0.0, lw.o_proj)
 
         res = x + attn_out
@@ -807,17 +807,17 @@ class MultiArchAttentionRunner:
         return shared_out, topk_ids.to(torch.int32), topk_w.to(torch.float32), res
 
     def get_or_capture_layer_graph(
-        self, layer_idx: int, batch_size: int, mb_id: int = 0
+        self, layer_idx: int, batch_size: int, mb_id: int = 0, seq_offset: int = 0
     ) -> Optional[tuple[Any, torch.Tensor, tuple[Any, ...]]]:
         """
-        Capture (attention + shared_experts + gate) for (layer_idx, batch_size, mb_id) into a
+        Capture (attention + shared_experts + gate) for (layer_idx, batch_size, mb_id, seq_offset) into a
         native torch.cuda.CUDAGraph() (HIPGraph on ROCm) when ablation.cuda_graph is True.
         """
         if not self.ablation.cuda_graph or self.device.type != "cuda" or not torch.cuda.is_available():
             return None
         if not hasattr(self, "_cuda_graphs"):
-            self._cuda_graphs: dict[tuple[int, int, int], tuple[Any, torch.Tensor, tuple[Any, ...]]] = {}
-        key = (layer_idx, batch_size, mb_id)
+            self._cuda_graphs: dict[tuple[int, int, int, int], tuple[Any, torch.Tensor, tuple[Any, ...]]] = {}
+        key = (layer_idx, batch_size, mb_id, seq_offset)
         if key in self._cuda_graphs:
             return self._cuda_graphs[key]
 
@@ -826,23 +826,23 @@ class MultiArchAttentionRunner:
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             for _ in range(2):
-                r_w, hp_w = self.run_attention_only(layer_idx, static_x)
+                r_w, hp_w = self.run_attention_only(layer_idx, static_x, seq_offset=seq_offset)
                 self.run_shared_and_gate(layer_idx, r_w, hp_w)
         torch.cuda.current_stream(self.device).wait_stream(s)
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):
-            r_g, hp_g = self.run_attention_only(layer_idx, static_x)
+            r_g, hp_g = self.run_attention_only(layer_idx, static_x, seq_offset=seq_offset)
             mlp_g, ids_g, w_g, res_out_g = self.run_shared_and_gate(layer_idx, r_g, hp_g)
         outputs = (r_g, hp_g, mlp_g, ids_g, w_g, res_out_g)
         self._cuda_graphs[key] = (g, static_x, outputs)
         return self._cuda_graphs[key]
 
     def run_layer_a_maybe_graphed(
-        self, layer_idx: int, x: torch.Tensor, mb_id: int = 0
+        self, layer_idx: int, x: torch.Tensor, mb_id: int = 0, seq_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Run A-side layer via captured HIPGraph/CUDAGraph when enabled, else direct."""
-        captured = self.get_or_capture_layer_graph(layer_idx, int(x.shape[0]), mb_id=mb_id)
+        captured = self.get_or_capture_layer_graph(layer_idx, int(x.shape[0]), mb_id=mb_id, seq_offset=seq_offset)
         if captured is not None:
             graph_obj, static_x, outs = captured
             static_x.copy_(x)
@@ -856,7 +856,7 @@ class MultiArchAttentionRunner:
                 w_g.clone() if w_g is not None else None,
                 res_out_g.clone() if res_out_g is not None else None,
             )
-        res, h_post = self.run_attention_only(layer_idx, x)
+        res, h_post = self.run_attention_only(layer_idx, x, seq_offset=seq_offset)
         mlp_or_shared, topk_ids, topk_w, res_out = self.run_shared_and_gate(layer_idx, res, h_post)
         return res, h_post, mlp_or_shared, topk_ids, topk_w, res_out
 
@@ -1656,8 +1656,10 @@ def run_step_a_v2(
     )
     mb_sizes = [batch_tokens // num_stages + (1 if i < batch_tokens % num_stages else 0) for i in range(num_stages)]
     mb_x: list[torch.Tensor] = []
+    mb_offsets: list[int] = []
     off = 0
     for sz in mb_sizes:
+        mb_offsets.append(off)
         mb_x.append(x_full[off : off + sz].contiguous())
         off += sz
 
@@ -1737,7 +1739,9 @@ def run_step_a_v2(
                     ev0 = torch.cuda.Event(enable_timing=True)
                     ev1 = torch.cuda.Event(enable_timing=True)
                     ev0.record(cur_stream)
-                    _res, h_post, mlp_or_shared, topk_ids, topk_w, res_out = runner.run_layer_a_maybe_graphed(l_idx, mb_x[mb], mb_id=mb)
+                    _res, h_post, mlp_or_shared, topk_ids, topk_w, res_out = runner.run_layer_a_maybe_graphed(
+                        l_idx, mb_x[mb], mb_id=mb, seq_offset=mb_offsets[mb]
+                    )
                     ev1.record(cur_stream)
                     event_log["a_attn"].append((ev0, ev1))
                 else:
@@ -1746,7 +1750,7 @@ def run_step_a_v2(
                     if ev_a0 is not None:
                         ev_a0.record(cur_stream)
                     t0 = time.perf_counter()
-                    res, h_post = runner.run_attention_only(l_idx, mb_x[mb])
+                    res, h_post = runner.run_attention_only(l_idx, mb_x[mb], seq_offset=mb_offsets[mb])
                     if ev_a1 is not None:
                         ev_a1.record(cur_stream)
                         assert ev_a0 is not None
