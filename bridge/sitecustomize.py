@@ -19,11 +19,13 @@ from pathlib import Path
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 _DEFAULT_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
+_FALLBACK_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
+_DEFAULT_KERNELS_DIR = str(Path(__file__).resolve().parent.parent / "kernels")
 
 
 def _ensure_paths() -> None:
     xmesh_dir = os.environ.get("XMESH_DIR", _DEFAULT_XMESH_DIR)
-    for p in (_THIS_DIR, xmesh_dir):
+    for p in (_THIS_DIR, xmesh_dir, _FALLBACK_XMESH_DIR, _DEFAULT_KERNELS_DIR):
         if p and os.path.isdir(p) and p not in sys.path:
             sys.path.insert(0, p)
 
@@ -67,6 +69,13 @@ def install_xmesh_afd_plugin() -> bool:
     afd_val.ATTENTION_ROUTING_MODEL_ARCHITECTURES = _append_unique(
         afd_val.ATTENTION_ROUTING_MODEL_ARCHITECTURES,
         "GlmMoeDsaForCausalLM",
+        "DeepseekV3ForCausalLM",
+        "Qwen3MoeForCausalLM",
+        "Llama4ForConditionalGeneration",
+        "MixtralForCausalLM",
+        "KimiK3ForCausalLM",
+        "MiniMaxM2ForCausalLM",
+        "JambaForCausalLM",
     )
 
     # 2. Register in AFDConnectorFactory (compatible with both v0.32 2-tuple & v0.34 3-tuple)
@@ -78,10 +87,19 @@ def install_xmesh_afd_plugin() -> bool:
     if "attention_moe_device" in reg_sig.parameters:
         reg_kwargs["attention_moe_device"] = "cuda"
 
+    use_v2 = os.environ.get("XMESH_AFD_V2", "1") == "1"
+    conn_mod = "xmesh_afd_connector_v2" if use_v2 else "xmesh_afd_connector"
+    conn_cls = "XMeshAFDConnectorV2" if use_v2 else "XMeshAFDConnector"
     afd_factory.AFDConnectorFactory.register_connector(
         connector_name,
-        "xmesh_afd_connector",
-        "XMeshAFDConnector",
+        conn_mod,
+        conn_cls,
+        **reg_kwargs,
+    )
+    afd_factory.AFDConnectorFactory.register_connector(
+        "XMeshAFDConnectorV2",
+        "xmesh_afd_connector_v2",
+        "XMeshAFDConnectorV2",
         **reg_kwargs,
     )
 
