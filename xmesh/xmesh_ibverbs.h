@@ -390,6 +390,20 @@ int xmesh_poll_ready_host(
     uint32_t* out_peer_tokens,
     int32_t* out_error_code);
 
+int xmesh_wait_ready_host(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    int32_t timeout_ms,
+    int32_t spin_us,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code);
+
 /*
  * Retrieve runtime statistics and last error message.
  */

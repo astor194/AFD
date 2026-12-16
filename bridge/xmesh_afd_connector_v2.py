@@ -1049,9 +1049,9 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     peer_metas.append(None)
                     continue
                 slot_u8 = send_ring[stage_idx, f, : cnt * stride_b].view(cnt, stride_b)
-                act_u8 = slot_u8[:, :act_b].contiguous()
+                act_u8 = slot_u8[:, :act_b].clone()
                 act_t = act_u8 if use_fp8_wire else act_u8.view(torch.bfloat16).view(cnt, self.hidden_size)
-                meta_t = slot_u8[:, act_b:].contiguous().view(torch.int32).view(cnt, self.meta_ints_per_token)
+                meta_t = slot_u8[:, act_b:].clone().view(torch.int32).view(cnt, self.meta_ints_per_token)
                 peer_acts.append(act_t)
                 peer_metas.append(meta_t)
                 self._wire_bytes_sent += cnt * stride_b
@@ -1518,9 +1518,9 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 else:
                     slot_u8 = send_ring[state.stage_idx, a, : cnt * act_b]
                     wire_t = (
-                        slot_u8.view(cnt, act_b).contiguous()
+                        slot_u8.view(cnt, act_b).clone()
                         if use_fp8_wire
-                        else slot_u8.view(torch.bfloat16).view(cnt, self.hidden_size).contiguous()
+                        else slot_u8.view(torch.bfloat16).view(cnt, self.hidden_size).clone()
                     )
                     per_peer.append(wire_t)
                     self._wire_bytes_sent += cnt * act_b

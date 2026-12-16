@@ -1982,6 +1982,65 @@ int xmesh_poll_ready_host(
     return XMESH_OK;
 }
 
+int xmesh_wait_ready_host(
+    const xmesh_recv_ready_slot_t* recv_flags,
+    int32_t max_microbatches,
+    int32_t op_type,
+    int32_t mb_id,
+    uint32_t min_seq,
+    int32_t num_peers,
+    int32_t timeout_ms,
+    int32_t spin_us,
+    uint32_t* out_ready_seq,
+    uint32_t* out_matched_layer_id,
+    uint32_t* out_peer_tokens,
+    int32_t* out_error_code) {
+    if (!recv_flags || max_microbatches <= 0 || max_microbatches > XMESH_MAX_MB ||
+        (op_type != XMESH_OP_DISPATCH && op_type != XMESH_OP_COMBINE) ||
+        mb_id < 0 || mb_id >= max_microbatches ||
+        num_peers < 0 || num_peers > XMESH_MAX_DOORBELL_PEERS) {
+        return XMESH_ERR_INVAL;
+    }
+
+    const xmesh_recv_ready_slot_t& rf = recv_flags[op_type * max_microbatches + mb_id];
+    uint64_t start_ns = monotonic_ns();
+    uint64_t spin_ns = (spin_us > 0) ? ((uint64_t)spin_us * 1000ULL) : 2000000ULL;
+    uint64_t deadline_ns = (timeout_ms >= 0) ? (start_ns + (uint64_t)timeout_ms * 1000000ULL) : UINT64_MAX;
+    uint32_t iter = 0;
+
+    while (true) {
+        uint32_t cur = __atomic_load_n(&rf.ready_seq, __ATOMIC_ACQUIRE);
+        int32_t err = __atomic_load_n(&rf.error_code, __ATOMIC_ACQUIRE);
+        if (cur >= min_seq || err != 0) {
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (out_ready_seq) *out_ready_seq = cur;
+            if (out_matched_layer_id) *out_matched_layer_id = rf.matched_layer_id;
+            if (out_error_code) *out_error_code = err;
+            if (out_peer_tokens) {
+                for (int32_t p = 0; p < num_peers; ++p) {
+                    out_peer_tokens[p] = rf.peer_tokens[p];
+                }
+            }
+            return XMESH_OK;
+        }
+
+        if ((iter & 255u) == 0u) {
+            uint64_t now = monotonic_ns();
+            if (now >= deadline_ns) {
+                return XMESH_ERR_TIMEOUT;
+            }
+            if ((now - start_ns) < spin_ns) {
+                XMESH_CPU_PAUSE();
+            } else {
+                usleep(20);
+            }
+        } else {
+            XMESH_CPU_PAUSE();
+        }
+        iter++;
+    }
+}
+
 void xmesh_get_stats(const xmesh_ctx_t* ctx, xmesh_stats_t* out_stats) {
     if (ctx && out_stats) {
         *out_stats = ctx->stats;

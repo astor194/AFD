@@ -390,7 +390,9 @@ class MultiArchAttentionRunner:
         return "static_pytorch_zero_copy"
 
     def _init_arch_weights(self, seed: int) -> None:
-        g = torch.Generator(device="cpu").manual_seed(seed)
+        dev_type = self.device.type if isinstance(self.device, torch.device) else str(self.device)
+        use_cuda_gen = dev_type == "cuda" and torch.cuda.is_available()
+        g = torch.Generator(device=self.device if use_cuda_gen else "cpu").manual_seed(seed)
         h = self.spec.hidden_size
         hl = self.heads_local
         kvl = self.kv_heads_local
@@ -399,8 +401,7 @@ class MultiArchAttentionRunner:
         def rand_w(shape: tuple[int, ...], dtype: Any = None) -> torch.Tensor:
             if dtype is None:
                 dtype = torch.bfloat16
-            t = torch.randn(shape, generator=g, dtype=torch.float32) * 0.02
-            return t.to(device=self.device, dtype=dtype)
+            return torch.empty(shape, dtype=dtype, device=self.device).normal_(0.0, 0.02, generator=g)
 
         for l_idx in range(self.num_layers):
             is_moe = l_idx in moe_set
@@ -841,21 +842,14 @@ class MultiArchAttentionRunner:
     def run_layer_a_maybe_graphed(
         self, layer_idx: int, x: torch.Tensor, mb_id: int = 0, seq_offset: int = 0
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """Run A-side layer via captured HIPGraph/CUDAGraph when enabled, else direct."""
+        """Run A-side layer via captured HIPGraph/CUDAGraph when enabled, else direct (zero-clone outputs)."""
         captured = self.get_or_capture_layer_graph(layer_idx, int(x.shape[0]), mb_id=mb_id, seq_offset=seq_offset)
         if captured is not None:
             graph_obj, static_x, outs = captured
             static_x.copy_(x)
             graph_obj.replay()
             r_g, hp_g, mlp_g, ids_g, w_g, res_out_g = outs
-            return (
-                r_g.clone(),
-                hp_g.clone(),
-                mlp_g.clone(),
-                ids_g.clone() if ids_g is not None else None,
-                w_g.clone() if w_g is not None else None,
-                res_out_g.clone() if res_out_g is not None else None,
-            )
+            return r_g, hp_g, mlp_g, ids_g, w_g, res_out_g
         res, h_post = self.run_attention_only(layer_idx, x, seq_offset=seq_offset)
         mlp_or_shared, topk_ids, topk_w, res_out = self.run_shared_and_gate(layer_idx, res, h_post)
         return res, h_post, mlp_or_shared, topk_ids, topk_w, res_out
@@ -928,24 +922,34 @@ class MultiArchFFNRunner:
             self._gpu_g2l_slot = g2l
 
     def _init_arch_expert_weights(self, seed: int) -> None:
-        g = torch.Generator(device="cpu").manual_seed(seed + self.ep_rank)
+        dev_type = self.device.type if isinstance(self.device, torch.device) else str(self.device)
+        use_cuda_gen = dev_type == "cuda" and torch.cuda.is_available()
+        g = torch.Generator(device=self.device if use_cuda_gen else "cpu").manual_seed(seed + self.ep_rank)
         el = self.num_local_experts
         h = self.spec.hidden_size
         i = self.spec.moe_intermediate_size
         nvfp4_bytes_per_layer = el * (3 * i * h // 2 + 3 * (i * h // 16))
+        total_hbm = (
+            torch.cuda.mem_get_info(self.device)[1]
+            if use_cuda_gen
+            else 179 * (1024 ** 3)
+        )
+        est_bf16_bytes = len(self.moe_layers) * el * (3 * i * h) * 2
+        use_fp8_store = est_bf16_bytes > int(0.68 * total_hbm) and hasattr(torch, "float8_e4m3fn")
         for l_idx in self.moe_layers:
-            w13 = (torch.randn((el, 2 * i, h), generator=g, dtype=torch.float32) * 0.02).to(
-                device=self.device, dtype=torch.bfloat16
-            )
-            w2 = (torch.randn((el, h, i), generator=g, dtype=torch.float32) * 0.02).to(
-                device=self.device, dtype=torch.bfloat16
-            )
+            w13 = torch.empty((el, 2 * i, h), dtype=torch.bfloat16, device=self.device).normal_(0.0, 0.02, generator=g)
+            w2 = torch.empty((el, h, i), dtype=torch.bfloat16, device=self.device).normal_(0.0, 0.02, generator=g)
+            if use_fp8_store:
+                w13 = w13.to(torch.float8_e4m3fn)
+                w2 = w2.to(torch.float8_e4m3fn)
             self.layer_weights[l_idx] = r3_bench.FFNLayerExpertWeights(
                 layer_idx=l_idx,
                 w13_bf16=w13,
                 w2_bf16=w2,
                 nvfp4_bytes=nvfp4_bytes_per_layer,
             )
+        if use_fp8_store:
+            self.kernel_backend = "arch_fp8"
         self._build_mem_report()
 
     def _load_real_glm53_nvfp4(self, model_dir: str) -> None:
@@ -994,6 +998,49 @@ class MultiArchFFNRunner:
             self._f_send_ring = torch.zeros((max_mb, num_a, slot_bytes), dtype=torch.uint8, device=self.device)
         assert self._f_recv_ring is not None and self._f_send_ring is not None
         return self._f_recv_ring, self._f_send_ring
+
+    def _ensure_f_unpack_buffers(self, mb_id: int, num_a: int, total_u: int, m_max: int) -> dict[str, Any]:
+        cache = getattr(self, "_f_unpack_bufs", None)
+        if cache is None:
+            cache = {}
+            setattr(self, "_f_unpack_bufs", cache)
+        bufs = cache.get(mb_id)
+        u_req = max(1, total_u)
+        m_req = max(1, m_max)
+        h = self.spec.hidden_size
+        k = self.spec.top_k
+        e_loc = self.num_local_experts
+        if (
+            bufs is None
+            or bufs["u_cap"] < u_req
+            or bufs["m_cap"] < m_req
+            or bufs["num_a"] != num_a
+        ):
+            u_cap = max(u_req, bufs["u_cap"] if bufs is not None else 0)
+            m_cap = max(m_req, bufs["m_cap"] if bufs is not None else 0)
+            bufs = {
+                "u_cap": u_cap,
+                "m_cap": m_cap,
+                "num_a": num_a,
+                "pt_t": torch.empty((num_a,), dtype=torch.int32, device=self.device),
+                "out_x_padded": torch.empty((m_cap, h), dtype=torch.bfloat16, device=self.device),
+                "out_row_weights": torch.empty((m_cap,), dtype=torch.float32, device=self.device),
+                "out_row_expert_slot": torch.empty((m_cap,), dtype=torch.int32, device=self.device),
+                "out_row_token_map": torch.empty((m_cap,), dtype=torch.int32, device=self.device),
+                "out_recv_count_psum": torch.empty((e_loc,), dtype=torch.int32, device=self.device),
+                "out_peer_offsets": torch.empty((num_a,), dtype=torch.int32, device=self.device),
+                "out_num_unique": torch.empty((1,), dtype=torch.int32, device=self.device),
+                "scratch_unique_x": torch.empty((u_cap, h), dtype=torch.bfloat16, device=self.device),
+                "scratch_unique_e": torch.empty((u_cap, k), dtype=torch.int32, device=self.device),
+                "scratch_unique_w": torch.empty((u_cap, k), dtype=torch.float32, device=self.device),
+                "scratch_expert_counts": torch.empty((e_loc,), dtype=torch.int32, device=self.device),
+                "scratch_expert_offsets": torch.empty((e_loc,), dtype=torch.int32, device=self.device),
+                "scratch_expert_cursors": torch.empty((e_loc,), dtype=torch.int32, device=self.device),
+                "out_peer_nbytes": torch.empty((num_a,), dtype=torch.int64, device=self.device),
+                "out_reduced_unique": torch.empty((u_cap, h), dtype=torch.float32, device=self.device),
+            }
+            cache[mb_id] = bufs
+        return bufs
 
     def run_layer_experts_timed(
         self,
@@ -1056,8 +1103,11 @@ class MultiArchFFNRunner:
                         recv_ring[0, mb_id, a, : row_u8.numel()].copy_(row_u8)
 
             assert self._gpu_g2l_slot is not None
-            pt_t = torch.tensor(toks, dtype=torch.int32, device=self.device)
             m_max = max(1, total_u * self.spec.top_k)
+            u_max = max(1, total_u)
+            ubufs = self._ensure_f_unpack_buffers(mb_id, num_a, u_max, m_max)
+            pt_t = ubufs["pt_t"]
+            pt_t.copy_(torch.tensor(toks, dtype=torch.int32, device=pt_t.device))
             unpacked = _xgk.xmesh_f_unpack_permute(
                 recv_ring,
                 pt_t,
@@ -1069,7 +1119,20 @@ class MultiArchFFNRunner:
                 num_local_experts=self.num_local_experts,
                 max_expanded_rows=m_max,
                 wire_dtype=wire_id,
-                max_unique_tokens=max(1, total_u),
+                max_unique_tokens=u_max,
+                out_x_padded=ubufs["out_x_padded"][:m_max],
+                out_row_weights=ubufs["out_row_weights"][:m_max],
+                out_row_expert_slot=ubufs["out_row_expert_slot"][:m_max],
+                out_row_token_map=ubufs["out_row_token_map"][:m_max],
+                out_recv_count_psum=ubufs["out_recv_count_psum"],
+                out_peer_offsets=ubufs["out_peer_offsets"],
+                out_num_unique=ubufs["out_num_unique"],
+                scratch_unique_x=ubufs["scratch_unique_x"][:u_max],
+                scratch_unique_e=ubufs["scratch_unique_e"][:u_max],
+                scratch_unique_w=ubufs["scratch_unique_w"][:u_max],
+                scratch_expert_counts=ubufs["scratch_expert_counts"],
+                scratch_expert_offsets=ubufs["scratch_expert_offsets"],
+                scratch_expert_cursors=ubufs["scratch_expert_cursors"],
             )
             if ev_u1 is not None:
                 ev_u1.record(torch.cuda.current_stream(self.device))
@@ -1085,67 +1148,96 @@ class MultiArchFFNRunner:
             row_tmap = unpacked["row_token_map"]
             psum = unpacked["recv_count_psum"]
             peer_offs = unpacked["peer_offsets"]
-            out_rows = torch.zeros_like(x_rows)
+            active_rows = int(psum[-1].item()) if psum.numel() > 0 else int(x_rows.shape[0])
+            out_buf = getattr(self, "_f_out_rows_buf", None)
+            if out_buf is None or out_buf.shape[0] < int(x_rows.shape[0]) or out_buf.shape[1] != int(x_rows.shape[1]):
+                out_buf = torch.zeros_like(x_rows)
+                setattr(self, "_f_out_rows_buf", out_buf)
+            out_rows = out_buf[: int(x_rows.shape[0])]
 
-            if lw.cutlass_w13 is not None and self.kernel_backend == "vllm_cutlass_nvfp4":
-                num_rows = int(x_rows.shape[0])
-                if self._cutlass_ws13 is None or self._cutlass_ws13.shape[0] < num_rows:
-                    self._cutlass_ws13 = torch.empty((num_rows, max(2 * inter, h)), dtype=torch.bfloat16, device=self.device)
-                    self._cutlass_ws2 = torch.empty((num_rows, inter), dtype=torch.bfloat16, device=self.device)
-                safe_cutlass_ids = torch.where(
-                    row_slots >= 0, row_slots, torch.full_like(row_slots, self.num_local_experts)
-                )
-                run_cutlass_moe_fp4(
-                    output=out_rows,
-                    a=x_rows,
-                    a1_gscale=lw.cutlass_a1_gscale,
-                    w1_fp4=lw.cutlass_w13,
-                    w1_blockscale=lw.cutlass_w13_scale,
-                    w1_alphas=lw.cutlass_g1_alphas,
-                    a2_gscale=lw.cutlass_a2_gscale,
-                    w2_fp4=lw.cutlass_w2,
-                    w2_blockscale=lw.cutlass_w2_scale,
-                    w2_alphas=lw.cutlass_g2_alphas,
-                    topk_weights=row_w.float().view(num_rows, 1),
-                    topk_ids=safe_cutlass_ids.to(torch.int32).view(num_rows, 1),
-                    activation=MoEActivation.SILU,
-                    workspace13=self._cutlass_ws13[:num_rows],
-                    workspace2=self._cutlass_ws2[:num_rows],
-                    m=num_rows,
-                    n=inter,
-                    k=h,
-                    e=self.num_local_experts,
-                    device=self.device,
-                    apply_router_weight_on_input=False,
-                    expert_map=self._cutlass_expert_map,
-                    activation_config=None,
-                )
-            elif lw.w13_bf16 is not None and lw.w2_bf16 is not None:
-                static_grouped_swiglu_moe(
-                    x_rows, row_slots, row_w, psum, lw.w13_bf16, lw.w2_bf16, out_rows=out_rows
+            if active_rows > 0:
+                out_act = out_rows[:active_rows]
+                out_act.zero_()
+                x_act = x_rows[:active_rows]
+                slots_act = row_slots[:active_rows]
+                w_act = row_w[:active_rows]
+                tmap_act = row_tmap[:active_rows]
+
+                if lw.cutlass_w13 is not None and self.kernel_backend == "vllm_cutlass_nvfp4":
+                    if self._cutlass_ws13 is None or self._cutlass_ws13.shape[0] < active_rows:
+                        self._cutlass_ws13 = torch.empty((active_rows, max(2 * inter, h)), dtype=torch.bfloat16, device=self.device)
+                        self._cutlass_ws2 = torch.empty((active_rows, inter), dtype=torch.bfloat16, device=self.device)
+                    safe_cutlass_ids = torch.where(
+                        slots_act >= 0, slots_act, torch.full_like(slots_act, self.num_local_experts)
+                    )
+                    run_cutlass_moe_fp4(
+                        output=out_act,
+                        a=x_act,
+                        a1_gscale=lw.cutlass_a1_gscale,
+                        w1_fp4=lw.cutlass_w13,
+                        w1_blockscale=lw.cutlass_w13_scale,
+                        w1_alphas=lw.cutlass_g1_alphas,
+                        a2_gscale=lw.cutlass_a2_gscale,
+                        w2_fp4=lw.cutlass_w2,
+                        w2_blockscale=lw.cutlass_w2_scale,
+                        w2_alphas=lw.cutlass_g2_alphas,
+                        topk_weights=w_act.float().view(active_rows, 1),
+                        topk_ids=safe_cutlass_ids.to(torch.int32).view(active_rows, 1),
+                        activation=MoEActivation.SILU,
+                        workspace13=self._cutlass_ws13[:active_rows],
+                        workspace2=self._cutlass_ws2[:active_rows],
+                        m=active_rows,
+                        n=inter,
+                        k=h,
+                        e=self.num_local_experts,
+                        device=self.device,
+                        apply_router_weight_on_input=False,
+                        expert_map=self._cutlass_expert_map,
+                        activation_config=None,
+                    )
+                elif lw.w13_bf16 is not None and lw.w2_bf16 is not None:
+                    static_grouped_swiglu_moe(
+                        x_act, slots_act, w_act, psum, lw.w13_bf16, lw.w2_bf16, out_rows=out_act
+                    )
+                else:
+                    assert lw.gate_proj_nvfp4 is not None and lw.up_proj_nvfp4 is not None and lw.down_proj_nvfp4 is not None
+                    w13_bf = torch.stack(
+                        [torch.cat([g.to_bf16(), u.to_bf16()], dim=0) for g, u in zip(lw.gate_proj_nvfp4, lw.up_proj_nvfp4)],
+                        dim=0,
+                    )
+                    w2_bf = torch.stack([d.to_bf16() for d in lw.down_proj_nvfp4], dim=0)
+                    static_grouped_swiglu_moe(
+                        x_act, slots_act, w_act, psum, w13_bf, w2_bf, out_rows=out_act
+                    )
+
+                _pt_out, _pnb_out = _xgk.xmesh_f_pack_combine(
+                    out_act,
+                    tmap_act,
+                    slots_act,
+                    pt_t,
+                    peer_offs,
+                    send_ring,
+                    mb_id=mb_id,
+                    max_unique_tokens=u_max,
+                    wire_dtype=wire_id,
+                    out_peer_nbytes=ubufs["out_peer_nbytes"],
+                    out_reduced_unique=ubufs["out_reduced_unique"][:u_max],
                 )
             else:
-                assert lw.gate_proj_nvfp4 is not None and lw.up_proj_nvfp4 is not None and lw.down_proj_nvfp4 is not None
-                w13_bf = torch.stack(
-                    [torch.cat([g.to_bf16(), u.to_bf16()], dim=0) for g, u in zip(lw.gate_proj_nvfp4, lw.up_proj_nvfp4)],
-                    dim=0,
+                out_rows.zero_()
+                _pt_out, _pnb_out = _xgk.xmesh_f_pack_combine(
+                    out_rows,
+                    row_tmap,
+                    row_slots,
+                    pt_t,
+                    peer_offs,
+                    send_ring,
+                    mb_id=mb_id,
+                    max_unique_tokens=u_max,
+                    wire_dtype=wire_id,
+                    out_peer_nbytes=ubufs["out_peer_nbytes"],
+                    out_reduced_unique=ubufs["out_reduced_unique"][:u_max],
                 )
-                w2_bf = torch.stack([d.to_bf16() for d in lw.down_proj_nvfp4], dim=0)
-                static_grouped_swiglu_moe(
-                    x_rows, row_slots, row_w, psum, w13_bf, w2_bf, out_rows=out_rows
-                )
-
-            _pt_out, _pnb_out = _xgk.xmesh_f_pack_combine(
-                out_rows,
-                row_tmap,
-                row_slots,
-                pt_t,
-                peer_offs,
-                send_ring,
-                mb_id=mb_id,
-                max_unique_tokens=max(1, total_u),
-                wire_dtype=wire_id,
-            )
             self._last_combine_nbytes = _pnb_out
             comb_act_b = _xgk.get_wire_act_bytes_per_token(wire_id, h)
             per_peer: list[Optional[torch.Tensor]] = []
@@ -1159,9 +1251,9 @@ class MultiArchFFNRunner:
                     else:
                         slot_u8 = send_ring[mb_id, a, : c * comb_act_b]
                         per_peer.append(
-                            slot_u8.view(c, comb_act_b).contiguous()
+                            slot_u8.view(c, comb_act_b).clone()
                             if fp8_wire
-                            else slot_u8.view(torch.bfloat16).view(c, h).contiguous()
+                            else slot_u8.view(torch.bfloat16).view(c, h).clone()
                         )
 
             if ev_m1 is not None:
@@ -1253,9 +1345,9 @@ class MultiArchFFNRunner:
                 end = prev + int(cnt)
                 xe = x_rows[prev:end]
                 if lw.w13_bf16 is not None and lw.w2_bf16 is not None:
-                    gu = F.linear(xe, lw.w13_bf16[slot_i])
+                    gu = F.linear(xe, lw.w13_bf16[slot_i].to(xe.dtype))
                     act = F.silu(gu[:, :inter]) * gu[:, inter:]
-                    ye = F.linear(act, lw.w2_bf16[slot_i])
+                    ye = F.linear(act, lw.w2_bf16[slot_i].to(act.dtype))
                 else:
                     assert lw.gate_proj_nvfp4 is not None and lw.up_proj_nvfp4 is not None and lw.down_proj_nvfp4 is not None
                     wg = lw.gate_proj_nvfp4[slot_i].to_bf16()
@@ -1266,8 +1358,9 @@ class MultiArchFFNRunner:
                 out_rows[prev:end] = ye * sorted_w[prev:end].to(ye.dtype).unsqueeze(-1)
                 prev = end
 
-        reduced = torch.zeros((total_u, h), dtype=torch.bfloat16, device=self.device)
-        reduced.index_add_(0, sorted_tok, out_rows)
+        reduced_f32 = torch.zeros((total_u, h), dtype=torch.float32, device=self.device)
+        reduced_f32.index_add_(0, sorted_tok, out_rows.to(torch.float32))
+        reduced = reduced_f32.to(torch.bfloat16)
         per_peer = []
         off = 0
         for a in range(num_a):
@@ -1459,9 +1552,15 @@ def _pack_dispatch_v2(
             )
             return ("static", pt, t2p)
 
-        send_ring, _recv_ring, is_gpudirect = _get_a_ib_rings(
-            comm, runner, num_f, h, meta_ints, int(h_post.shape[0]), max(2, mb_id + 1)
-        )
+        if proxy_active:
+            send_ring, _recv_ring, is_gpudirect = _get_a_ib_rings(
+                comm, runner, num_f, h, meta_ints, int(h_post.shape[0]), max(2, mb_id + 1)
+            )
+        else:
+            send_ring, _recv_ring = _ensure_a_rings(
+                runner, num_f, h, meta_ints, int(h_post.shape[0]), max(2, mb_id + 1)
+            )
+            is_gpudirect = False
         pt, pnb, t2p = _xgk.xmesh_a_pack_dispatch(
             h_post,
             topk_ids.to(torch.int32),
@@ -1502,9 +1601,9 @@ def _pack_dispatch_v2(
                 peer_metas.append(None)
             else:
                 slot_u8 = send_ring[mb_id, f, : cnt * stride_b].view(cnt, stride_b)
-                act_u8 = slot_u8[:, :act_b].contiguous()
+                act_u8 = slot_u8[:, :act_b].clone()
                 act_t = act_u8 if fp8_wire else act_u8.view(torch.bfloat16).view(cnt, h)
-                meta_t = slot_u8[:, act_b:].contiguous().view(torch.int32).view(cnt, meta_ints)
+                meta_t = slot_u8[:, act_b:].clone().view(torch.int32).view(cnt, meta_ints)
                 peer_acts.append(act_t)
                 peer_metas.append(meta_t)
         comm.dispatch_async(
@@ -1630,6 +1729,7 @@ def _combine_wait_and_scatter_v2(
         _mode, peer_indices = dispatch_handle
         num_blocks = (hidden_size + 127) // 128
         row_bytes = hidden_size + num_blocks * 4
+        out_f32 = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=device)
         for f, act_f in enumerate(acts):
             if act_f is not None and toks[f] > 0:
                 if fp8_wire:
@@ -1637,7 +1737,8 @@ def _combine_wait_and_scatter_v2(
                     deq_f = unpack_fp8_blk128_wire(raw_u8, hidden_size, out_dtype=torch.bfloat16)
                 else:
                     deq_f = act_f.to(device=device, dtype=torch.bfloat16)
-                out.index_add_(0, peer_indices[f].long(), deq_f)
+                out_f32.index_add_(0, peer_indices[f].long(), deq_f.to(torch.float32))
+        out.copy_(out_f32.to(torch.bfloat16))
 
     if ev_s1 is not None:
         ev_s1.record(torch.cuda.current_stream(device))
@@ -1658,6 +1759,8 @@ def run_step_a_v2(
     ablation: AblationFlags,
     seed: int = 1234,
     proxy_handle: Optional[GraphProxyHandle] = None,
+    record_routing: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = None,
+    fixed_routing: Optional[dict[int, tuple[torch.Tensor, torch.Tensor]]] = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """
     Run 1 full Decode step on A-side with granular sub-phase timers.
@@ -1668,17 +1771,26 @@ def run_step_a_v2(
     num_layers = runner.num_layers
     moe_set = set(spec.moe_layer_indices)
 
-    g = torch.Generator(device="cpu").manual_seed(seed)
-    x_full = (torch.randn((batch_tokens, spec.hidden_size), generator=g) * 0.1).to(
-        device=runner.device, dtype=torch.bfloat16
-    )
+    x_cache = getattr(runner, "_x_input_cache", None)
+    if x_cache is None:
+        x_cache = {}
+        setattr(runner, "_x_input_cache", x_cache)
+    cache_key = (int(batch_tokens), int(seed))
+    x_cached = x_cache.get(cache_key)
+    if x_cached is None:
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        x_cached = (torch.randn((batch_tokens, spec.hidden_size), generator=g) * 0.1).to(
+            device=runner.device, dtype=torch.bfloat16
+        )
+        x_cache[cache_key] = x_cached
+    x_full = x_cached
     mb_sizes = [batch_tokens // num_stages + (1 if i < batch_tokens % num_stages else 0) for i in range(num_stages)]
     mb_x: list[torch.Tensor] = []
     mb_offsets: list[int] = []
     off = 0
     for sz in mb_sizes:
         mb_offsets.append(off)
-        mb_x.append(x_full[off : off + sz].contiguous())
+        mb_x.append(x_full[off : off + sz].clone())
         off += sz
 
     def _sp_slice(t: torch.Tensor) -> tuple[torch.Tensor, int, int]:
@@ -1791,6 +1903,19 @@ def run_step_a_v2(
                     mb_x[mb] = mlp_or_shared
                 else:
                     assert topk_ids is not None and topk_w is not None and res_out is not None
+                    m_off = mb_offsets[mb]
+                    m_end = m_off + mb_sizes[mb]
+                    if record_routing is not None:
+                        if l_idx not in record_routing:
+                            record_routing[l_idx] = (
+                                torch.empty((batch_tokens, topk_ids.shape[1]), dtype=topk_ids.dtype, device=topk_ids.device),
+                                torch.empty((batch_tokens, topk_w.shape[1]), dtype=topk_w.dtype, device=topk_w.device),
+                            )
+                        record_routing[l_idx][0][m_off:m_end].copy_(topk_ids.detach())
+                        record_routing[l_idx][1][m_off:m_end].copy_(topk_w.detach())
+                    elif fixed_routing is not None and l_idx in fixed_routing:
+                        topk_ids = fixed_routing[l_idx][0][m_off:m_end]
+                        topk_w = fixed_routing[l_idx][1][m_off:m_end]
                     ev_p0 = torch.cuda.Event(enable_timing=True) if use_gpu else None
                     ev_p1 = torch.cuda.Event(enable_timing=True) if use_gpu else None
                     if ev_p0 is not None:
@@ -2257,6 +2382,8 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
             comm.barrier("gate0_start")
             g0_batch = max(8, args.attn_tp * 2)
             orig_wire_dtype = comm.cfg.wire_dtype
+            g0_ref_routing: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            g0_free_act: Optional[torch.Tensor] = None
             if args.ref_gate0 and Path(args.ref_gate0).exists():
                 comm.cfg.wire_dtype = orig_wire_dtype
                 g0_ref = torch.load(args.ref_gate0, map_location="cpu")
@@ -2266,12 +2393,20 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 comm.cfg.wire_dtype = "bf16"
                 saved_abl = runner.ablation
                 runner.ablation = eager_ablation
-                g0_ref, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, g0_batch, 1, eager_ablation, seed=777)
+                g0_ref, g0_timings = run_step_a_v2(
+                    comm, runner, e2f, args.num_f, g0_batch, 1, eager_ablation, seed=777, record_routing=g0_ref_routing
+                )
                 runner.ablation = saved_abl
                 comm.barrier("gate0_ref_done")
                 comm.cfg.wire_dtype = orig_wire_dtype
+                g0_free_act: Optional[torch.Tensor] = None
                 if ablation.stage_name != "s0_eager":
-                    g0_act, g0_timings = run_step_a_v2(comm, runner, e2f, args.num_f, g0_batch, 1, ablation, seed=777)
+                    g0_act, g0_timings = run_step_a_v2(
+                        comm, runner, e2f, args.num_f, g0_batch, 1, ablation, seed=777, fixed_routing=g0_ref_routing
+                    )
+                    g0_free_act, _ = run_step_a_v2(
+                        comm, runner, e2f, args.num_f, g0_batch, 1, ablation, seed=777
+                    )
                 else:
                     g0_act = g0_ref
             if args.dump_gate0:
@@ -2279,11 +2414,17 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 torch.save(g0_act.detach().cpu(), args.dump_gate0)
 
             gate0_report = compute_gate0_metrics(g0_act, g0_ref)
+            if g0_free_act is not None:
+                gate0_free = compute_gate0_metrics(g0_free_act, g0_ref)
+                gate0_report["free_running_cos_sim"] = gate0_free["cos_sim"]
+                gate0_report["free_running_mae"] = gate0_free["mae"]
+                gate0_report["free_running_max_diff"] = gate0_free["max_diff"]
             gate0_report.update(
                 {
                     "batch_tokens": g0_batch,
                     "num_layers": num_layers,
                     "ablation_stage": ablation.stage_name,
+                    "gate0_routing_mode": "teacher_forced_ref" if (g0_ref_routing and ablation.stage_name != "s0_eager") else "unpinned",
                     "step_ms": round(g0_timings["total_step_ms"], 3),
                 }
             )
@@ -2493,6 +2634,7 @@ def run_benchmark_worker(args: argparse.Namespace) -> dict[str, Any]:
                 comm.barrier("gate0_ref_done")
                 comm.cfg.wire_dtype = orig_wire_dtype
                 if ablation.stage_name != "s0_eager":
+                    run_step_f_v2(comm, f_runner, 1, ablation)
                     run_step_f_v2(comm, f_runner, 1, ablation)
             else:
                 comm.cfg.wire_dtype = orig_wire_dtype

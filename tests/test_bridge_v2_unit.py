@@ -790,11 +790,16 @@ class TestBridgeV2(unittest.TestCase):
             def run_a() -> None:
                 try:
                     a_comm.cfg.wire_dtype = "bf16"
+                    ref_routing: dict[int, tuple[Any, Any]] = {}
                     out_ref, _ = bench_v2.run_step_a_v2(
-                        a_comm, a_runner, e2f, 2, 4, 1, bench_v2.AblationFlags.from_stage("s0_eager"), seed=777
+                        a_comm, a_runner, e2f, 2, 4, 1, bench_v2.AblationFlags.from_stage("s0_eager"),
+                        seed=777, record_routing=ref_routing,
                     )
                     a_comm.cfg.wire_dtype = "fp8_blk128"
-                    out, timings = bench_v2.run_step_a_v2(a_comm, a_runner, e2f, 2, 4, 2, ablation, seed=777)
+                    out, timings = bench_v2.run_step_a_v2(
+                        a_comm, a_runner, e2f, 2, 4, 2, ablation, seed=777,
+                        fixed_routing=ref_routing if arch_name == "qwen3_235b_gqa" else None,
+                    )
                     a_res["out_ref"] = out_ref
                     a_res["out"] = out
                     a_res["timings"] = timings

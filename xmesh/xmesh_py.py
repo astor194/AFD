@@ -447,6 +447,22 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
     ]
     lib.xmesh_poll_ready_host.restype = ctypes.c_int
 
+    lib.xmesh_wait_ready_host.argtypes = [
+        ctypes.POINTER(XMeshRecvReadySlot),
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+    ]
+    lib.xmesh_wait_ready_host.restype = ctypes.c_int
+
     lib.xmesh_last_error.argtypes = [ctypes.c_void_p]
     lib.xmesh_last_error.restype = ctypes.c_char_p
 
@@ -2267,10 +2283,42 @@ class GraphProxyHandle:
         expected_seq: Optional[int] = None,
         timeout_ms: int = 5000,
         raise_on_error: bool = True,
+        spin_us: int = 5000,
     ) -> Tuple[int, List[int], int]:
         slot_idx = self.arrays.slot_index(op_type, mb_id)
         target = (self._last_seen_ready[slot_idx] + 1) if expected_seq is None else int(expected_seq)
-        deadline = None if timeout_ms < 0 else (time.monotonic() + timeout_ms / 1000.0)
+        if self._lib is not None:
+            out_seq = ctypes.c_uint32(0)
+            out_layer = ctypes.c_uint32(0)
+            out_toks = (ctypes.c_uint32 * self.num_peers)()
+            out_err = ctypes.c_int32(0)
+            rc = self._lib.xmesh_wait_ready_host(
+                self.arrays._rf_c_ptr,
+                self.max_microbatches,
+                int(op_type),
+                int(mb_id),
+                int(target),
+                self.num_peers,
+                int(timeout_ms),
+                int(spin_us),
+                ctypes.byref(out_seq),
+                ctypes.byref(out_layer),
+                out_toks,
+                ctypes.byref(out_err),
+            )
+            if rc != 0:
+                raise TimeoutError(f"GraphProxyHandle.wait_ready timeout op={op_type} mb={mb_id} rc={rc}")
+            self._last_seen_ready[slot_idx] = int(out_seq.value)
+            err = int(out_err.value)
+            toks = [int(out_toks[p]) for p in range(self.num_peers)]
+            if err != 0 and raise_on_error:
+                raise XMeshWatchdogError(err)
+            return int(out_layer.value), toks, err
+
+        t0 = time.monotonic()
+        spin_s = max(0.0, spin_us / 1e6)
+        deadline = None if timeout_ms < 0 else (t0 + timeout_ms / 1000.0)
+        spin = 0
         while True:
             res = self.poll_ready(op_type, mb_id, expected_seq=target)
             if res is not None:
@@ -2278,9 +2326,13 @@ class GraphProxyHandle:
                 if err != 0 and raise_on_error:
                     raise XMeshWatchdogError(err)
                 return matched_layer, toks, err
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError(f"GraphProxyHandle.wait_ready timeout op={op_type} mb={mb_id}")
-            time.sleep(0.0001)
+            spin += 1
+            if (spin & 63) == 0:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    raise TimeoutError(f"GraphProxyHandle.wait_ready timeout op={op_type} mb={mb_id}")
+                if (now - t0) >= spin_s:
+                    time.sleep(0.0001)
 
     def get_v2_stats(self) -> Dict[str, int]:
         if self._lib is not None and self._ctx.value:
