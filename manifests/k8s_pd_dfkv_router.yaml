@@ -1,0 +1,65 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-c9-router-attn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-c9
+    role: router
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: atomesh
+      image: ${IMAGE_REGISTRY}/atom-dev@sha256:e24e9aca06090b6c2dca59e2b19dd9d211a3f6a81d3d3ba329d676b972eb7bcf
+      imagePullPolicy: IfNotPresent
+      command: ["atomesh"]
+      args:
+        - launch
+        - --host
+        - "0.0.0.0"
+        - --port
+        - "8000"
+        - --pd-disaggregation
+        - --prefill
+        - "http://192.0.2.11:8100"
+        - --prefill
+        - "http://192.0.2.12:8100"
+        - --decode
+        - "http://192.0.2.21:8200"
+        - --prefill-policy
+        - cache_aware
+        - --cache-threshold
+        - "0.3"
+        - --balance-abs-threshold
+        - "2"
+        - --balance-rel-threshold
+        - "1.2"
+        - --backend
+        - vllm
+        - --tokenizer-path
+        - ${MODEL_DIR_ATTN}
+        - --log-level
+        - info
+        - --disable-health-check
+        - --disable-circuit-breaker
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory

@@ -1,0 +1,288 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: glm53-c9-prefill-attn-0
+  namespace: afd-eval
+  labels:
+    app: glm53-c9
+    role: prefill
+    node: "attn-0"
+spec:
+  automountServiceAccountToken: false
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  restartPolicy: Never
+  nodeSelector:
+    kubernetes.io/hostname: attn-node-0
+  tolerations:
+    - key: example.com/gpu-pool
+      operator: Exists
+      effect: NoSchedule
+    - key: example.com/node-fault
+      operator: Exists
+      effect: NoSchedule
+  containers:
+    - name: vllm-prefill
+      image: ${IMAGE_REGISTRY}/vllm-openai-rocm:v0.34.0
+      imagePullPolicy: IfNotPresent
+      securityContext:
+        privileged: true
+      env:
+        - name: PYTHONHASHSEED
+          value: "0"
+        - name: PYTHONUNBUFFERED
+          value: "1"
+        - name: VLLM_USE_V1
+          value: "1"
+        - name: VLLM_ROCM_USE_AITER
+          value: "1"
+        - name: AITER_USE_FLYDSL_MOE_SORTING
+          value: "1"
+        - name: AITER_QUICK_REDUCE_QUANTIZATION
+          value: "INT4"
+        - name: VLLM_SERVER_DEV_MODE
+          value: "1"
+        - name: VLLM_WORKER_MULTIPROC_METHOD
+          value: "spawn"
+        - name: VLLM_MOONCAKE_BOOTSTRAP_PORT
+          value: "8998"
+        - name: KV_CACHE_DTYPE
+          value: "fp8"
+        # A/B toggle: "1" enables MultiConnector(MooncakeConnector + dfkv L3),
+        # "0" runs pure HBM + Mooncake baseline under identical served-model-name.
+        - name: ENABLE_DFKV
+          value: "1"
+        # DFKV_BACKEND: "native" (DfkvStoreConnector GPUDirect) | "lmcache" (LMCacheMPConnector + DfkvL2Adapter fallback)
+        - name: DFKV_BACKEND
+          value: "native"
+        - name: LMCACHE_MP_PORT
+          value: "6555"
+        - name: LMCACHE_L1_SIZE_GB
+          value: "64"
+        - name: DFKV_RELEASE_DIR
+          value: "/userdata/dfkv/release/2.52.1"
+        - name: DFKV_LIB
+          value: "/userdata/dfkv/release/2.52.1/lib/libdfkv.so"
+        - name: DFKV_MDS_ENDPOINTS
+          value: "${MDS_ENDPOINTS}"
+        - name: DFKV_MDS_GROUP
+          value: "l3-kv-ns"
+        - name: DFKV_TENANT_ID
+          value: "afd-cluster-r3-rocm-fp8"
+        - name: DFKV_MODEL_REVISION
+          value: "glm53-afd-cluster-r3-rocm-fp8-2521"
+        - name: DFKV_RDMA
+          value: "1"
+        - name: DFKV_RDMA_DEV
+          value: "${IB_DEVICES}"
+        - name: DFKV_RDMA_DEPTH
+          value: "4"
+        - name: DFKV_RDMA_CONNECTION_MIN_BLOCK_BYTES
+          value: "262144"
+        - name: DFKV_RDMA_NUMA
+          value: "1"
+        # Mandatory on ROCm-Accelerator ROCm: prevent dfkv_vllm 2.52.1 from auto-enabling CUDA IPC GPU dedup.
+        - name: DFKV_CLIENT_NODE_DEDUP
+          value: "0"
+        - name: DFKV_CLIENT_NODE_DEDUP_GPU
+          value: "0"
+        # 1-of-8 STORE striping for replicated MLA KV (avoids 8x redundant L3 writes).
+        - name: DFKV_CONNECTOR_CLIENT_RANKS
+          value: "1"
+        - name: DFKV_CONNECTOR_CLIENT_ELIDE
+          value: "0"
+        - name: DFKV_READ_SHARD_KEYS
+          value: "16"
+        - name: DFKV_READ_MAX_CONNS
+          value: "8"
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -Eeuo pipefail
+          if [ "${PYTHONHASHSEED:-}" != "0" ]; then
+            echo "ERROR: PYTHONHASHSEED must be 0 for deterministic dfkv block hashes" >&2
+            exit 1
+          fi
+          PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
+          export LD_LIBRARY_PATH="${PKG_PATH}/mooncake:/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
+
+          if [ "${ENABLE_DFKV:-0}" = "1" ]; then
+            if [ ! -f "${DFKV_LIB}" ]; then
+              echo "ERROR: Missing DFKV_LIB=${DFKV_LIB}" >&2
+              exit 1
+            fi
+            export LD_LIBRARY_PATH="${DFKV_RELEASE_DIR}/lib:${LD_LIBRARY_PATH}"
+            if [ "${DFKV_BACKEND:-native}" = "lmcache" ]; then
+              export PYTHONPATH="${DFKV_RELEASE_DIR}/integration/lmcache/src:${DFKV_RELEASE_DIR}/integration/common/src:${PYTHONPATH:-}"
+              python3 -c "from dfkv_connector.l2_adapter import DfkvL2Adapter; assert DfkvL2Adapter is not None"
+              L2_ADAPTER_JSON=$(python3 -c '
+          import json, os
+          mds_ep = os.environ["DFKV_MDS_ENDPOINTS"]
+          mds_grp = os.environ["DFKV_MDS_GROUP"]
+          tid = os.environ["DFKV_TENANT_ID"] + "-lmcache"
+          print(json.dumps({
+              "type": "plugin",
+              "module_path": "dfkv_connector.l2_adapter",
+              "class_name": "DfkvL2Adapter",
+              "config_class_name": "DfkvL2AdapterConfig",
+              "adapter_params": {
+                  "url": f"dfkv://{mds_ep}/{mds_grp}",
+                  "membership": "mds",
+                  "lib": os.environ["DFKV_LIB"],
+                  "model_name": "${MODEL_DIR_ATTN}",
+                  "tenant_id": tid,
+                  "model_revision": os.environ["DFKV_MODEL_REVISION"],
+              },
+          }))
+          ')
+              LMCACHE_LOG="/tmp/lmcache_dfkv_attn-0.log"
+              lmcache server --host 127.0.0.1 --port "${LMCACHE_MP_PORT:-6555}" \
+                --chunk-size 64 --max-workers 8 --l1-size-gb "${LMCACHE_L1_SIZE_GB:-64}" \
+                --eviction-policy LRU --l2-adapter "${L2_ADAPTER_JSON}" > "${LMCACHE_LOG}" 2>&1 &
+              LMC_PID=$!
+              for _ in $(seq 1 30); do
+                if python3 -c "import socket, os; s=socket.create_connection(('127.0.0.1', int(os.environ.get('LMCACHE_MP_PORT','6555'))), 1); s.close()" 2>/dev/null; then
+                  break
+                fi
+                kill -0 "${LMC_PID}" 2>/dev/null || { echo "ERROR: lmcache server died" >&2; tail -n 50 "${LMCACHE_LOG}" >&2; exit 1; }
+                sleep 1
+              done
+              KV_TRANSFER=$(python3 -c '
+          import json, os
+          cfg = {
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_both",
+              "kv_connector_extra_config": {
+                  "connectors": [
+                      {
+                          "kv_connector": "MooncakeConnector",
+                          "kv_role": "kv_producer",
+                          "kv_connector_extra_config": {
+                              "device_name": os.environ["DFKV_RDMA_DEV"],
+                              "mooncake_protocol": "rdma",
+                          },
+                      },
+                      {
+                          "kv_connector": "LMCacheMPConnector",
+                          "kv_role": "kv_both",
+                          "kv_connector_extra_config": {
+                              "lmcache.mp.host": "127.0.0.1",
+                              "lmcache.mp.port": int(os.environ.get("LMCACHE_MP_PORT", "6555")),
+                          },
+                      },
+                  ]
+              },
+          }
+          print(json.dumps(cfg))
+          ')
+            elif [ "${DFKV_BACKEND:-native}" = "native" ]; then
+              export PYTHONPATH="/userdata/deployments/afd-eval/r2/dfkv_r3:${DFKV_RELEASE_DIR}/integration/vllm/src:${DFKV_RELEASE_DIR}/integration/common/src:${PYTHONPATH:-}"
+              python3 -c "from dfkv_vllm_patched import DfkvStoreConnector; assert DfkvStoreConnector is not None"
+              KV_TRANSFER=$(python3 -c '
+          import json, os
+          cfg = {
+              "kv_connector": "MultiConnector",
+              "kv_role": "kv_both",
+              "kv_connector_extra_config": {
+                  "connectors": [
+                      {
+                          "kv_connector": "MooncakeConnector",
+                          "kv_role": "kv_producer",
+                          "kv_connector_extra_config": {
+                              "device_name": os.environ["DFKV_RDMA_DEV"],
+                              "mooncake_protocol": "rdma",
+                          },
+                      },
+                      {
+                          "kv_connector": "DfkvStoreConnector",
+                          "kv_connector_module_path": "dfkv_vllm_patched",
+                          "kv_role": "kv_both",
+                          "kv_connector_extra_config": {
+                              "mds_endpoints": os.environ["DFKV_MDS_ENDPOINTS"],
+                              "mds_group": os.environ["DFKV_MDS_GROUP"],
+                              "lib": os.environ["DFKV_LIB"],
+                              "tenant_id": os.environ["DFKV_TENANT_ID"],
+                              "model_revision": os.environ["DFKV_MODEL_REVISION"],
+                              "require_model_revision": True,
+                              "rail_affinity": False,
+                              "load_async": True,
+                              "recv_workers": 1,
+                              "batch_concurrency": 0,
+                              "require_rdma": True,
+                          },
+                      },
+                  ]
+              },
+          }
+          print(json.dumps(cfg))
+          ')
+            else
+              echo "ERROR: Unsupported DFKV_BACKEND=${DFKV_BACKEND}" >&2
+              exit 1
+            fi
+          else
+            KV_TRANSFER='{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"device_name":"${IB_DEVICES}","mooncake_protocol":"rdma"}}'
+          fi
+
+          exec vllm serve ${MODEL_DIR_ATTN} \
+            --served-model-name glm53-afd-cluster-champ-dfkv-r3 \
+            --trust-remote-code \
+            --host 192.0.2.11 \
+            --port 8100 \
+            --tensor-parallel-size 8 \
+            --data-parallel-size 1 \
+            --enable-expert-parallel \
+            --gpu-memory-utilization 0.90 \
+            --kv-cache-dtype fp8 \
+            --block-size 64 \
+            --max-model-len 65536 \
+            --prefix-caching-hash-algo sha256 \
+            --enable-prefix-caching \
+            --enable-chunked-prefill \
+            --max-num-batched-tokens 32768 \
+            --max-num-seqs 128 \
+            --speculative-config '{"method":"mtp","num_speculative_tokens":1}' \
+            --tool-call-parser glm47 \
+            --enable-auto-tool-choice \
+            --reasoning-parser glm45 \
+            --kv-transfer-config "${KV_TRANSFER}"
+      resources:
+        limits:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+        requests:
+          amd.com/gpu: "8"
+          cpu: "64"
+          memory: 1024Gi
+          rdma/rdma_shared_device_a: "1"
+          rdma/rdma_shared_device_b: "1"
+          rdma/rdma_shared_device_c: "1"
+          rdma/rdma_shared_device_d: "1"
+          rdma/rdma_shared_device_e: "1"
+          rdma/rdma_shared_device_f: "1"
+          rdma/rdma_shared_device_g: "1"
+          rdma/rdma_shared_device_h: "1"
+      volumeMounts:
+        - name: userdata
+          mountPath: /userdata
+          readOnly: true
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: userdata
+      hostPath:
+        path: ${MODEL_DIR}
+        type: Directory
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 128Gi

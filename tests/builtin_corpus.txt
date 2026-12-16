@@ -1,0 +1,48 @@
+Distributed systems engineering revolves around balancing latency, throughput, consistency, and resource utilization under unpredictable real-world workloads. When large language models are served across heterogeneous accelerator clusters, the mismatch between compute-bound prefill phases and memory-bandwidth-bound decode phases creates distinct operational bottlenecks. During prefill, thousands of prompt tokens are processed in parallel through multi-head latent attention and mixture-of-experts layers, saturating tensor cores and high-bandwidth memory interfaces simultaneously. During autoregressive decoding, however, each active sequence advances by only one verification step at a time, reading gigabytes of model weights and cached key-value blocks for a handful of tokens.
+
+Disaggregated serving architectures address this asymmetry by decoupling prefill instances from decode instances over high-speed RDMA fabrics such as 400G InfiniBand. In a cross-vendor deployment combining AMD Instinct ROCm-Accelerator prefill nodes with NVIDIA SM100 CUDA-Accelerator decode nodes, each platform contributes its strongest hardware characteristics. The ROCm-Accelerator offers 192 GiB of HBM3 memory and high FP8 compute capacity suitable for absorbing long-context prefill bursts, while the CUDA-Accelerator provides 7.7 TB/s of HBM3e bandwidth, NVLink 5 intra-node interconnect, and native NVFP4 tensor core acceleration that dramatically lowers inter-token decode latency.
+
+Cross-vendor KV cache transfer introduces subtle numerical and layout challenges that cannot be ignored. On ROCm gfx942 architectures, 8-bit floating-point caches typically use the E4M3FNUZ encoding with an exponent bias of 8, no negative zero, and 0x80 reserved for NaN. In contrast, NVIDIA SM100 architectures use standard OCP E4M3FN with an exponent bias of 7 and +/-NaN encodings at 0x7F and 0xFF. Furthermore, sparse attention indexers in DeepSeek-V3.2 and GLM-5.3 architectures apply a 16x16 tiled shuffle layout in ROCm kernels for optimal memory coalescing, whereas CUDA kernels expect a row-major normal layout. Applying a lossless post-RDMA conversion kernel on the consumer side ensures that producer nodes and shared distributed L3 cache rings remain completely untouched.
+
+Multi-token prediction (MTP) fundamentally alters the performance envelope of decode-heavy workloads. Instead of emitting a single token per forward pass, a lightweight draft layer predicts multiple candidate tokens ahead, which the target model verifies in parallel within a single step. Under realistic natural language and structured technical prompts, acceptance lengths commonly reach 2.6 to 3.1 tokens per step. Because verification batches multiple tokens per sequence together, arithmetic intensity rises and memory bandwidth pressure per generated token drops proportionally. Conversely, feeding synthetic random token sequences destroys local linguistic predictability, causing speculative acceptance to collapse toward 1.0 token per step and masking real hardware behavior.
+
+Prefix caching complements disaggregated serving by eliminating redundant prefill computation across multi-turn conversations, agentic tool-use trajectories, and shared system prompts. A radix tree tracks fixed-size KV blocks—commonly 64 tokens per block—indexed by cryptographic SHA-256 hashes of the preceding token sequence. When requests share a long common prefix, only the uncached suffix requires fresh attention and FFN computation. However, if a stateless round-robin router scatters consecutive requests with identical prefixes across multiple data-parallel ranks or prefill servers, each replica must recompute the shared prefix independently, inflating uncached prefill FLOPs by a factor proportional to the replication degree. Cache-aware routing restores locality by steering requests toward instances whose radix trees already hold the longest matching prefix.
+
+Attention-FFN Disaggregation (AFD) takes specialization one step further within the decode pool by separating attention heads and KV cache memory onto dedicated attention GPUs while placing routed MoE experts onto FFN GPUs. Because attention layers do not hold routed expert weights, each attention card frees over 120 GiB of HBM3e exclusively for KV cache blocks, supporting much higher concurrent context capacity at 64K sequence lengths. Meanwhile, FFN cards eliminate KV cache storage and execute batched NVFP4 expert GEMMs over dispatched hidden states. The viability of AFD hinges on keeping prefill interference out of the decode pool: when prefill chunks share an AFD lockstep barrier, all decoding ranks stall waiting for the slow eager prefill step to traverse every MoE layer.
+
+Capacity planning for production inference requires evaluating throughput under strict Service Level Objectives rather than peak unconstrained token rates. In interactive coding assistants and deep-reasoning agents, users observe both Time To First Token (TTFT) and Time Per Output Token (TPOT). A system that achieves high aggregate tokens per minute only by queuing requests for 40 seconds or stalling output generation at 120 milliseconds per token fails production acceptance. Measuring Goodput—the maximum sustainable request and token throughput achieved while keeping P95 TTFT below 20 seconds, P95 TPOT within 20 to 50 milliseconds, and error rates at exactly zero—provides an honest, actionable comparison across deployment topologies.
+
+In software systems, observability and reproducibility are the foundation of reliable performance engineering. Every benchmark sweep should record exact dataset checksums, random seeds, warmup traces, pre-run and post-run Prometheus counter snapshots, per-request latency distributions, and device-level memory and utilization telemetry. Prometheus counters for prefix cache hits, external L3 cache hits, speculative draft counts, and accepted token counts allow engineers to verify that observed speedups stem from genuine algorithmic and hardware efficiency rather than cold-cache artifacts or misconfigured endpoints.
+
+Consider an example of clean, idiomatic Python instrumentation for collecting and validating streaming metrics:
+```python
+from dataclasses import dataclass
+from typing import Iterable
+import math
+
+@dataclass(frozen=True)
+class LatencySummary:
+    count: int
+    mean_ms: float
+    p50_ms: float
+    p95_ms: float
+    p99_ms: float
+
+def percentile(sorted_values: list[float], q: float) -> float:
+    if not sorted_values:
+        raise ValueError("Cannot compute percentile of an empty sequence")
+    pos = (len(sorted_values) - 1) * (q / 100.0)
+    lo = math.floor(pos)
+    hi = math.ceil(pos)
+    if lo == hi:
+        return sorted_values[lo]
+    frac = pos - lo
+    return sorted_values[lo] + (sorted_values[hi] - sorted_values[lo]) * frac
+```
+Notice how explicit error checking, immutable data structures, and linear interpolation prevent subtle silent bugs in downstream reporting pipelines.
+
+Operating high-speed InfiniBand fabrics alongside distributed storage caches demands careful attention to network isolation and memory headroom. When a shared distributed KV cache ring approaches capacity, write amplification from large unquantized BF16 buffers can trigger aggressive cache evictions across unrelated tenants. Before enabling remote L3 writes in an evaluation environment, operators should inspect cluster-wide ring utilization, assign isolated tenant and model-revision namespaces, and verify RDMA link states and packet counters across all eight rails.
+
+At the kernel level, GPU performance depends heavily on CUDA Graph capture coverage and host-device synchronization discipline. Whenever an execution step falls back from captured CUDA Graphs to Python eager dispatch, per-layer kernel launch latency, dynamic memory allocation, and unintended host-device synchronizations accumulate across all 78 transformer layers. For deep MoE models, even a single synchronization call per layer can add tens of milliseconds of fixed overhead per step, turning fine-grained chunked prefill into a performance regression. Pre-allocating workspace buffers, removing host syncs below the batch threshold, and isolating decode-only graph paths from variable-length prefill batches are essential engineering practices.
+
+Finally, architectural decisions must be grounded in controlled experiments rather than theoretical extrapolations alone. A theoretical roofline model can identify promising regimes—such as why a 127:1 input-heavy workload favors maximizing prefill compute, whereas an 8:1 output-heavy or high-concurrency 64K workload favors maximizing decode HBM bandwidth and KV capacity—but only end-to-end benchmarks with identical datasets, verified cache hit rates, and strict tail-latency SLOs can settle the trade-off between homogeneous tensor-parallel pools, data-parallel pools, and disaggregated AFD topologies.

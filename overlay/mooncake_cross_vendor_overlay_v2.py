@@ -1,17 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Batched Async CUDA-Accelerator Consumer (D) MooncakeConnector post-RDMA-recv overlay (v2).
+"""Batched Async CUDA-Accelerator Consumer (D) MooncakeConnector post-RDMA-recv overlay (v2 + MultiConnector).
 
-Upgrades Round 1 `mooncake_cross_vendor_overlay.py` by batching all 101 GLM-5.3
-layers (22 DSA Indexer K layers + 79 MLA FP8 layers) into <= 2 Triton kernel
-launches executed concurrently on asynchronous CUDA streams:
-- Eliminates 101x sequential Python/Triton launch + H2D index copy overhead
-  (~60ms in Round 1 -> <= 2 launches, < 10ms).
-- Preserves 100% of Round 1 guarantees:
-  * Fail-fast on bad `MOONCAKE_CROSS_VENDOR_SRC`, missing `vllm`, 656B
-    `fp8_ds_mla` layout, or zero matched target caches.
-  * Zero-copy 4D `[N, 1, 64, D]` / 3D `[N, 64, D]` support.
-  * Exact `79:22` block count accounting, thread-safe JSON stats & Prometheus.
-  * CPU-only stash in `process_pulling_result` and GPU execution in `get_finished`.
+Upgrades Round 2 `mooncake_cross_vendor_overlay_v2.py` with full `MultiConnector`
+(`MooncakeConnector` + `dfkv` / `LMCache`) compatibility for Phase B (`Exp-9`):
+- Wraps BOTH `MooncakeConnectorWorker.get_finished` AND
+  `MooncakeConnectorWorker.get_transfer_results` idempotently (via single-consume
+  `pending.pop` per request ID) so `MultiConnector.get_finished()` ->
+  `MultiConnector.get_transfer_results()` -> `MooncakeConnector.get_transfer_results()`
+  never skips or double-converts blocks.
+- Isolates RDMA-pulled blocks from L3-loaded blocks: `DfkvStoreConnector` / L3
+  hits on CUDA-Accelerator (using an isolated CUDA `model_hash`) do not enter
+  `MooncakeConnectorWorker.process_pulling_result`, so they are never falsely
+  converted.
+- Adds `verify_multiconnector_compatibility()` (checks child ordering so
+  `MooncakeConnector` precedes L3 connectors on `kv_consumer`) and
+  `check_deterministic_hash_env()` (`PYTHONHASHSEED=0` readiness).
+- Preserves 100% of v2 guarantees: <= 2 batched Triton launches on dual async
+  CUDA streams, fail-fast on bad `MOONCAKE_CROSS_VENDOR_SRC` / 656B
+  `fp8_ds_mla` / zero matched target caches, zero-copy 4D `[N,1,64,D]`, and
+  exact `79:22` block accounting.
 """
 
 from __future__ import annotations
@@ -41,6 +48,7 @@ _ENV_STATS_FILE_KEY = "MOONCAKE_OVERLAY_STATS_FILE"
 _ENV_STATS_DIR_KEY = "MOONCAKE_OVERLAY_STATS_DIR"
 _ENV_LOG_EVERY_KEY = "MOONCAKE_OVERLAY_LOG_EVERY"
 _ENV_LOG_INTERVAL_KEY = "MOONCAKE_OVERLAY_LOG_INTERVAL_S"
+_ENV_REQUIRE_PYTHONHASHSEED0_KEY = "MOONCAKE_REQUIRE_PYTHONHASHSEED0"
 
 
 def _init_logger() -> logging.Logger:
@@ -108,12 +116,38 @@ _LAST_LOG_TIME = 0.0
 _LAST_FILE_FLUSH_TIME = 0.0
 
 
+def check_deterministic_hash_env(*, strict: bool | None = None) -> bool:
+    """Verify `PYTHONHASHSEED=0` is set for deterministic cross-process hashing."""
+    seed = os.environ.get("PYTHONHASHSEED", "").strip()
+    ok = seed == "0"
+    if strict is None:
+        strict = os.environ.get(_ENV_REQUIRE_PYTHONHASHSEED0_KEY, "0").strip() in (
+            "1",
+            "true",
+            "TRUE",
+            "yes",
+        )
+    if not ok:
+        msg = (
+            f"PYTHONHASHSEED={seed!r} != '0'; deterministic prefix/connector hashing "
+            "requires PYTHONHASHSEED=0 across all P and D ranks."
+        )
+        if strict:
+            logger.error(msg)
+            raise RuntimeError(msg)
+        logger.warning(msg)
+    return ok
+
+
 def get_conversion_stats() -> dict[str, Any]:
     """Return a thread-safe snapshot of conversion counters."""
     with _STATS_LOCK:
         return {
             "pid": os.getpid(),
-            "overlay_version": "v2_batched_async",
+            "overlay_version": "v2_batched_async_multiconnector",
+            "multiconnector_compat": True,
+            "pythonhashseed": os.environ.get("PYTHONHASHSEED", ""),
+            "pythonhashseed_ok": os.environ.get("PYTHONHASHSEED", "").strip() == "0",
             "converted_requests": int(_STATS["converted_requests"]),
             "converted_indexer_blocks": int(_STATS["converted_indexer_blocks"]),
             "converted_mla_blocks": int(_STATS["converted_mla_blocks"]),
@@ -197,7 +231,10 @@ def _record_conversion_stats(
 
         snapshot = {
             "pid": os.getpid(),
-            "overlay_version": "v2_batched_async",
+            "overlay_version": "v2_batched_async_multiconnector",
+            "multiconnector_compat": True,
+            "pythonhashseed": os.environ.get("PYTHONHASHSEED", ""),
+            "pythonhashseed_ok": os.environ.get("PYTHONHASHSEED", "").strip() == "0",
             "converted_requests": req_count,
             "converted_indexer_blocks": int(_STATS["converted_indexer_blocks"]),
             "converted_mla_blocks": int(_STATS["converted_mla_blocks"]),
@@ -470,6 +507,33 @@ def _get_worker_pending_state(worker: Any) -> tuple[threading.Lock, dict[str, li
     return lock, pending
 
 
+def _consume_pending_for_reqs(
+    worker: Any,
+    finished_recving: Iterable[Any] | None,
+    *,
+    convert_mla_fp8: bool,
+    null_block_id: int,
+) -> int:
+    """Idempotently pop and convert any pending RDMA blocks for `finished_recving`."""
+    if not finished_recving or not getattr(worker, "is_kv_consumer", True):
+        return 0
+    lock, pending = _get_worker_pending_state(worker)
+    to_convert: list[list[list[int]]] = []
+    with lock:
+        for req_id in finished_recving:
+            blocks = pending.pop(str(req_id), None)
+            if blocks is not None:
+                to_convert.append(blocks)
+    for blocks in to_convert:
+        convert_pulled_blocks_for_worker(
+            worker,
+            blocks,
+            convert_mla_fp8=convert_mla_fp8,
+            null_block_id=null_block_id,
+        )
+    return len(to_convert)
+
+
 def install_mooncake_cross_vendor_overlay(
     worker_cls: type[Any] | None = None,
     *,
@@ -477,7 +541,7 @@ def install_mooncake_cross_vendor_overlay(
     null_block_id: int | None = None,
     fail_fast: bool = True,
 ) -> bool:
-    """Wrap `process_pulling_result` (CPU stash) + `get_finished` (batched async GPU convert)."""
+    """Wrap `process_pulling_result` + `get_finished` + `get_transfer_results`."""
     try:
         if worker_cls is None:
             from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
@@ -491,7 +555,7 @@ def install_mooncake_cross_vendor_overlay(
         if null_block_id is None:
             null_block_id = -1
 
-        if getattr(worker_cls, _PATCH_MARKER, False):
+        if worker_cls.__dict__.get(_PATCH_MARKER, False):
             return False
 
         if convert_mla_fp8 is None:
@@ -504,73 +568,201 @@ def install_mooncake_cross_vendor_overlay(
 
         original_process = worker_cls.process_pulling_result
         original_get_finished = worker_cls.get_finished
+        original_get_transfer_results = getattr(worker_cls, "get_transfer_results", None)
     except Exception as exc:
         logger.error("Failed to install Mooncake cross-vendor overlay v2: %s", exc)
         if fail_fast:
             raise
         return False
 
-    def wrapped_process_pulling_result(
-        self: Any,
-        response: Any,
-        pull_metas: dict[str, Any],
-    ) -> Any:
-        candidates: list[tuple[str, Any, list[list[int]]]] = []
-        ok_reqs = getattr(response, "ok_reqs", None) or ()
-        if ok_reqs and getattr(self, "is_kv_consumer", True):
-            for req_id in ok_reqs:
-                pull_meta = pull_metas.get(req_id)
-                if pull_meta is None or getattr(pull_meta, "failed", False):
-                    continue
-                local_blocks = getattr(pull_meta, "local_block_ids", ())
-                if getattr(pull_meta, "pull_tasks_count", 0) == 1 and any(local_blocks):
-                    d_req_id = getattr(pull_meta, "d_req_id", None) or req_id
-                    copied_blocks = [list(g) for g in local_blocks]
-                    candidates.append((str(d_req_id), pull_meta, copied_blocks))
+    patched_any = False
 
-        result = original_process(self, response, pull_metas)
+    if not getattr(original_process, "_overlay_wrapped", False):
 
-        if candidates:
-            lock, pending = _get_worker_pending_state(self)
-            with lock:
-                for d_req_id, pull_meta, copied_blocks in candidates:
-                    if (
-                        getattr(pull_meta, "pull_tasks_count", -1) == 0
-                        and not getattr(pull_meta, "failed", False)
-                    ):
-                        pending[d_req_id] = copied_blocks
-        return result
+        def wrapped_process_pulling_result(
+            self: Any,
+            response: Any,
+            pull_metas: dict[str, Any],
+        ) -> Any:
+            candidates: list[tuple[str, Any, list[list[int]]]] = []
+            ok_reqs = getattr(response, "ok_reqs", None) or ()
+            if ok_reqs and getattr(self, "is_kv_consumer", True):
+                for req_id in ok_reqs:
+                    pull_meta = pull_metas.get(req_id)
+                    if pull_meta is None or getattr(pull_meta, "failed", False):
+                        continue
+                    local_blocks = getattr(pull_meta, "local_block_ids", ())
+                    if getattr(pull_meta, "pull_tasks_count", 0) == 1 and any(local_blocks):
+                        d_req_id = getattr(pull_meta, "d_req_id", None) or req_id
+                        copied_blocks = [list(g) for g in local_blocks]
+                        candidates.append((str(d_req_id), pull_meta, copied_blocks))
 
-    def wrapped_get_finished(self: Any) -> Any:
-        finished_sending, finished_recving = original_get_finished(self)
-        if finished_recving and getattr(self, "is_kv_consumer", True):
-            lock, pending = _get_worker_pending_state(self)
-            to_convert: list[list[list[int]]] = []
-            with lock:
-                for req_id in finished_recving:
-                    blocks = pending.pop(str(req_id), None)
-                    if blocks is not None:
-                        to_convert.append(blocks)
-            for blocks in to_convert:
-                convert_pulled_blocks_for_worker(
-                    self,
-                    blocks,
-                    convert_mla_fp8=convert_mla_fp8,
-                    null_block_id=null_block_id,
-                )
-        return finished_sending, finished_recving
+            result = original_process(self, response, pull_metas)
 
-    worker_cls.process_pulling_result = wrapped_process_pulling_result
-    worker_cls.get_finished = wrapped_get_finished
+            if candidates:
+                lock, pending = _get_worker_pending_state(self)
+                with lock:
+                    for d_req_id, pull_meta, copied_blocks in candidates:
+                        if (
+                            getattr(pull_meta, "pull_tasks_count", -1) == 0
+                            and not getattr(pull_meta, "failed", False)
+                        ):
+                            pending[d_req_id] = copied_blocks
+            return result
+
+        setattr(wrapped_process_pulling_result, "_overlay_wrapped", True)
+        worker_cls.process_pulling_result = wrapped_process_pulling_result
+        patched_any = True
+
+    if not getattr(original_get_finished, "_overlay_wrapped", False):
+
+        def wrapped_get_finished(self: Any, *args: Any, **kwargs: Any) -> Any:
+            finished_sending, finished_recving = original_get_finished(self, *args, **kwargs)
+            _consume_pending_for_reqs(
+                self,
+                finished_recving,
+                convert_mla_fp8=bool(convert_mla_fp8),
+                null_block_id=int(null_block_id),
+            )
+            return finished_sending, finished_recving
+
+        setattr(wrapped_get_finished, "_overlay_wrapped", True)
+        worker_cls.get_finished = wrapped_get_finished
+        patched_any = True
+
+    if callable(original_get_transfer_results) and not getattr(
+        original_get_transfer_results, "_overlay_wrapped", False
+    ):
+
+        def wrapped_get_transfer_results(self: Any, *args: Any, **kwargs: Any) -> Any:
+            results = original_get_transfer_results(self, *args, **kwargs)
+            finished_recving = getattr(results, "finished_recving", None)
+            if finished_recving is None and isinstance(results, dict):
+                finished_recving = results.get("finished_recving")
+            _consume_pending_for_reqs(
+                self,
+                finished_recving,
+                convert_mla_fp8=bool(convert_mla_fp8),
+                null_block_id=int(null_block_id),
+            )
+            return results
+
+        setattr(wrapped_get_transfer_results, "_overlay_wrapped", True)
+        worker_cls.get_transfer_results = wrapped_get_transfer_results
+        patched_any = True
+
     setattr(worker_cls, _PATCH_MARKER, True)
-    setattr(worker_cls, _PATCH_VERSION_MARKER, "v2_batched_async")
+    setattr(worker_cls, _PATCH_VERSION_MARKER, "v2_batched_async_multiconnector")
+    if not patched_any:
+        return False
     logger.info(
-        "Installed Mooncake cross-vendor post-RDMA-recv overlay v2 (batched async) "
-        "(convert_mla_fp8=%s, null_block_id=%s)",
+        "Installed Mooncake cross-vendor post-RDMA-recv overlay v2 (MultiConnector-ready) "
+        "(convert_mla_fp8=%s, null_block_id=%s, has_get_transfer_results=%s)",
         convert_mla_fp8,
         null_block_id,
+        callable(original_get_transfer_results),
     )
     return True
+
+
+def verify_multiconnector_compatibility(
+    connector: Any,
+    *,
+    is_kv_consumer: bool = True,
+    fail_fast: bool = True,
+) -> dict[str, Any]:
+    """Validate that a `MultiConnector` (or single `MooncakeConnector`) has overlay hooks ready."""
+    children = getattr(connector, "sub_connectors", None)
+    if children is None:
+        children = getattr(connector, "_connectors", None)
+    if children is None:
+        children = [connector]
+    child_list = list(children)
+    child_names = [type(c).__name__ for c in child_list]
+
+    mooncake_indices = [
+        i
+        for i, c in enumerate(child_list)
+        if "mooncake" in type(c).__name__.lower()
+        or getattr(c, "connector_worker", None).__class__.__name__ == "MooncakeConnectorWorker"
+    ]
+    if not mooncake_indices:
+        msg = f"No MooncakeConnector child found in {child_names}"
+        if fail_fast:
+            raise RuntimeError(msg)
+        return {"ok": False, "error": msg, "children": child_names}
+
+    mc_idx = mooncake_indices[0]
+    mc = child_list[mc_idx]
+    worker = getattr(mc, "connector_worker", None)
+    worker_cls = type(worker) if worker is not None else None
+    worker_patched = bool(worker_cls is not None and getattr(worker_cls, _PATCH_MARKER, False))
+
+    if is_kv_consumer and len(child_list) > 1 and mc_idx != 0:
+        msg = (
+            "Consumer MultiConnector must list MooncakeConnector first before L3 connectors "
+            f"(got {child_names}) so PD requests pull via RDMA rather than falling back to L3 first"
+        )
+        if fail_fast:
+            raise ValueError(msg)
+        return {
+            "ok": False,
+            "error": msg,
+            "children": child_names,
+            "worker_patched": worker_patched,
+        }
+
+    if not worker_patched:
+        msg = (
+            f"MooncakeConnectorWorker ({worker_cls}) is missing overlay patch marker {_PATCH_MARKER}"
+        )
+        if fail_fast:
+            raise RuntimeError(msg)
+        return {
+            "ok": False,
+            "error": msg,
+            "children": child_names,
+            "worker_patched": False,
+        }
+
+    return {
+        "ok": True,
+        "children": child_names,
+        "mooncake_index": mc_idx,
+        "worker_patched": worker_patched,
+        "pythonhashseed_ok": check_deterministic_hash_env(strict=False),
+    }
+
+
+def install_on_connector(
+    connector: Any,
+    *,
+    convert_mla_fp8: bool | None = None,
+    null_block_id: int | None = None,
+    is_kv_consumer: bool = True,
+    fail_fast: bool = True,
+) -> dict[str, Any]:
+    """Install overlay on the Mooncake child inside a `MultiConnector` and verify."""
+    children = getattr(connector, "sub_connectors", None)
+    if children is None:
+        children = getattr(connector, "_connectors", None)
+    if children is None:
+        children = [connector]
+    for child in children:
+        worker = getattr(child, "connector_worker", None)
+        if worker is not None and (
+            "mooncake" in type(child).__name__.lower()
+            or "mooncake" in type(worker).__name__.lower()
+        ):
+            install_mooncake_cross_vendor_overlay(
+                worker_cls=type(worker),
+                convert_mla_fp8=convert_mla_fp8,
+                null_block_id=null_block_id,
+                fail_fast=fail_fast,
+            )
+    return verify_multiconnector_compatibility(
+        connector, is_kv_consumer=is_kv_consumer, fail_fast=fail_fast
+    )
 
 
 def install_if_enabled(*, fail_fast: bool = True) -> bool:
@@ -585,6 +777,7 @@ def install_if_enabled(*, fail_fast: bool = True) -> bool:
             raise ValueError(msg)
         return False
 
+    check_deterministic_hash_env(strict=None)
     installed = install_mooncake_cross_vendor_overlay(fail_fast=fail_fast)
     if not installed:
         try:
@@ -601,9 +794,12 @@ def install_if_enabled(*, fail_fast: bool = True) -> bool:
 
 
 __all__ = [
+    "check_deterministic_hash_env",
     "convert_pulled_blocks_for_worker",
     "get_conversion_stats",
     "install_if_enabled",
     "install_mooncake_cross_vendor_overlay",
+    "install_on_connector",
     "reset_conversion_stats",
+    "verify_multiconnector_compatibility",
 ]

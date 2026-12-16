@@ -247,7 +247,7 @@ def test_v2_101_layers_batched_into_2_launches_with_async_streams_and_79_22_stat
 
     # Stats persisted accurately and temp file cleaned up (per-PID tmp naming)
     snap = v2_overlay.get_conversion_stats()
-    assert snap["overlay_version"] == "v2_batched_async"
+    assert snap["overlay_version"].startswith("v2_batched_async")
     assert snap["converted_requests"] == 1
     assert snap["converted_indexer_blocks"] == 2222
     assert snap["converted_mla_blocks"] == 7979
