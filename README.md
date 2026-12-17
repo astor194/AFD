@@ -67,6 +67,10 @@
    - **整步单图捕获与 128 槽环形门铃 (`xmesh/`, `kernels/`, `bridge/afd_v2_fused_bench.py`)**：将逐层 75 图收束为单微批整步单张 Graph，配合 `xmesh_prewarm_proxy_slot_tensors` 全槽预建与 `xmesh_prewarm_triton_kernels` 预热、Mapped-Host GPU 门铃及 `scope="sys"` 探测回退，消除异构端图捕获挂起。
    - **端到端 `vllm serve` 双端图捕获 + `MTP-4` (`bridge/xmesh_afd_connector_v2.py`, `bridge/sitecustomize.py`, `bridge/e2e/`)**：移除图捕获内 `torch.tensor()` 同步、扩展静态 GPU 缓冲区与 `60s` 看门狗非零错码硬拦截，支持 `v0.32` / `v0.34` 双端 ABI、`MTP` 投机解码多步步长及 PD+AFD / 动态早溢出协同代理。
 
+7. **R8 — Attention `DP8/16×TP1` & Cross-Version Mooncake Compat (`bridge/`, `overlay/mooncake_cross_version_compat.py`, `bridge/e2e/run_r8_e2e.sh`)**
+   - **Attention 侧 `DP8/16×TP1` 并发扩容 (`bridge/e2e/start_a_vllm.sh`, `bridge/xmesh_afd_connector_v2.py`)**：消除 `TP=8` 下 8 份 KV 副本冗余，扩展 `_static_f_u_cap` 上限并统一 `DP=8/16, TP=1` 下 FFN CUDAGraph key (`[B]*8`/`[B]*16`) 与 1:1 PCIe IB 亲和绑定。
+   - **跨大版本 Mooncake 协议兼容垫片 (`overlay/mooncake_cross_version_compat.py`, `bridge/sitecustomize.py`)**：独立于 `afd_plugin` 在入口激活，拦截旧版 Producer 缺失 `_decode_heartbeat` 导致的 `MooncakeLeaseHeartbeat` 异常并自动挂载 `pull_adapter` + 反向 FP8 格式转换，打通跨版本跨厂商 `1P -> 16A <-> 8F` 推理链路。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）

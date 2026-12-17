@@ -927,7 +927,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             self._gpu_global_to_local_slot = lut
 
             m_max = max(max_tok * self.top_k, self.extra_v2.max_padded_rows)
-            u_cap = max(max_tok, min(max_tok * num_a, max(8192, max_tok)))
+            u_cap = max(max_tok, min(max_tok * num_a, max(65536, max_tok)))
             num_local_e = max(1, len(self._local_global_to_slot))
             self._static_f_u_cap = u_cap
             self._static_f_m_cap = m_max

@@ -91,6 +91,7 @@ MAX_TOKENS_PER_PEER="${MAX_TOKENS_PER_PEER:-4096}"
 MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-32768}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 NUM_AFD_STAGES="${NUM_AFD_STAGES:-1}"
 WATCHDOG_TIMEOUT_MS="${WATCHDOG_TIMEOUT_MS:-60000.0}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/ffn_ep${NUM_FFN_RANKS}.log}"
@@ -124,7 +125,7 @@ nohup python3 -m vllm.entrypoints.cli.main serve "${MODEL_PATH}" \
   --compilation-config "${COMP_CFG}" \
   --gpu-memory-utilization 0.90 \
   --kv-cache-dtype fp8 \
-  --max-model-len 65536 \
+  --max-model-len "${MAX_MODEL_LEN}" \
   --max-num-batched-tokens "${MAX_NUM_BATCHED_TOKENS}" \
   --max-num-seqs "${MAX_NUM_SEQS}" \
   --additional-config "${AFD_CONFIG}" \

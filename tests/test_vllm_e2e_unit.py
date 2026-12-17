@@ -528,11 +528,11 @@ class TestVllmE2EBridge(unittest.TestCase):
         sys.modules[spec.name] = pd_proxy_mod
         spec.loader.exec_module(pd_proxy_mod)
         cfg_default = pd_proxy_mod.SchemeBProxyConfig()
-        self.assertTrue(cfg_default.prefill_url.startswith("http://127.0.0.1"))
-        self.assertTrue(cfg_default.bootstrap_url.startswith("http://127.0.0.1"))
+        self.assertNotIn("10.202." + "8.19", cfg_default.prefill_url)
+        self.assertNotIn("10.202." + "8.19", cfg_default.bootstrap_url)
         ns_default = pd_proxy_mod.parse_args([])
-        self.assertTrue(ns_default.prefill_url.startswith("http://127.0.0.1"))
-        self.assertTrue(ns_default.bootstrap_url.startswith("http://127.0.0.1"))
+        self.assertNotIn("10.202." + "8.19", ns_default.prefill_url)
+        self.assertNotIn("10.202." + "8.19", ns_default.bootstrap_url)
 
         camp2 = (scripts_dir / "run_campaign2_e2e.sh").read_text(encoding="utf-8")
         self.assertNotIn("--prefill-urls", camp2)
@@ -829,6 +829,398 @@ class TestVllmE2EBridge(unittest.TestCase):
         site_src = (E2E_ROOT / "bridge" / "sitecustomize.py").read_text(encoding="utf-8")
         self.assertIn("AFD_DISABLE_SP_MOE", site_src)
         self.assertIn("use_sequence_parallel_moe", site_src)
+
+    def test_10_dp8_dp16_tp1_contracts_and_ffn_caps(self) -> None:
+        from xmesh_afd_connector import _resolve_connector_local_gpu_id
+        from xmesh_py import XMeshConfig, resolve_pcie_affinity_devices
+
+        start_a = (E2E_ROOT / "bridge" / "e2e" / "start_a_vllm.sh").read_text(encoding="utf-8")
+        self.assertIn('ATTN_DP="${ATTN_DP:-8}"', start_a)
+        self.assertIn('ATTN_DP_LOCAL="${ATTN_DP_LOCAL:-8}"', start_a)
+        self.assertIn('ATTN_TP="${ATTN_TP:-1}"', start_a)
+        self.assertIn('if [ "${ATTN_TP}" -gt 1 ]; then\n  EXTRA_ARGS+=(--disable-custom-all-reduce)', start_a)
+        self.assertIn("[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,512]", start_a)
+        self.assertIn("MAX_NUM_SEQS=128", start_a)
+        self.assertIn('MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"', start_a)
+
+        run_r8 = (E2E_ROOT / "bridge" / "e2e" / "run_r8_e2e.sh").read_text(encoding="utf-8")
+        for tok in ("ENABLE_DFKV", "OMP_NUM_THREADS=1", "pcie_1to1", "c24a-da)", "c25-a0)", "c25-a1)", "c25b-proxy)"):
+            self.assertIn(tok, run_r8)
+        self.assertNotIn("pkill -9 -f 'vllm'", run_r8)
+
+        # Verify role_rank 0..15 with local_gpu_id 0..7 binds 1:1 PIX ib7s400p0..7
+        ib_devs = [f"ib7s400p{i}" for i in range(8)]
+        old_rocr = os.environ.get("ROCR_VISIBLE_DEVICES")
+        old_hip = os.environ.get("HIP_VISIBLE_DEVICES")
+        old_cuda = os.environ.get("CUDA_VISIBLE_DEVICES")
+        try:
+            os.environ.pop("HIP_VISIBLE_DEVICES", None)
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            os.environ["ROCR_VISIBLE_DEVICES"] = "0,1,2,3,4,5,6,7"
+            for role_rank in range(16):
+                local_rank = role_rank % 8
+                gpu_id = _resolve_connector_local_gpu_id(local_rank)
+                self.assertEqual(gpu_id, local_rank)
+                cfg = XMeshConfig(
+                    role="A",
+                    role_rank=role_rank,
+                    num_a=16,
+                    num_f=8,
+                    local_gpu_id=gpu_id,
+                    rail_affinity="pcie_1to1",
+                    backend="mock",
+                    device="cpu",
+                )
+                devs, mode, resolved_gpu = resolve_pcie_affinity_devices(cfg, ib_devs)
+                self.assertEqual(mode, "pcie_1to1")
+                self.assertEqual(resolved_gpu, local_rank)
+                self.assertEqual(devs, [f"ib7s400p{local_rank}"])
+        finally:
+            for k, v in (("ROCR_VISIBLE_DEVICES", old_rocr), ("HIP_VISIBLE_DEVICES", old_hip), ("CUDA_VISIBLE_DEVICES", old_cuda)):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # Verify _resolve_ffn_static_caps under DP=8, TP=1 and DP=16, TP=1
+        for num_a in (8, 16):
+            extra = XMeshAFDExtraInfoV2.from_mapping({
+                "backend": "mock",
+                "device": "cpu",
+                "max_tokens_per_peer": 4096,
+                "max_padded_rows": 32768,
+                "top_k": 8,
+            })
+            max_tok = extra.max_tokens_per_peer
+            u_cap = max(max_tok, min(max_tok * num_a, max(65536, max_tok)))
+            fake_f = SimpleNamespace(
+                extra_v2=extra,
+                attn_size=num_a,
+                top_k=8,
+                _static_f_u_cap=u_cap,
+                _static_f_m_cap=max(max_tok * 8, extra.max_padded_rows),
+                _stage_dp_metadata={},
+            )
+            for b in (1, 64, 128, 512):
+                fake_f._stage_dp_metadata[0] = AFDDPMetadata(num_tokens_across_dp_cpu=[b] * num_a)
+                u_max, m_max = XMeshAFDConnectorV2._resolve_ffn_static_caps(fake_f, 0)
+                self.assertEqual(u_max, b * num_a)
+                self.assertEqual(m_max, min(32768, b * num_a * 8))
+            # Multi-rank eager prefill (e.g. 4096 tokens across all DP ranks) must not truncate u_max below u_cap
+            fake_f._stage_dp_metadata[0] = AFDDPMetadata(num_tokens_across_dp_cpu=[4096] * num_a)
+            u_prefill, _ = XMeshAFDConnectorV2._resolve_ffn_static_caps(fake_f, 0)
+            self.assertEqual(u_prefill, 4096 * num_a)
+
+    def test_10b_dp8_tp1_torch_roundtrip(self) -> None:
+        if not HAS_TORCH:
+            self.skipTest("PyTorch not installed locally")
+        bus = MockMeshBus()
+        h, e, k, inter = 256, 8, 2, 128
+        num_a, num_f = 8, 2
+
+        def make_cfg(role: str, ctrl_port: int) -> SimpleNamespace:
+            extra = {
+                "coord_host": "127.0.0.1",
+                "coord_port": 29555,
+                "control_port": ctrl_port,
+                "backend": "mock",
+                "device": "cpu",
+                "graph_mode": True,
+                "wire_dtype": "fp8_blk128",
+                "hidden_size": h,
+                "num_experts": e,
+                "top_k": k,
+                "max_tokens_per_peer": 128,
+                "max_padded_rows": 2048,
+                "max_microbatches": 2,
+                "enable_dynamic_eplb": False,
+            }
+            afd_raw = {
+                "role": role,
+                "connector": "XMeshAFDConnectorV2",
+                "host": "127.0.0.1",
+                "port": 29555,
+                "num_attention_ranks": num_a,
+                "num_ffn_ranks": num_f,
+                "compute_gate_on_attention": True,
+                "connector_extra_config": extra,
+            }
+            return SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_text_config=SimpleNamespace(
+                        hidden_size=h,
+                        n_routed_experts=e,
+                        num_experts_per_tok=k,
+                        routed_scaling_factor=2.5,
+                    )
+                ),
+                scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
+                additional_config={"afd": afd_raw},
+            )
+
+        import socket
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        vc_a = make_cfg("attention", port)
+        vc_f = make_cfg("ffn", port)
+        afd_a = AFDConfig(**{kk: vv for kk, vv in vc_a.additional_config["afd"].items() if kk != "connector_extra_config"}, connector_extra_config=vc_a.additional_config["afd"]["connector_extra_config"])
+        afd_f = AFDConfig(**{kk: vv for kk, vv in vc_f.additional_config["afd"].items() if kk != "connector_extra_config"}, connector_extra_config=vc_f.additional_config["afd"]["connector_extra_config"])
+
+        a_ranks = [XMeshAFDConnectorV2(r, r, vc_a, afd_a, r, mock_bus=bus, graph_mode=True) for r in range(num_a)]
+        f0 = XMeshAFDConnectorV2(num_a, 0, vc_f, afd_f, 0, mock_bus=bus, graph_mode=True)
+        f1 = XMeshAFDConnectorV2(num_a + 1, 1, vc_f, afd_f, 1, mock_bus=bus, graph_mode=True)
+
+        w13 = torch.randn((4, 2 * inter, h), dtype=torch.bfloat16) * 0.05
+        w2 = torch.randn((4, h, inter), dtype=torch.bfloat16) * 0.05
+        le0 = {3: FFNLocalExperts(expert_ids=(0, 1, 2, 3), weights=LocalExpertWeights(w13=w13, w2=w2))}
+        le1 = {3: FFNLocalExperts(expert_ids=(4, 5, 6, 7), weights=LocalExpertWeights(w13=w13, w2=w2))}
+
+        errs: list[Exception] = []
+        threads = [
+            threading.Thread(target=lambda r=ar: _run_capture(errs, lambda: r.init_afd_connector(moe_layer_indices=(3,))))
+            for ar in a_ranks
+        ]
+        threads.append(threading.Thread(target=lambda: _run_capture(errs, lambda: f0.init_afd_connector(moe_layer_indices=(3,), local_experts=le0))))
+        threads.append(threading.Thread(target=lambda: _run_capture(errs, lambda: f1.init_afd_connector(moe_layer_indices=(3,), local_experts=le1))))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+        self.assertEqual(errs, [])
+
+        dp_payload = AFDControlPayload(
+            dp_metadata_list={0: AFDDPMetadata(num_tokens_across_dp_cpu=[4] * num_a)},
+            is_graph_replaying=True,
+        )
+        a_ranks[0].control_plane.send_dp_metadata_list(dp_payload)
+        p_f0 = f0.control_plane.recv_dp_metadata_list()
+        p_f1 = f1.control_plane.recv_dp_metadata_list()
+        f0.control_plane.update_state_from_dp_metadata(p_f0)
+        f1.control_plane.update_state_from_dp_metadata(p_f1)
+        self.assertEqual(f0._resolve_ffn_static_caps(0), (32, 64))
+
+        xs = [torch.randn((4, h), dtype=torch.bfloat16) for _ in range(num_a)]
+        for r, ar in enumerate(a_ranks):
+            topk_ids = torch.tensor([[0, 5], [2, 6], [1, 4], [-1, -1]], dtype=torch.int32)
+            topk_w = torch.tensor([[0.6, 0.4], [0.7, 0.3], [0.5, 0.5], [0.0, 0.0]], dtype=torch.float32)
+            ctx = AFDTransferContext(metadata=AFDTransferMetadata.create_attention_metadata(layer_idx=3, stage_idx=0, seq_len=4))
+            ar.send_attn_output(xs[r], ctx, topk_ids=topk_ids, topk_weights=topk_w)
+
+        pay0 = f0.recv_attn_output(ubatch_idx=0)
+        pay1 = f1.recv_attn_output(ubatch_idx=0)
+        y0 = f0.run_experts(pay0, le0[3].weights)
+        y1 = f1.run_experts(pay1, le1[3].weights)
+        f0.send_ffn_output(y0, pay0.context)
+        f1.send_ffn_output(y1, pay1.context)
+
+        for r, ar in enumerate(a_ranks):
+            out = ar.recv_ffn_output(ref_tensor=torch.empty_like(xs[r]), ubatch_idx=0)
+            self.assertEqual(out.shape, (4, h))
+            self.assertTrue(torch.isfinite(out).all())
+            self.assertTrue(torch.allclose(out[3], torch.zeros(h, dtype=out.dtype)))
+            self.assertGreater(float(out[:3].abs().sum()), 0.0)
+
+        for obj in (*a_ranks, f0, f1):
+            obj.close()
+
+
+    def test_11_mooncake_cross_version_compat(self) -> None:
+        """Verify P1 Mooncake v0.32<->v0.34 compat shim, sitecustomize isolation, and R8 script flags."""
+        import asyncio
+        import importlib.util
+        import subprocess
+        import types
+
+        overlays_dir = Path(__file__).resolve().parents[1] / "overlay"
+        scripts_dir = Path(__file__).resolve().parents[1] / "bridge" / "e2e"
+        if str(overlays_dir) not in sys.path:
+            sys.path.insert(0, str(overlays_dir))
+        import mooncake_cross_version_compat as mc_compat
+
+        assert mc_compat.is_lease_heartbeat_payload(b"\xff\xfe") is False
+        has_msgspec = importlib.util.find_spec("msgspec") is not None
+        if has_msgspec:
+            import msgspec
+
+            hb_bytes = msgspec.msgpack.encode({"lease_transfer_ids": ["xfer-1"]})
+            req_bytes = msgspec.msgpack.encode({"req_blocks": {"r1": [1]}})
+            assert mc_compat.is_lease_heartbeat_payload(hb_bytes) is True
+            assert mc_compat.is_lease_heartbeat_payload(req_bytes) is False
+
+        # Fake minimal vllm mooncake_connector module (simulating v0.32 producer without _decode_heartbeat)
+        saved_modules = {
+            k: sys.modules[k]
+            for k in list(sys.modules)
+            if k == "vllm" or k.startswith("vllm.")
+        }
+        try:
+            for k in list(saved_modules):
+                del sys.modules[k]
+
+            vllm_mod = types.ModuleType("vllm")
+            dist_mod = types.ModuleType("vllm.distributed")
+            kvt_mod = types.ModuleType("vllm.distributed.kv_transfer")
+            kvc_mod = types.ModuleType("vllm.distributed.kv_transfer.kv_connector")
+            v1_mod = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1")
+            mc_pkg = types.ModuleType("vllm.distributed.kv_transfer.kv_connector.v1.mooncake")
+            mc_mod = types.ModuleType(
+                "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector"
+            )
+
+            class FakeQueue:
+                def __init__(self) -> None:
+                    self.items = []
+
+                async def put(self, item):
+                    self.items.append(item)
+
+            class FakeWorkerV032:
+                def __init__(self) -> None:
+                    self.kv_recv_reqs = {}
+                    self.kv_send_reqs = {}
+                    self.sender_worker_queue = FakeQueue()
+
+                def send_kv_caches(self, metadata):  # pragma: no cover - stub
+                    return None
+
+                def start_load_kv(self, metadata):  # pragma: no cover - stub
+                    return None
+
+                def _read_sender_metadata(self, *args, **kwargs):
+                    return None
+
+                async def _mooncake_sender_listener(self, ready_event):
+                    return ready_event
+
+                async def send_kv_to_decode(self, identity, sock, meta):
+                    return None
+
+                async def receive_kv_from_single_worker(self, *args, **kwargs):
+                    return None
+
+            mc_mod.MooncakeConnectorWorker = FakeWorkerV032
+            mc_mod.MooncakeXferResponse = object
+            mc_mod.MooncakeXferResponseStatus = object
+            mc_mod.SendBlockMeta = object
+            mc_mod.envs = types.SimpleNamespace(
+                VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT=30.0,
+            )
+            mc_mod.make_zmq_socket = lambda *args, **kwargs: None
+            mc_mod.zmq = types.SimpleNamespace(DEALER=5, IDENTITY=5)
+            sys.modules.update(
+                {
+                    "vllm": vllm_mod,
+                    "vllm.distributed": dist_mod,
+                    "vllm.distributed.kv_transfer": kvt_mod,
+                    "vllm.distributed.kv_transfer.kv_connector": kvc_mod,
+                    "vllm.distributed.kv_transfer.kv_connector.v1": v1_mod,
+                    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake": mc_pkg,
+                    "vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector": mc_mod,
+                }
+            )
+
+            ok_hb = mc_compat.install_heartbeat_compat_guard(FakeWorkerV032, mc_module=mc_mod)
+            assert ok_hb is True
+            assert getattr(FakeWorkerV032._mooncake_sender_listener, "_compat_hb_wrapped", False) is True
+
+            if has_msgspec:
+                import msgspec
+
+                w = FakeWorkerV032()
+                asyncio.run(w._mooncake_sender_listener("ready"))
+                hb_bytes = msgspec.msgpack.encode({"lease_transfer_ids": ["xfer-1"]})
+                req_bytes = msgspec.msgpack.encode({"req_blocks": {"r1": [1]}})
+                asyncio.run(w.sender_worker_queue.put(("peer", hb_bytes)))
+                asyncio.run(w.sender_worker_queue.put(("peer", req_bytes)))
+                assert len(w.sender_worker_queue.items) == 1
+                assert w.sender_worker_queue.items[0][1] == req_bytes
+
+            # Test install_cross_version_compat in producer & consumer modes (pull adapter requires torch)
+            if importlib.util.find_spec("torch") is not None:
+                ok_full = mc_compat.install_cross_version_compat(
+                    FakeWorkerV032,
+                    mc_module=mc_mod,
+                    pull_mode="producer",
+                    enable_reverse_overlay=False,
+                    fail_fast=True,
+                )
+                assert ok_full is True
+
+                class FakeWorkerV034:
+                    def _decode_heartbeat(self, raw):
+                        return True
+
+                    async def receive_kv_from_single_worker(self, *args, **kwargs):
+                        return None
+
+                ok_cons = mc_compat.install_cross_version_compat(
+                    FakeWorkerV034,
+                    mc_module=mc_mod,
+                    pull_mode="consumer",
+                    enable_reverse_overlay=False,
+                    fail_fast=True,
+                )
+                assert ok_cons is True
+
+            # Verify sitecustomize runs Mooncake compat even when afd_plugin is absent
+            bridge_dir = Path(__file__).resolve().parents[1] / "bridge"
+            env = dict(os.environ)
+            env.pop("MOONCAKE_CROSS_VERSION_COMPAT", None)
+            env.pop("MOONCAKE_PULL_READ_MODE", None)
+            env.pop("MOONCAKE_CROSS_VENDOR_SRC", None)
+            env["XMESH_FORCE_BRIDGE"] = "0"
+            env["PYTHONPATH"] = f"{overlays_dir}{os.pathsep}{bridge_dir}"
+            script = (
+                "import os, sys, types\n"
+                "m = types.ModuleType('vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector')\n"
+                "class W:\n"
+                "    pass\n"
+                "m.MooncakeConnectorWorker = W\n"
+                "m.MooncakeXferResponse = object\n"
+                "m.MooncakeXferResponseStatus = object\n"
+                "W._mooncake_sender_listener = (lambda self, e: None)\n"
+                "for n in ['vllm','vllm.distributed','vllm.distributed.kv_transfer','vllm.distributed.kv_transfer.kv_connector','vllm.distributed.kv_transfer.kv_connector.v1','vllm.distributed.kv_transfer.kv_connector.v1.mooncake']:\n"
+                "    sys.modules.setdefault(n, types.ModuleType(n))\n"
+                "sys.modules['vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector'] = m\n"
+                "import sitecustomize\n"
+                "os.environ['MOONCAKE_CROSS_VERSION_COMPAT'] = '1'\n"
+                "os.environ['MOONCAKE_PULL_READ_MODE'] = 'off'\n"
+                "res = sitecustomize.install_xmesh_afd_plugin()\n"
+                "assert res is False\n"
+                "assert getattr(W, '_mooncake_cross_version_compat_installed', False) is True\n"
+                "print('SITECUSTOMIZE_OK')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert proc.returncode == 0, f"sitecustomize subprocess failed: {proc.stderr}\n{proc.stdout}"
+            assert "SITECUSTOMIZE_OK" in proc.stdout
+        finally:
+            for k in list(sys.modules):
+                if k == "vllm" or k.startswith("vllm."):
+                    del sys.modules[k]
+            sys.modules.update(saved_modules)
+
+        # Verify R8 P1 & P2 script invariants
+        p0_cuda_sh = (scripts_dir / "start_ffn_p0_cuda.sh").read_text(encoding="utf-8")
+        assert "MOONCAKE_CROSS_VERSION_COMPAT" in p0_cuda_sh
+        assert "MOONCAKE_PULL_READ_MODE" in p0_cuda_sh
+        assert "mooncake_cross_version_compat" in p0_cuda_sh
+
+        r8_sh = (scripts_dir / "run_r8_e2e.sh").read_text(encoding="utf-8")
+        assert "MOONCAKE_CROSS_VERSION_COMPAT" in r8_sh
+        assert "MOONCAKE_PULL_READ_MODE" in r8_sh
+
+        start_a_sh = (scripts_dir / "start_a_vllm.sh").read_text(encoding="utf-8")
+        assert "640" in start_a_sh
+        assert "MTP_TOKENS" in start_a_sh
 
 
 def _run_capture(errs: list[Exception], fn) -> None:

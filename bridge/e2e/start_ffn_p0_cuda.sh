@@ -13,6 +13,8 @@ fi
 pkill -9 -f 'vllm serve|VLLM::|api_server|vllm\.entrypoints' || true
 sleep 2
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+E2E_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 mkdir -p /tmp/vllm_e2e_logs
 export PYTHONHASHSEED=0
 export PYTHONDONTWRITEBYTECODE=1
@@ -31,6 +33,7 @@ export KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 export GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.92}"
 export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-16384}"
 export MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+export MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 export ENABLE_MTP="${ENABLE_MTP:-1}"
 export MTP_TOKENS="${MTP_TOKENS:-3}"
 export ENABLE_EPLB="${ENABLE_EPLB:-1}"
@@ -41,9 +44,18 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_SERVER_DEV_MODE=1
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6}"
 
+export MOONCAKE_CROSS_VERSION_COMPAT="${MOONCAKE_CROSS_VERSION_COMPAT:-0}"
+export MOONCAKE_PULL_READ_MODE="${MOONCAKE_PULL_READ_MODE:-}"
+
 PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
 NCCL_ROOT=$(python3 -c "import nvidia.nccl; print(nvidia.nccl.__path__[0])")
 export LD_LIBRARY_PATH="${NCCL_ROOT}/lib:${PKG_PATH}/mooncake:${LD_LIBRARY_PATH:-}"
+
+if [ "${MOONCAKE_CROSS_VERSION_COMPAT}" = "1" ]; then
+  export MOONCAKE_PULL_READ_MODE="${MOONCAKE_PULL_READ_MODE:-producer}"
+  export PYTHONPATH="${E2E_ROOT}/bridge_v2:${E2E_ROOT}/overlays:${PYTHONPATH:-}"
+  python3 -c "import sitecustomize, mooncake_cross_version_compat; assert mooncake_cross_version_compat.install_if_enabled(fail_fast=True)"
+fi
 
 EXTRA_ARGS=()
 if [ "${ENABLE_EPLB}" = "1" ]; then
@@ -72,7 +84,7 @@ nohup vllm serve "${MODEL_PATH}" \
   --trust-remote-code \
   --kv-cache-dtype "${KV_CACHE_DTYPE}" \
   --block-size 64 \
-  --max-model-len 65536 \
+  --max-model-len "${MAX_MODEL_LEN}" \
   --prefix-caching-hash-algo sha256 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

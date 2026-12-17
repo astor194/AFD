@@ -38,6 +38,7 @@ MODEL_PATH="${MODEL_PATH:-${MODEL_DIR:-/models/GLM-5.3}}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-32768}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-128}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 ENABLE_MOONCAKE_KV="${ENABLE_MOONCAKE_KV:-1}"
 MTP_TOKENS="${MTP_TOKENS:-3}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/p0_${PORT}.log}"
@@ -62,7 +63,7 @@ nohup vllm serve "${MODEL_PATH}" \
   --gpu-memory-utilization "${GPU_MEM_UTIL}" \
   --kv-cache-dtype fp8 \
   --block-size 64 \
-  --max-model-len 65536 \
+  --max-model-len "${MAX_MODEL_LEN}" \
   --prefix-caching-hash-algo sha256 \
   --enable-prefix-caching \
   --enable-chunked-prefill \

@@ -4,7 +4,8 @@ set -Eeuo pipefail
 # Start Attention-side vLLM 0.34.0 (ROCm) with XMeshAFDConnectorV2 on attn-0/attn-1.
 # Supports:
 #   - 2-node 8A [attn-0] <-> 8F [ffn-1]: ATTN_DP=1 ATTN_DP_LOCAL=1 ATTN_DP_START_RANK=0 ATTN_TP=8 NUM_ATTENTION_RANKS=8 NUM_FFN_RANKS=8
-#   - 3-node 16A [attn-0+attn-1] <-> 8F [ffn-1]: ATTN_DP=2 ATTN_DP_LOCAL=1 ATTN_DP_START_RANK=0|1 ATTN_TP=8 NUM_ATTENTION_RANKS=16 NUM_FFN_RANKS=8
+#   - Single-node DP8xTP1 8A [attn-1] <-> 8F [ffn-1] (C24a): ATTN_DP=8 ATTN_DP_LOCAL=8 ATTN_DP_START_RANK=0 ATTN_TP=1 NUM_ATTENTION_RANKS=8 NUM_FFN_RANKS=8
+#   - Dual-node DP16xTP1 16A [attn-0+attn-1] <-> 8F [ffn-1] (C25): ATTN_DP=16 ATTN_DP_LOCAL=8 ATTN_DP_START_RANK=0|8 ATTN_TP=1 NUM_ATTENTION_RANKS=16 NUM_FFN_RANKS=8
 #   - P/D+AFD mode (ENABLE_MOONCAKE_KV=1): acts as Mooncake kv_consumer receiving KV from P node.
 
 export ENABLE_DFKV="${ENABLE_DFKV:-0}"
@@ -60,10 +61,10 @@ export XMESH_KERNELS_DIR="${E2E_ROOT}/kernels"
 export BRIDGE_DIR="${E2E_ROOT}/bridge_v2"
 export ENABLE_MTP="${ENABLE_MTP:-0}"
 
-ATTN_DP="${ATTN_DP:-1}"
-ATTN_DP_LOCAL="${ATTN_DP_LOCAL:-1}"
+ATTN_DP="${ATTN_DP:-8}"
+ATTN_DP_LOCAL="${ATTN_DP_LOCAL:-8}"
 ATTN_DP_START_RANK="${ATTN_DP_START_RANK:-0}"
-ATTN_TP="${ATTN_TP:-8}"
+ATTN_TP="${ATTN_TP:-1}"
 
 export NCCL_IB_DISABLE=1
 export NCCL_SHM_DISABLE=0
@@ -98,8 +99,15 @@ GRAPH_MODE="${GRAPH_MODE:-true}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 MAX_TOKENS_PER_PEER="${MAX_TOKENS_PER_PEER:-4096}"
 MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-32768}"
-MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
+if [ -z "${MAX_NUM_SEQS:-}" ]; then
+  if [ "${ATTN_TP}" -eq 1 ]; then
+    MAX_NUM_SEQS=128
+  else
+    MAX_NUM_SEQS=256
+  fi
+fi
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.90}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-fp8}"
 NUM_AFD_STAGES="${NUM_AFD_STAGES:-1}"
@@ -108,11 +116,25 @@ HEADLESS="${HEADLESS:-0}"
 ENABLE_MOONCAKE_KV="${ENABLE_MOONCAKE_KV:-0}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/attn_${PORT}.log}"
 
+if [ "${ATTN_TP}" -eq 1 ]; then
+  if [ "${MTP_TOKENS:-3}" -ge 4 ]; then
+    DEFAULT_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,512,640]'
+  else
+    DEFAULT_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,512]'
+  fi
+else
+  DEFAULT_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]'
+fi
+CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-${DEFAULT_CAPTURE_SIZES}}"
+
 AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\"}"
 AFD_CONFIG="{\"afd\":{\"role\":\"attention\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
-COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]}'
+COMP_CFG="{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":${CUDAGRAPH_CAPTURE_SIZES}}"
 
 EXTRA_ARGS=()
+if [ "${ATTN_TP}" -gt 1 ]; then
+  EXTRA_ARGS+=(--disable-custom-all-reduce)
+fi
 if [ "${ENFORCE_EAGER}" = "1" ]; then
   EXTRA_ARGS+=(--enforce-eager)
 fi
@@ -147,13 +169,12 @@ nohup vllm serve "${MODEL_PATH}" \
   --data-parallel-size "${ATTN_DP}" \
   --tensor-parallel-size "${ATTN_TP}" \
   --enable-expert-parallel \
-  --disable-custom-all-reduce \
   --moe-backend auto \
   --compilation-config "${COMP_CFG}" \
   --gpu-memory-utilization "${GPU_MEM_UTIL}" \
   --kv-cache-dtype "${KV_CACHE_DTYPE}" \
   --block-size 64 \
-  --max-model-len 65536 \
+  --max-model-len "${MAX_MODEL_LEN}" \
   --enable-prefix-caching \
   --prefix-caching-hash-algo sha256 \
   --enable-chunked-prefill \

@@ -21,7 +21,7 @@ _THIS_DIR = str(Path(__file__).resolve().parent)
 _DEFAULT_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
 _FALLBACK_XMESH_DIR = str(Path(__file__).resolve().parent.parent / "xmesh")
 _DEFAULT_KERNELS_DIR = str(Path(__file__).resolve().parent.parent / "kernels")
-_DEFAULT_OVERLAYS_DIR = str(Path(__file__).resolve().parent.parent / "overlays")
+_DEFAULT_OVERLAYS_DIR = str(Path(__file__).resolve().parent.parent / "overlay")
 
 
 def _ensure_paths() -> None:
@@ -39,9 +39,37 @@ def _append_unique(tup: tuple[str, ...], *items: str) -> tuple[str, ...]:
     return tuple(lst)
 
 
+def install_mooncake_compat(*, fail_fast: bool = True) -> bool:
+    """Install Mooncake cross-version / cross-vendor shims independently of afd_plugin."""
+    _ensure_paths()
+    compat_on = os.environ.get("MOONCAKE_CROSS_VERSION_COMPAT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    pull_mode = os.environ.get("MOONCAKE_PULL_READ_MODE", "").strip()
+    src_env = os.environ.get("MOONCAKE_CROSS_VENDOR_SRC", "").strip().lower()
+    if not compat_on and not pull_mode and src_env != "cuda_fn":
+        return False
+    try:
+        import mooncake_cross_version_compat  # type: ignore[import-not-found]
+
+        return mooncake_cross_version_compat.install_if_enabled(fail_fast=fail_fast)
+    except Exception as exc:
+        print(
+            f"[sitecustomize] WARNING: mooncake_cross_version_compat failed: {exc}",
+            file=sys.stderr,
+        )
+        if fail_fast:
+            raise
+        return False
+
+
 def install_xmesh_afd_plugin() -> bool:
     """Register XMeshAFDConnector and apply dual-ABI patches idempotently."""
     _ensure_paths()
+    install_mooncake_compat(fail_fast=True)
 
     try:
         import afd_plugin.config as afd_cfg
@@ -246,15 +274,8 @@ def install_xmesh_afd_plugin() -> bool:
         except Exception:
             pass
 
-    # 6. Optional C23a reverse cross-vendor Mooncake overlay (ffn-0 CUDA -> attn-0/attn-1 ROCm)
-    if os.environ.get("MOONCAKE_CROSS_VENDOR_SRC", "").strip().lower() == "cuda_fn":
-        try:
-            import mooncake_cross_vendor_reverse_overlay  # type: ignore[import-not-found]
-
-            mooncake_cross_vendor_reverse_overlay.install_if_enabled(fail_fast=True)
-        except Exception as exc:
-            print(f"[sitecustomize] WARNING: mooncake_cross_vendor_reverse_overlay failed: {exc}", file=sys.stderr)
-            raise
+    # 6. Cross-version / cross-vendor Mooncake hooks are installed by install_mooncake_compat()
+    #    at entry so P0 (`ffn-0`, without afd_plugin) and A (`attn-0/attn-1`, with afd_plugin) both activate.
 
     return True
 
