@@ -1,0 +1,51 @@
+# DingoRouter Cell-Level Routing & 50ms Watchdog Fast-Fail Configuration (56-GPU Cell)
+router:
+  name: dingo-router-cell-56gpu
+  listen: 0.0.0.0:8000
+  prefill_policy: least_inflight
+  decode_policy: prefix_least_inflight
+  prefix_affinity:
+    hash_algo: blake2b
+    prefix_window_chars: 8192
+    max_inflight_skew_reqs: 8
+  prefill_endpoints:
+    - url: "http://${PREFILL_HOST}:8100"
+      bootstrap_url: "http://${PREFILL_HOST}:8998"
+  decode_a_groups:
+    - group_id: 0
+      url: "http://${ATTN_HOST_0}:8200"
+      health_path: /health
+      metrics_path: /metrics
+    - group_id: 1
+      url: "http://${ATTN_HOST_1}:8201"
+      health_path: /health
+      metrics_path: /metrics
+    - group_id: 2
+      url: "http://${ATTN_HOST_2}:8202"
+      health_path: /health
+      metrics_path: /metrics
+    - group_id: 3
+      url: "http://${ATTN_HOST_3}:8203"
+      health_path: /health
+      metrics_path: /metrics
+    - group_id: 4
+      url: "http://${ATTN_HOST_4}:8204"
+      health_path: /health
+      metrics_path: /metrics
+    - group_id: 5
+      url: "http://${ATTN_HOST_5}:8205"
+      health_path: /health
+      metrics_path: /metrics
+
+watchdog:
+  engine: CellHealthWatchdog
+  xmesh_watchdog_timeout_ms: 50.0
+  health_probe_interval_ms: 200
+  unhealthy_threshold_probes: 2  # Sub-second eviction of stalled A-group or Cell
+  on_f_pool_fault:
+    action: evict_cell_and_failover
+    drain_timeout_ms: 1000
+    standby_cell_pool_enabled: true
+  on_a_group_fault:
+    action: quarantine_group_only  # Remaining 5 DP8 A-groups keep serving
+    auto_rejoin_after_healthy_probes: 5

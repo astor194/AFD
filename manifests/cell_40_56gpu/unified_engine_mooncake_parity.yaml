@@ -1,0 +1,47 @@
+# Unified Dual-Vendor Engine & Mooncake Protocol Parity Baseline
+# Eliminates cross-version SegmentDesc deserialization failures and layout_id/heartbeat drift.
+schema_version: 1
+
+parity_baseline:
+  vllm_version: ">=0.34.0"
+  mooncake_transfer_engine_version: ">=0.3.14"
+  afd_connector: XMeshAFDConnectorV2
+  xmesh_wire_dtype: fp8_blk128
+  xmesh_rail_affinity: pcie_1to1
+  enable_dfkv: 0
+
+homogeneous_parity_benefits:
+  - "Both CUDA and ROCm nodes share vLLM >= 0.34.0 MooncakeConnector (native layout_id, LAYOUT_MISS, MooncakeLeaseHeartbeat)."
+  - "Both sides share mooncake-transfer-engine >= 0.3.14 (consistent SegmentDesc JSON schema; native batch_transfer_sync_write and batch_transfer_sync_read both succeed without jsoncpp errors)."
+  - "Zero cross-version ZMQ pull-adapter roundtrips needed when both ends are >= 0.3.14."
+
+cross_vendor_kv_conversion:
+  default_mode: "Mode A (Consumer Async HP Stream + Event.query)"
+  env:
+    MOONCAKE_CROSS_VENDOR_SRC: cuda_fn
+    MOONCAKE_CONVERT_MLA_FP8: "1"
+    MOONCAKE_REVERSE_OVERLAY_V2: "1"
+    MOONCAKE_REVERSE_HIGH_PRIORITY_STREAM: "1"
+    MOONCAKE_REVERSE_PREWARM: "1"
+    MOONCAKE_REVERSE_CONVERT_ON_PRODUCER: "0"
+  optional_mode_b_producer_preconvert:
+    description: "Pre-convert e4m3fn -> e4m3fnuz + 16x16 shuffle in an independent staging copy on CUDA Prefill before RDMA transfer so ROCm Decode conversion cost is 0.0 ms."
+    env:
+      MOONCAKE_REVERSE_CONVERT_ON_PRODUCER: "1"
+
+mixed_version_fallback_switches:
+  description: "When rolling-upgrading heterogeneous clusters where Producer is temporarily on vLLM 0.32.0 + mooncake-transfer-engine 0.3.13.post1 and Consumer is on vLLM >= 0.34.0 + mooncake >= 0.3.14:"
+  producer_env:
+    MOONCAKE_CROSS_VERSION_COMPAT: "1"
+    MOONCAKE_PULL_READ_MODE: producer
+    MOONCAKE_REVERSE_OVERLAY_V2: "1"
+  consumer_env:
+    MOONCAKE_CROSS_VERSION_COMPAT: "1"
+    MOONCAKE_PULL_READ_MODE: consumer
+    MOONCAKE_CROSS_VENDOR_SRC: cuda_fn
+    MOONCAKE_CONVERT_MLA_FP8: "1"
+    MOONCAKE_REVERSE_OVERLAY_V2: "1"
+  notes:
+    - "install_heartbeat_compat_guard safely ignores MooncakeLeaseHeartbeat on older vLLM 0.32 producers."
+    - "mooncake_cross_vendor_pull_adapter reverses 0.3.13 write -> 0.3.14 batch_transfer_sync_read over the existing Mooncake ZMQ channel."
+    - "Once Producer upgrades to vLLM >= 0.34.0 and mooncake >= 0.3.14, set MOONCAKE_CROSS_VERSION_COMPAT=0 and unset MOONCAKE_PULL_READ_MODE."

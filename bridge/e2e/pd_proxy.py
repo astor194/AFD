@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import time
@@ -79,13 +80,50 @@ class SchemeBProxyConfig:
     bootstrap_url: str = "http://127.0.0.1:8998"
     decode_urls: tuple[str, ...] = (
         "http://192.0.2.11:8200",
-        "http://192.0.2.12:8200",
+        "http://192.0.2.12:8201",
     )
     dp_policy: str = "least_inflight"  # least_inflight | round_robin
+    decode_policy: str = "prefix_least_inflight"  # prefix_least_inflight | least_inflight | round_robin
+    prefix_chars: int = 8192
+    decode_max_skew_reqs: int = 8
     bootstrap_refresh_s: float = 15.0
     chars_per_token: float = 3.8
     request_timeout_s: float = 1800.0
     static_bootstrap_map: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def extract_prefix_key(req_json: dict[str, Any], *, prefix_chars: int = 8192) -> str:
+    """Extract a stable prefix hash for routing shared prefixes to the same DP8 pool."""
+    if prefix_chars <= 0:
+        return ""
+    prompt = req_json.get("prompt")
+    if isinstance(prompt, str) and prompt:
+        raw = prompt[:prefix_chars].encode("utf-8", errors="ignore")
+        return hashlib.blake2b(raw, digest_size=8).hexdigest()
+    if isinstance(prompt, list) and prompt:
+        if all(isinstance(x, int) for x in prompt):
+            tok_slice = prompt[: max(1, prefix_chars // 4)]
+            raw = ",".join(str(t) for t in tok_slice).encode("utf-8")
+        else:
+            raw = "|".join(str(x) for x in prompt)[:prefix_chars].encode("utf-8", errors="ignore")
+        return hashlib.blake2b(raw, digest_size=8).hexdigest()
+    messages = req_json.get("messages")
+    if isinstance(messages, list) and messages:
+        parts: list[str] = []
+        acc = 0
+        for msg in messages:
+            if isinstance(msg, dict):
+                role = str(msg.get("role", ""))
+                content = msg.get("content", "")
+                txt = content if isinstance(content, str) else str(content)
+                chunk = f"{role}:{txt}"
+                parts.append(chunk)
+                acc += len(chunk)
+                if acc >= prefix_chars:
+                    break
+        raw = "\n".join(parts)[:prefix_chars].encode("utf-8", errors="ignore")
+        return hashlib.blake2b(raw, digest_size=8).hexdigest()
+    return ""
 
 
 def estimate_prompt_tokens(
@@ -148,7 +186,8 @@ class SchemeBDP7PDProxy:
         if not self.decode_urls:
             raise ValueError("At least one decode_url is required")
 
-        self.lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
         self.session: aiohttp.ClientSession | None = None
         self._refresh_task: asyncio.Task[None] | None = None
 
@@ -175,9 +214,22 @@ class SchemeBDP7PDProxy:
             "decode_errors": 0,
             "dp_requests": {},
             "decode_url_requests": {u: 0 for u in self.decode_urls},
+            "prefix_affinity_hits": 0,
+            "prefix_affinity_spills": 0,
             "bootstrap_refreshes": 0,
             "bootstrap_errors": 0,
         }
+
+    @property
+    def lock(self) -> asyncio.Lock:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if self._lock is None or (loop is not None and self._lock_loop is not loop):
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
 
     async def start(self) -> None:
         if aiohttp is None:
@@ -257,7 +309,43 @@ class SchemeBDP7PDProxy:
                 self.stats["bootstrap_errors"] += 1
             raise
 
-    async def acquire_lease(self, est_tokens: int) -> SchemeBLease:
+    def _select_decode_url_locked(self, prefix_key: str) -> str:
+        n_dec = len(self.decode_urls)
+        start_dec = self._decode_rr_cursor % n_dec
+        ordered_dec = [
+            self.decode_urls[(start_dec + i) % n_dec] for i in range(n_dec)
+        ]
+        if self.config.decode_policy == "round_robin" or n_dec == 1:
+            chosen_decode = ordered_dec[0]
+        else:
+            least_decode = min(
+                ordered_dec,
+                key=lambda u: (
+                    self.decode_inflight_reqs.get(u, 0),
+                    self.decode_inflight_tokens.get(u, 0),
+                ),
+            )
+            if self.config.decode_policy == "prefix_least_inflight" and prefix_key:
+                # Rendezvous / HRW hashing for consistent prefix affinity across G independent DP8 pools
+                preferred = max(
+                    self.decode_urls,
+                    key=lambda u: hashlib.blake2b(
+                        f"{prefix_key}:{u}".encode("utf-8"), digest_size=8
+                    ).digest(),
+                )
+                skew = self.decode_inflight_reqs.get(preferred, 0) - self.decode_inflight_reqs.get(least_decode, 0)
+                if skew <= max(0, int(self.config.decode_max_skew_reqs)):
+                    chosen_decode = preferred
+                    self.stats["prefix_affinity_hits"] += 1
+                else:
+                    chosen_decode = least_decode
+                    self.stats["prefix_affinity_spills"] += 1
+            else:
+                chosen_decode = least_decode
+        self._decode_rr_cursor = (self.decode_urls.index(chosen_decode) + 1) % n_dec
+        return chosen_decode
+
+    async def acquire_lease(self, est_tokens: int, *, prefix_key: str = "") -> SchemeBLease:
         if not self.bootstrap_ranks:
             await self.refresh_bootstrap(force=True)
 
@@ -284,19 +372,7 @@ class SchemeBDP7PDProxy:
             self._dp_rr_cursor = (ranks.index(chosen_rank) + 1) % n_ranks
             engine_id = self.bootstrap_ranks[chosen_rank]
 
-            n_dec = len(self.decode_urls)
-            start_dec = self._decode_rr_cursor % n_dec
-            ordered_dec = [
-                self.decode_urls[(start_dec + i) % n_dec] for i in range(n_dec)
-            ]
-            chosen_decode = min(
-                ordered_dec,
-                key=lambda u: (
-                    self.decode_inflight_reqs.get(u, 0),
-                    self.decode_inflight_tokens.get(u, 0),
-                ),
-            )
-            self._decode_rr_cursor = (self.decode_urls.index(chosen_decode) + 1) % n_dec
+            chosen_decode = self._select_decode_url_locked(prefix_key)
 
             self.dp_inflight_reqs[chosen_rank] = (
                 self.dp_inflight_reqs.get(chosen_rank, 0) + 1
@@ -362,6 +438,7 @@ class SchemeBDP7PDProxy:
         async with self.lock:
             return {
                 "dp_policy": self.config.dp_policy,
+                "decode_policy": self.config.decode_policy,
                 "prefill_url": self.prefill_url,
                 "bootstrap_url": self.bootstrap_url,
                 "decode_urls": list(self.decode_urls),
@@ -384,6 +461,8 @@ class SchemeBDP7PDProxy:
             self.stats["decode_errors"] = 0
             self.stats["dp_requests"] = {}
             self.stats["decode_url_requests"] = {u: 0 for u in self.decode_urls}
+            self.stats["prefix_affinity_hits"] = 0
+            self.stats["prefix_affinity_spills"] = 0
             self.stats["bootstrap_refreshes"] = 0
             self.stats["bootstrap_errors"] = 0
 
@@ -488,7 +567,10 @@ class SchemeBDP7PDProxy:
         est_tokens = estimate_prompt_tokens(
             req_json, chars_per_token=self.config.chars_per_token
         )
-        lease = await self.acquire_lease(est_tokens)
+        prefix_key = extract_prefix_key(
+            req_json, prefix_chars=self.config.prefix_chars
+        )
+        lease = await self.acquire_lease(est_tokens, prefix_key=prefix_key)
         fwd_headers = {
             k: v
             for k, v in request.headers.items()
@@ -608,13 +690,16 @@ def create_app(proxy: SchemeBDP7PDProxy) -> web.Application:
 async def run_server(args: argparse.Namespace) -> None:
     decode_urls = tuple(args.decode_url) if args.decode_url else (
         "http://192.0.2.11:8200",
-        "http://192.0.2.12:8200",
+        "http://192.0.2.12:8201",
     )
     config = SchemeBProxyConfig(
         prefill_url=args.prefill_url,
         bootstrap_url=args.bootstrap_url,
         decode_urls=decode_urls,
         dp_policy=args.dp_policy,
+        decode_policy=args.decode_policy,
+        prefix_chars=args.prefix_chars,
+        decode_max_skew_reqs=args.decode_max_skew_reqs,
         bootstrap_refresh_s=args.bootstrap_refresh_s,
         chars_per_token=args.chars_per_token,
         request_timeout_s=args.request_timeout_s,
@@ -653,6 +738,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("least_inflight", "round_robin"),
         default="least_inflight",
     )
+    p.add_argument(
+        "--decode-policy",
+        choices=("prefix_least_inflight", "least_inflight", "round_robin"),
+        default="prefix_least_inflight",
+    )
+    p.add_argument("--prefix-chars", type=int, default=8192)
+    p.add_argument("--decode-max-skew-reqs", type=int, default=8)
     p.add_argument("--bootstrap-refresh-s", type=float, default=15.0)
     p.add_argument("--chars-per-token", type=float, default=3.8)
     p.add_argument("--request-timeout-s", type=float, default=1800.0)

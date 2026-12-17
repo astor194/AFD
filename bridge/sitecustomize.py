@@ -50,7 +50,13 @@ def install_mooncake_compat(*, fail_fast: bool = True) -> bool:
     )
     pull_mode = os.environ.get("MOONCAKE_PULL_READ_MODE", "").strip()
     src_env = os.environ.get("MOONCAKE_CROSS_VENDOR_SRC", "").strip().lower()
-    if not compat_on and not pull_mode and src_env != "cuda_fn":
+    prod_preconv = os.environ.get("MOONCAKE_REVERSE_CONVERT_ON_PRODUCER", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+    if not compat_on and not pull_mode and src_env != "cuda_fn" and not prod_preconv:
         return False
     try:
         import mooncake_cross_version_compat  # type: ignore[import-not-found]
@@ -66,10 +72,35 @@ def install_mooncake_compat(*, fail_fast: bool = True) -> bool:
         return False
 
 
+def install_rocm_mla_sparse_inplace_hook(*, fail_fast: bool = True) -> bool:
+    """Activate GPU in-place draft decode metadata update when ROCM_MLA_SPARSE_INPLACE_DRAFT=1."""
+    _ensure_paths()
+    if os.environ.get("ROCM_MLA_SPARSE_INPLACE_DRAFT", "0").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+    try:
+        import rocm_mla_sparse_inplace_update  # type: ignore[import-not-found]
+
+        return bool(rocm_mla_sparse_inplace_update.install_if_enabled(fail_fast=fail_fast))
+    except Exception as exc:
+        print(
+            f"[sitecustomize] WARNING: rocm_mla_sparse_inplace_update failed: {exc}",
+            file=sys.stderr,
+        )
+        if fail_fast:
+            raise
+        return False
+
+
 def install_xmesh_afd_plugin() -> bool:
     """Register XMeshAFDConnector and apply dual-ABI patches idempotently."""
     _ensure_paths()
     install_mooncake_compat(fail_fast=True)
+    install_rocm_mla_sparse_inplace_hook(fail_fast=True)
 
     try:
         import afd_plugin.config as afd_cfg
@@ -273,6 +304,74 @@ def install_xmesh_afd_plugin() -> bool:
                 _par_cls._xmesh_sp_moe_patched = True
         except Exception:
             pass
+
+    # 5c. Multi-independent DP8 A-group world-size validation relaxation (G * group_size == configured)
+    if hasattr(afd_val, "validate_afd_world_size") and not getattr(
+        afd_val.validate_afd_world_size, "_xmesh_multigroup_patched", False
+    ):
+        _orig_validate_world_size = afd_val.validate_afd_world_size
+
+        def _validate_afd_world_size_multigroup(vllm_config, afd_config):
+            parallel = vllm_config.parallel_config
+            distributed = int(parallel.data_parallel_size) * int(parallel.tensor_parallel_size)
+            if getattr(afd_config, "is_attention_server", getattr(afd_config, "role", "") == "attention"):
+                configured = int(afd_config.num_attention_ranks)
+                extra = getattr(afd_config, "connector_extra_config", None) or {}
+                num_groups = int(extra.get("num_attn_groups", os.environ.get("NUM_ATTN_GROUPS", 1)) or 1)
+                group_size = int(extra.get("attn_group_size", os.environ.get("ATTN_GROUP_SIZE", 0)) or 0)
+                if num_groups > 1:
+                    if group_size <= 0 and configured % num_groups == 0:
+                        group_size = configured // num_groups
+                    if (
+                        group_size > 0
+                        and num_groups * group_size == configured
+                        and distributed == group_size
+                    ):
+                        return None
+            return _orig_validate_world_size(vllm_config, afd_config)
+
+        _validate_afd_world_size_multigroup._xmesh_multigroup_patched = True  # type: ignore[attr-defined]
+        afd_val.validate_afd_world_size = _validate_afd_world_size_multigroup
+
+    # 5d. Multi-independent DP8 A-group CUDAGraph reuse on FFN runner (single [B]*8 graph key)
+    try:
+        _ffn_mr_mod = importlib.import_module("afd_plugin.v1.worker.ffn_model_runner")
+        _ffn_runner_cls = getattr(_ffn_mr_mod, "GPUFFNModelRunner", None)
+        if _ffn_runner_cls is not None and not getattr(
+            _ffn_runner_cls, "_xmesh_multigroup_graph_patched", False
+        ):
+            _orig_capture_model = _ffn_runner_cls.capture_model
+            _make_ffn_graph_key_fn = getattr(_ffn_mr_mod, "make_ffn_graph_key", None)
+
+            def _multigroup_capture_model(
+                self,
+                dp_metadata_list=None,
+                is_warmup: bool = False,
+                is_attn_graph_capturing: bool = True,
+            ) -> int:
+                if (
+                    self.use_cuda_graph
+                    and not is_warmup
+                    and is_attn_graph_capturing
+                    and dp_metadata_list is not None
+                    and callable(_make_ffn_graph_key_fn)
+                ):
+                    gkey = _make_ffn_graph_key_fn(dp_metadata_list)
+                    if gkey in getattr(self, "_cuda_graphs", {}):
+                        # Attention is only recording `torch.cuda.graph(...)` (zero wire RDMA);
+                        # do NOT replay an existing F graph or wait on xmesh_gpu_wait_ready.
+                        return 0
+                return _orig_capture_model(
+                    self,
+                    dp_metadata_list=dp_metadata_list,
+                    is_warmup=is_warmup,
+                    is_attn_graph_capturing=is_attn_graph_capturing,
+                )
+
+            _ffn_runner_cls.capture_model = _multigroup_capture_model
+            _ffn_runner_cls._xmesh_multigroup_graph_patched = True
+    except Exception:
+        pass
 
     # 6. Cross-version / cross-vendor Mooncake hooks are installed by install_mooncake_compat()
     #    at entry so P0 (`ffn-0`, without afd_plugin) and A (`attn-0/attn-1`, with afd_plugin) both activate.

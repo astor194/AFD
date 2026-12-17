@@ -453,6 +453,54 @@ def install_producer_pull_mode(
                 ]
 
                 if src_ptrs and ok_ready_reqs:
+                    preconverted_to_rocm = False
+                    if os.environ.get("MOONCAKE_REVERSE_CONVERT_ON_PRODUCER", "0").strip().lower() in (
+                        "1",
+                        "true",
+                        "yes",
+                        "on",
+                    ) and getattr(self, "device_kv_caches", None):
+                        try:
+                            import mooncake_cross_vendor_reverse_overlay_v2 as _rev_v2
+
+                            converter = getattr(self, "_producer_staging_converter", None)
+                            if converter is None:
+                                conv_mla = os.environ.get("MOONCAKE_CONVERT_MLA_FP8", "1").strip().lower() in (
+                                    "1",
+                                    "true",
+                                    "yes",
+                                    "on",
+                                )
+                                converter = _rev_v2.ProducerStagingConverter(
+                                    convert_mla_fp8=conv_mla
+                                )
+                                self._producer_staging_converter = converter
+
+                            block_ids_all: list[int] = []
+                            for _, smeta in ok_ready_reqs:
+                                for grp in getattr(smeta, "local_block_ids", ()) or ():
+                                    block_ids_all.extend(int(b) for b in grp if int(b) >= 0)
+                            if block_ids_all:
+                                stg_res = converter.preconvert_blocks_to_copy(
+                                    self.device_kv_caches,
+                                    block_ids_all,
+                                    layer_specs=getattr(self, "_layer_specs", None),
+                                    engine=getattr(self, "engine", None),
+                                    sync_for_rdma=True,
+                                )
+                                remapped = [
+                                    stg_res.addr_remap.get(int(p), int(p))
+                                    for p in src_ptrs
+                                ]
+                                if all(int(p) in stg_res.addr_remap for p in src_ptrs):
+                                    src_ptrs = remapped
+                                    preconverted_to_rocm = True
+                        except Exception as pre_exc:
+                            logger.warning(
+                                "Producer pre-conversion skipped, falling back to Consumer convert: %s",
+                                pre_exc,
+                            )
+
                     ack_id = uuid.uuid4().hex
                     loop = getattr(self, "sender_loop", None) or asyncio.get_running_loop()
                     ack_fut = loop.create_future()
@@ -465,6 +513,8 @@ def install_producer_pull_mode(
                             "src_ptrs": src_ptrs,
                             "dst_ptrs": dst_ptrs,
                             "lengths": lengths,
+                            "preconverted_to_rocm": preconverted_to_rocm,
+                            "d_req_ids": [str(r) for r, _ in ok_ready_reqs],
                         }
                     )
                     offer_resp = MooncakeXferResponse(
@@ -680,6 +730,19 @@ def install_consumer_pull_mode(
                                 src_ptrs = xfer_payload["src_ptrs"]
                                 dst_ptrs = xfer_payload["dst_ptrs"]
                                 lengths = xfer_payload["lengths"]
+                                if xfer_payload.get("preconverted_to_rocm"):
+                                    try:
+                                        import mooncake_cross_vendor_reverse_overlay_v2 as _rev_v2
+
+                                        d_rids = xfer_payload.get("d_req_ids") or [
+                                            str(getattr(pm, "d_req_id", None) or rid)
+                                            for rid, pm in pull_metas.items()
+                                        ]
+                                        _rev_v2.mark_req_preconverted_on_producer(
+                                            self, list(d_rids)
+                                        )
+                                    except Exception:
+                                        pass
                                 loop = (
                                     getattr(self, "receiver_loop", None)
                                     or asyncio.get_running_loop()

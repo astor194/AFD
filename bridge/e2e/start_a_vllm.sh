@@ -60,15 +60,33 @@ export XMESH_DIR="${LOCAL_XMESH}"
 export XMESH_KERNELS_DIR="${E2E_ROOT}/kernels"
 export BRIDGE_DIR="${E2E_ROOT}/bridge_v2"
 export ENABLE_MTP="${ENABLE_MTP:-0}"
+export ROCM_MLA_SPARSE_INPLACE_DRAFT="${ROCM_MLA_SPARSE_INPLACE_DRAFT:-0}"
+export MOONCAKE_REVERSE_OVERLAY_V2="${MOONCAKE_REVERSE_OVERLAY_V2:-1}"
+export MOONCAKE_REVERSE_CONVERT_ON_PRODUCER="${MOONCAKE_REVERSE_CONVERT_ON_PRODUCER:-0}"
+
+if [ -n "${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE:-}" ]; then
+  if [ ! -f "${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE}" ]; then
+    echo "ERROR: AITER_CONFIG_GEMM_A8W8_BLOCKSCALE not found: ${AITER_CONFIG_GEMM_A8W8_BLOCKSCALE}" >&2
+    exit 1
+  fi
+  export AITER_CONFIG_GEMM_A8W8_BLOCKSCALE
+fi
 
 ATTN_DP="${ATTN_DP:-8}"
 ATTN_DP_LOCAL="${ATTN_DP_LOCAL:-8}"
 ATTN_DP_START_RANK="${ATTN_DP_START_RANK:-0}"
 ATTN_TP="${ATTN_TP:-1}"
+ATTN_GROUP_ID="${ATTN_GROUP_ID:-0}"
+NUM_ATTN_GROUPS="${NUM_ATTN_GROUPS:-1}"
+ATTN_GROUP_SIZE="${ATTN_GROUP_SIZE:-8}"
 
 export NCCL_IB_DISABLE=1
 export NCCL_SHM_DISABLE=0
-if [ "${ATTN_DP}" -gt 1 ]; then
+if [ "${NUM_ATTN_GROUPS}" -gt 1 ]; then
+  # Independent local DP8 group: keep GLOO & NCCL strictly intra-node (zero cross-node GLOO barrier)
+  export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-lo}"
+  export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
+elif [ "${ATTN_DP}" -gt 1 ]; then
   export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-ib6s200p0}"
   export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-ib6s200p0}"
 else
@@ -93,6 +111,13 @@ NUM_REDUNDANT_EXPERTS="${NUM_REDUNDANT_EXPERTS:-${AUTO_RED}}"
 XMESH_COORD_HOST="${XMESH_COORD_HOST:-198.51.100.11}"
 XMESH_COORD_PORT="${XMESH_COORD_PORT:-29555}"
 XMESH_CTRL_PORT="${XMESH_CTRL_PORT:-29556}"
+if [ "${NUM_ATTN_GROUPS}" -gt 1 ]; then
+  DP_ADDRESS="${DP_ADDRESS:-127.0.0.1}"
+  XMESH_CTRL_HOST="${XMESH_CTRL_HOST:-127.0.0.1}"
+else
+  DP_ADDRESS="${DP_ADDRESS:-${XMESH_COORD_HOST}}"
+  XMESH_CTRL_HOST="${XMESH_CTRL_HOST:-${XMESH_COORD_HOST}}"
+fi
 XMESH_DEVICES="${XMESH_DEVICES:-auto}"
 WIRE_DTYPE="${WIRE_DTYPE:-fp8_blk128}"
 GRAPH_MODE="${GRAPH_MODE:-true}"
@@ -127,7 +152,7 @@ else
 fi
 CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-${DEFAULT_CAPTURE_SIZES}}"
 
-AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\"}"
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_host\":\"${XMESH_CTRL_HOST}\",\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"attn_group_id\":${ATTN_GROUP_ID},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE}}"
 AFD_CONFIG="{\"afd\":{\"role\":\"attention\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
 COMP_CFG="{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":${CUDAGRAPH_CAPTURE_SIZES}}"
 
@@ -143,7 +168,7 @@ if [ "${NUM_AFD_STAGES}" = "2" ]; then
 fi
 if [ "${ATTN_DP}" -gt 1 ]; then
   export AFD_DISABLE_SP_MOE=1
-  EXTRA_ARGS+=(--data-parallel-size-local "${ATTN_DP_LOCAL}" --data-parallel-address "${XMESH_COORD_HOST}" --data-parallel-rpc-port "${DP_RPC_PORT:-29560}")
+  EXTRA_ARGS+=(--data-parallel-size-local "${ATTN_DP_LOCAL}" --data-parallel-address "${DP_ADDRESS}" --data-parallel-rpc-port "${DP_RPC_PORT:-29560}")
   if [ "${HEADLESS}" = "1" ] || [ "${ATTN_DP_START_RANK}" != "0" ]; then
     EXTRA_ARGS+=(--data-parallel-start-rank "${ATTN_DP_START_RANK}" --headless)
   fi

@@ -473,6 +473,18 @@ int32_t xmesh_get_mr_mode(const xmesh_ctx_t* ctx);
 int32_t xmesh_get_num_rails(const xmesh_ctx_t* ctx);
 
 /*
+ * Independent Attention-Group isolation for multi-DP8 F-side ControlMux (M-to-N).
+ */
+int xmesh_set_attn_group_topology(
+    xmesh_ctx_t* ctx,
+    int32_t num_groups,
+    int32_t group_size);
+
+int xmesh_set_active_attn_group(
+    xmesh_ctx_t* ctx,
+    int32_t group_id);
+
+/*
  * Destroy context and release all IB/memory resources cleanly (zero leak).
  */
 void xmesh_destroy(xmesh_ctx_t* ctx);

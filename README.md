@@ -71,6 +71,12 @@
    - **Attention 侧 `DP8/16×TP1` 并发扩容 (`bridge/e2e/start_a_vllm.sh`, `bridge/xmesh_afd_connector_v2.py`)**：消除 `TP=8` 下 8 份 KV 副本冗余，扩展 `_static_f_u_cap` 上限并统一 `DP=8/16, TP=1` 下 FFN CUDAGraph key (`[B]*8`/`[B]*16`) 与 1:1 PCIe IB 亲和绑定。
    - **跨大版本 Mooncake 协议兼容垫片 (`overlay/mooncake_cross_version_compat.py`, `bridge/sitecustomize.py`)**：独立于 `afd_plugin` 在入口激活，拦截旧版 Producer 缺失 `_decode_heartbeat` 导致的 `MooncakeLeaseHeartbeat` 异常并自动挂载 `pull_adapter` + 反向 FP8 格式转换，打通跨版本跨厂商 `1P -> 16A <-> 8F` 推理链路。
 
+8. **R9 — Software Gap Closure, Non-Blocking `reverse_overlay_v2`, `G×DP8` Mux & 40–56 GPU Cell (`bridge/`, `overlay/`, `xmesh/`, `manifests/cell_40_56gpu/`)**
+   - **Safe AITER Blockscale GEMM Tuner (`bridge/e2e/tune_aiter_a8w8_dp_tp1_safe.py`)**：子进程隔离 + `VAR_KEYWORD` 显式参数传递 + 端到端分发校验，零 GPU 故障补齐 `DP×TP1` 调优表。
+   - **ROCm GPU 原地 Draft Decode Metadata 更新 (`bridge/rocm_mla_sparse_inplace_update.py`)**：针对长上下文启用 `persistent_reuse_2k` 复用 `work_meta_data` 并纯 GPU `cumsum` 原地更新 `paged_kv_indptr`，消除主机侧重建告警。
+   - **异步 `reverse_overlay_v2` (`overlay/mooncake_cross_vendor_reverse_overlay_v2.py`)**：Mode A 高优先级异步流 + 非阻塞 `Event.query()`（Decode 主线程零 `synchronize()`）与 Mode B Producer 预转换。
+   - **`G×独立 DP8` Mux 与 `40–56` 卡 Cell 模板 (`xmesh/`, `bridge/xmesh_afd_connector_v2.py`, `manifests/cell_40_56gpu/`)**：`IndependentAGroupControlMux` + `xmesh` 按组 `a_ranks` 隔离消除跨机 GLOO 栅栏，并沉淀 `4×/6× DP8 + 1× 8F` Cell 模板与统一 `vLLM >= 0.34.0 / mooncake >= 0.3.14` 基线。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）

@@ -187,6 +187,10 @@ struct xmesh_ctx {
     std::atomic<int32_t>    proxy_latched_error{0};
     std::atomic<bool>       proxy_reset_req{false};
     std::atomic<uint32_t>   proxy_arm_mask{0};
+    std::atomic<uint64_t>   proxy_loop_tick{0};
+    std::atomic<int32_t>    active_attn_group{-1};
+    int32_t                 num_attn_groups = 1;
+    int32_t                 attn_group_size = 0;
     int32_t                 proxy_cpu_core_id = -1;
     int32_t                 proxy_slots_per_mb = 1;
     int32_t                 proxy_watchdog_ms = XMESH_DEFAULT_WATCHDOG_MS;
@@ -523,17 +527,28 @@ static bool try_pop_ready_layer(
     int32_t* out_layer_id,
     bool* out_partial_active,
     uint64_t* out_oldest_partial_ns,
-    uint32_t* out_partial_layer = nullptr) {
+    uint32_t* out_partial_layer = nullptr,
+    int32_t peer_begin = 0,
+    int32_t peer_end = -1) {
     bool all_ready = false;
     uint32_t matched_layer = 0;
     bool partial_active = false;
     uint64_t oldest_partial = UINT64_MAX;
     uint32_t oldest_partial_layer = 0;
 
+    if (peer_begin < 0) peer_begin = 0;
+    if (peer_end < 0 || peer_end > ctx->cfg.num_peers) peer_end = ctx->cfg.num_peers;
+    if (peer_begin >= peer_end) {
+        if (out_partial_active) *out_partial_active = false;
+        if (out_oldest_partial_ns) *out_oldest_partial_ns = UINT64_MAX;
+        if (out_partial_layer) *out_partial_layer = 0;
+        return false;
+    }
+
     if (layer_id >= 0) {
         all_ready = true;
         matched_layer = (uint32_t)layer_id;
-        for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+        for (int32_t p = peer_begin; p < peer_end; ++p) {
             ArrivalEntry* bucket = ctx->arrival_bucket(op_type, mb_id, p);
             bool found = false;
             for (int s = 0; s < kArrivalSlotsPerPeer; ++s) {
@@ -555,8 +570,8 @@ static bool try_pop_ready_layer(
             }
         }
     } else {
-        // [X1] Scan ALL peers 0..num_peers-1 for partial_active so peer 0 death is never missed!
-        for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+        // [X1] Scan ALL peers in [peer_begin, peer_end) for partial_active so peer death is never missed!
+        for (int32_t p = peer_begin; p < peer_end; ++p) {
             ArrivalEntry* bp = ctx->arrival_bucket(op_type, mb_id, p);
             for (int sp = 0; sp < kArrivalSlotsPerPeer; ++sp) {
                 if (bp[sp].active && bp[sp].arrived_cqes > 0) {
@@ -570,13 +585,13 @@ static bool try_pop_ready_layer(
         }
 
         uint64_t best_seq = UINT64_MAX;
-        ArrivalEntry* bucket0 = ctx->arrival_bucket(op_type, mb_id, 0);
+        ArrivalEntry* bucket0 = ctx->arrival_bucket(op_type, mb_id, peer_begin);
         for (int s0 = 0; s0 < kArrivalSlotsPerPeer; ++s0) {
             if (!bucket0[s0].active) continue;
             if (bucket0[s0].arrived_cqes < bucket0[s0].expected_cqes) continue;
             uint32_t cand_layer = bucket0[s0].layer_id;
             bool common = true;
-            for (int32_t p = 1; p < ctx->cfg.num_peers; ++p) {
+            for (int32_t p = peer_begin + 1; p < peer_end; ++p) {
                 ArrivalEntry* bp = ctx->arrival_bucket(op_type, mb_id, p);
                 bool found = false;
                 for (int sp = 0; sp < kArrivalSlotsPerPeer; ++sp) {
@@ -606,7 +621,10 @@ static bool try_pop_ready_layer(
 
     if (!all_ready) return false;
 
-    for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+    if (out_token_counts) {
+        std::fill_n(out_token_counts, (size_t)ctx->cfg.num_peers, 0u);
+    }
+    for (int32_t p = peer_begin; p < peer_end; ++p) {
         ArrivalEntry* bucket = ctx->arrival_bucket(op_type, mb_id, p);
         for (int s = 0; s < kArrivalSlotsPerPeer; ++s) {
             if (bucket[s].active &&
@@ -854,7 +872,16 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 #ifdef __linux__
             else {
                 const int32_t R = ctx->cfg.num_rails;
-                for (int32_t p = 0; p < num_peers; ++p) {
+                int32_t p_begin = 0;
+                int32_t p_end = num_peers;
+                if (op_type == XMESH_OP_COMBINE && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
+                    int32_t ag = ctx->active_attn_group.load(std::memory_order_acquire);
+                    if (ag >= 0 && ag < ctx->num_attn_groups) {
+                        p_begin = ag * ctx->attn_group_size;
+                        p_end = std::min(num_peers, p_begin + ctx->attn_group_size);
+                    }
+                }
+                for (int32_t p = p_begin; p < p_end; ++p) {
                     uint64_t nbytes = db.peer_nbytes[p];
                     uint32_t tok_cnt = db.peer_tokens[p];
                     const QpState& qs0 = ctx->qp_at(p, 0);
@@ -974,13 +1001,24 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             // Check arrival readiness per (op_type, mb_id)
             uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
             for (int32_t op = 0; op < 2; ++op) {
+                int32_t p_begin = 0;
+                int32_t p_end = ctx->cfg.num_peers;
+                if (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
+                    int32_t ag = ctx->active_attn_group.load(std::memory_order_acquire);
+                    if (ag < 0 || ag >= ctx->num_attn_groups) {
+                        continue;
+                    }
+                    p_begin = ag * ctx->attn_group_size;
+                    p_end = std::min(ctx->cfg.num_peers, p_begin + ctx->attn_group_size);
+                }
                 for (int32_t mb = 0; mb < max_mb; ++mb) {
                     int32_t matched_layer = -1;
                     bool partial = false;
                     uint64_t partial_ns = UINT64_MAX;
                     uint32_t partial_layer = 0;
                     if (try_pop_ready_layer(
-                            ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns, &partial_layer)) {
+                            ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns, &partial_layer,
+                            p_begin, p_end)) {
                         int32_t layer_slot = (slots_per_mb > 1) ? (matched_layer % slots_per_mb) : 0;
                         int32_t s = (op * max_mb + mb) * slots_per_mb + layer_slot;
                         wakeup_recv_slot(
@@ -1038,6 +1076,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 usleep((wd_active_count > 0) ? 50 : 100);
             }
         }
+        ctx->proxy_loop_tick.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -1703,7 +1742,16 @@ int xmesh_post_send_all(
     const uint64_t* peer_nbytes,
     const uint32_t* peer_token_counts) {
     if (!ctx || !peer_nbytes || !peer_token_counts) return XMESH_ERR_INVAL;
-    for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+    int32_t p_begin = 0;
+    int32_t p_end = ctx->cfg.num_peers;
+    if (op_type == XMESH_OP_COMBINE && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
+        int32_t ag = ctx->active_attn_group.load(std::memory_order_acquire);
+        if (ag >= 0 && ag < ctx->num_attn_groups) {
+            p_begin = ag * ctx->attn_group_size;
+            p_end = std::min(ctx->cfg.num_peers, p_begin + ctx->attn_group_size);
+        }
+    }
+    for (int32_t p = p_begin; p < p_end; ++p) {
         int rc = xmesh_post_send_peer(
             ctx, op_type, mb_id, layer_id, p, peer_nbytes[p], peer_token_counts[p]);
         if (rc != XMESH_OK) return rc;
@@ -1727,12 +1775,23 @@ int xmesh_wait_op(
         return XMESH_ERR_INVAL;
     }
 
+    int32_t p_begin = 0;
+    int32_t p_end = ctx->cfg.num_peers;
+    if (op_type == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
+        int32_t ag = ctx->active_attn_group.load(std::memory_order_acquire);
+        if (ag < 0 || ag >= ctx->num_attn_groups) {
+            return set_error(ctx, XMESH_ERR_INVAL, "active_attn_group=%d unset for num_attn_groups=%d", ag, ctx->num_attn_groups);
+        }
+        p_begin = ag * ctx->attn_group_size;
+        p_end = std::min(ctx->cfg.num_peers, p_begin + ctx->attn_group_size);
+    }
+
     uint64_t start_ns = monotonic_ns();
     uint64_t deadline_ns = (timeout_ms > 0) ? (start_ns + (uint64_t)timeout_ms * 1000000ULL) : 0ULL;
     uint32_t spin = 0;
 
     while (true) {
-        if (try_pop_ready_layer(ctx, op_type, mb_id, layer_id, out_token_counts, out_layer_id, nullptr, nullptr)) {
+        if (try_pop_ready_layer(ctx, op_type, mb_id, layer_id, out_token_counts, out_layer_id, nullptr, nullptr, nullptr, p_begin, p_end)) {
             return XMESH_OK;
         }
 
@@ -1751,7 +1810,7 @@ int xmesh_wait_op(
         if ((spin & 1023u) == 0 && timeout_ms > 0) {
             if (monotonic_ns() >= deadline_ns) {
                 std::string missing;
-                for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+                for (int32_t p = p_begin; p < p_end; ++p) {
                     ArrivalEntry* bucket = ctx->arrival_bucket(op_type, mb_id, p);
                     bool found = false;
                     for (int s = 0; s < kArrivalSlotsPerPeer; ++s) {
@@ -2189,6 +2248,43 @@ int32_t xmesh_get_mr_mode(const xmesh_ctx_t* ctx) {
 
 int32_t xmesh_get_num_rails(const xmesh_ctx_t* ctx) {
     return ctx ? ctx->cfg.num_rails : 0;
+}
+
+int xmesh_set_attn_group_topology(
+    xmesh_ctx_t* ctx,
+    int32_t num_groups,
+    int32_t group_size) {
+    if (!ctx || num_groups <= 0 || group_size < 0) {
+        return XMESH_ERR_INVAL;
+    }
+    ctx->num_attn_groups = num_groups;
+    ctx->attn_group_size = group_size;
+    if (num_groups <= 1) {
+        ctx->active_attn_group.store(-1, std::memory_order_release);
+    }
+    return XMESH_OK;
+}
+
+int xmesh_set_active_attn_group(
+    xmesh_ctx_t* ctx,
+    int32_t group_id) {
+    if (!ctx) return XMESH_ERR_INVAL;
+    if (ctx->num_attn_groups > 1 && (group_id < 0 || group_id >= ctx->num_attn_groups)) {
+        return XMESH_ERR_INVAL;
+    }
+    int32_t prev = ctx->active_attn_group.load(std::memory_order_acquire);
+    if (prev != group_id && ctx->proxy_running.load(std::memory_order_acquire)) {
+        uint64_t t0 = ctx->proxy_loop_tick.load(std::memory_order_acquire);
+        uint64_t deadline_ns = monotonic_ns() + 100000000ULL;
+        while ((ctx->proxy_loop_tick.load(std::memory_order_acquire) - t0) < 2ULL) {
+            if (!ctx->proxy_running.load(std::memory_order_acquire) || monotonic_ns() >= deadline_ns) {
+                break;
+            }
+            XMESH_CPU_PAUSE();
+        }
+    }
+    ctx->active_attn_group.store(group_id, std::memory_order_release);
+    return XMESH_OK;
 }
 
 void xmesh_destroy(xmesh_ctx_t* ctx) {

@@ -440,7 +440,7 @@ class XMeshAFDControlPlane(AFDControlPlane):
         role = self._connector.afd_config.role
         role_rank = self._connector.role_rank
 
-        if role == "attention" and role_rank == 0:
+        if role == "attention" and self.is_sender:
             total_clients = ffn_size + max(0, attn_size - 1)
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

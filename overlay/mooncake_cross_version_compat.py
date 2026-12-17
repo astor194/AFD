@@ -181,7 +181,7 @@ def install_cross_version_compat(
         ):
             changed = True
 
-    # 3. Cross-vendor reverse FP8/shuffle overlay on ROCm consumer
+    # 3. Cross-vendor reverse FP8/shuffle overlay on ROCm consumer (v2 default, v1 fallback)
     src_env = os.environ.get(_ENV_CROSS_VENDOR_SRC_KEY, "").strip().lower()
     want_reverse = (
         enable_reverse_overlay
@@ -189,13 +189,29 @@ def install_cross_version_compat(
         else (src_env == "cuda_fn")
     )
     if want_reverse:
-        import mooncake_cross_vendor_reverse_overlay  # type: ignore[import-not-found]
+        use_v2 = os.environ.get("MOONCAKE_REVERSE_OVERLAY_V2", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+            "",
+        )
+        if use_v2:
+            import mooncake_cross_vendor_reverse_overlay_v2  # type: ignore[import-not-found]
 
-        if mooncake_cross_vendor_reverse_overlay.install_mooncake_cross_vendor_reverse_overlay(
-            worker_cls,
-            fail_fast=fail_fast,
-        ):
-            changed = True
+            if mooncake_cross_vendor_reverse_overlay_v2.install_mooncake_cross_vendor_reverse_overlay_v2(
+                worker_cls,
+                fail_fast=fail_fast,
+            ):
+                changed = True
+        else:
+            import mooncake_cross_vendor_reverse_overlay  # type: ignore[import-not-found]
+
+            if mooncake_cross_vendor_reverse_overlay.install_mooncake_cross_vendor_reverse_overlay(
+                worker_cls,
+                fail_fast=fail_fast,
+            ):
+                changed = True
 
     setattr(worker_cls, _COMPAT_MARKER, True)
     logger.info(

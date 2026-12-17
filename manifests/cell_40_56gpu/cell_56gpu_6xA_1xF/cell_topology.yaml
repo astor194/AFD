@@ -1,0 +1,93 @@
+# 56-GPU Independent AFD Cell Topology Template (1P + 6x8A + 1x8F)
+# Sanitized production reference template: 6x independent DP8xTP1 A-pools (48A) + 1x high-compute EP8 F-pool (8F) + 1x Prefill pool.
+cell:
+  name: afd-cell-56gpu-6xa-1xf
+  total_gpus: 64  # 8P + 48A + 8F (56 Decode AFD GPUs + 8 Prefill GPUs)
+  decode_afd_gpus: 56
+  arch_name: glm53_mla_dsa
+  enable_dfkv: 0
+
+prefill_pool:
+  nodes: 1
+  gpus_per_node: 8
+  parallelism:
+    dp_size: 8
+    tp_size: 1
+    enable_ep: true
+  kv_transfer:
+    kv_connector: MooncakeConnector
+    kv_role: kv_producer
+    mooncake_protocol: rdma
+    bootstrap_port: 8998
+  cross_vendor:
+    reverse_convert_on_producer: false  # Set true for Mode B producer staging pre-conversion
+
+attention_pool:
+  num_groups: 6
+  gpus_per_group: 8
+  total_a_ranks: 48
+  gloo_scope: intra_node_only  # Zero cross-node GLOO step barrier across all 6 A-nodes
+  parallelism_per_group:
+    dp_size: 8
+    tp_size: 1
+    dp_address: 127.0.0.1
+  groups:
+    - group_id: 0
+      a_rank_range: [0, 7]
+      api_port: 8200
+      control_port: 29556
+      dp_rpc_port: 29560
+    - group_id: 1
+      a_rank_range: [8, 15]
+      api_port: 8201
+      control_port: 29557
+      dp_rpc_port: 29561
+    - group_id: 2
+      a_rank_range: [16, 23]
+      api_port: 8202
+      control_port: 29558
+      dp_rpc_port: 29562
+    - group_id: 3
+      a_rank_range: [24, 31]
+      api_port: 8203
+      control_port: 29559
+      dp_rpc_port: 29563
+    - group_id: 4
+      a_rank_range: [32, 39]
+      api_port: 8204
+      control_port: 29564
+      dp_rpc_port: 29568
+    - group_id: 5
+      a_rank_range: [40, 47]
+      api_port: 8205
+      control_port: 29565
+      dp_rpc_port: 29569
+  rocm_optimizations:
+    rocm_mla_sparse_inplace_draft: true
+    mooncake_reverse_overlay_v2: true
+    mooncake_convert_mla_fp8: true
+    aiter_tuned_gemm_csv: a8w8_blockscale_tuned_gemm_dp_tp1.csv
+
+ffn_pool:
+  nodes: 1
+  gpus_per_node: 8
+  profile: high_compute_fp4_ep8
+  parallelism:
+    ep_size: 8
+    dp_size: 8
+    tp_size: 1
+  connector: XMeshAFDConnectorV2
+  control_mux:
+    class: IndependentAGroupControlMux
+    arbitration_leader_rank: 0
+    intra_node_arb_host: 127.0.0.1
+    intra_node_arb_port: 29580
+    unified_cudagraph_key: true  # Single [B]*8 key shared across all 6 A-groups
+  xmesh_data_plane:
+    rail_affinity: pcie_1to1
+    wire_dtype: fp8_blk128
+    graph_mode: true
+    ring_slots_per_mb: 128
+    group_id_isolation: true
+    max_tokens_per_peer: 2048
+    watchdog_timeout_ms: 50.0

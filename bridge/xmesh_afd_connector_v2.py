@@ -21,6 +21,9 @@ import collections
 import json
 import os
 import queue
+import selectors
+import socket
+import struct
 import sys
 import threading
 import time
@@ -87,6 +90,7 @@ from xmesh_afd_connector import (  # noqa: E402
     XMeshAFDControlPlane,
     XMeshAFDExtraInfo,
     XMeshTransferState,
+    _sock_recv_exact,
     _sock_recv_frame,
     _sock_send_frame,
     decode_control_payload,
@@ -143,11 +147,25 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     cpu_core_id: int = -1
     max_padded_rows: int = 8192
     enable_dynamic_eplb: bool = True
+    attn_group_id: int = 0
+    num_attn_groups: int = 1
+    attn_group_size: int = 0
+    control_host: str = ""
+    attn_group_endpoints: tuple[str, ...] = ()
+    ffn_arb_host: str = "127.0.0.1"
+    ffn_arb_port: int = 29580
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
         base = XMeshAFDExtraInfo.from_mapping(raw)
         r = raw or {}
+        raw_eps = r.get("attn_group_endpoints", ())
+        if isinstance(raw_eps, str):
+            eps_tuple = tuple(x.strip() for x in raw_eps.split(",") if x.strip())
+        elif isinstance(raw_eps, (list, tuple)):
+            eps_tuple = tuple(str(x).strip() for x in raw_eps if str(x).strip())
+        else:
+            eps_tuple = ()
         return cls(
             coord_host=base.coord_host,
             coord_port=base.coord_port,
@@ -179,6 +197,13 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             cpu_core_id=int(r.get("cpu_core_id", -1)),
             max_padded_rows=int(r.get("max_padded_rows", 8192)),
             enable_dynamic_eplb=bool(r.get("enable_dynamic_eplb", True)),
+            attn_group_id=int(r.get("attn_group_id", 0)),
+            num_attn_groups=max(1, int(r.get("num_attn_groups", 1))),
+            attn_group_size=int(r.get("attn_group_size", 0)),
+            control_host=str(r.get("control_host", "")),
+            attn_group_endpoints=eps_tuple,
+            ffn_arb_host=str(r.get("ffn_arb_host", "127.0.0.1")),
+            ffn_arb_port=int(r.get("ffn_arb_port", 29580)),
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -193,6 +218,13 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
                 "cpu_core_id": self.cpu_core_id,
                 "max_padded_rows": self.max_padded_rows,
                 "enable_dynamic_eplb": self.enable_dynamic_eplb,
+                "attn_group_id": self.attn_group_id,
+                "num_attn_groups": self.num_attn_groups,
+                "attn_group_size": self.attn_group_size,
+                "control_host": self.control_host,
+                "attn_group_endpoints": list(self.attn_group_endpoints),
+                "ffn_arb_host": self.ffn_arb_host,
+                "ffn_arb_port": self.ffn_arb_port,
             }
         )
         return out
@@ -208,12 +240,14 @@ class LookaheadControlEnvelope:
     wire_dtype: str = "fp8_blk128"
     expert_to_f_rank: list[int] | None = None
     sent_at_monotonic: float = 0.0
+    group_id: int = 0
 
     def encode(self) -> bytes:
         base_dict = json.loads(encode_control_payload(self.payload).decode("utf-8"))
         base_dict["v2_step_id"] = int(self.step_id)
         base_dict["v2_route_epoch"] = int(self.route_epoch)
         base_dict["v2_wire_dtype"] = self.wire_dtype
+        base_dict["v2_group_id"] = int(self.group_id)
         if self.expert_to_f_rank is not None:
             base_dict["v2_expert_to_f_rank"] = [int(x) for x in self.expert_to_f_rank]
         return json.dumps(base_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -229,6 +263,7 @@ class LookaheadControlEnvelope:
             payload=payload,
             wire_dtype=normalize_wire_dtype(raw.get("v2_wire_dtype", "fp8_blk128")),
             expert_to_f_rank=[int(x) for x in e2f_raw] if e2f_raw is not None else None,
+            group_id=int(raw.get("v2_group_id", 0)),
         )
 
 
@@ -391,7 +426,29 @@ class LookaheadT1Coordinator:
 
 
 class XMeshAFDControlPlaneV2(XMeshAFDControlPlane):
-    """Extended TCP Control Plane carrying LookaheadControlEnvelope (step_id + route_epoch)."""
+    """Extended TCP Control Plane carrying LookaheadControlEnvelope & independent A group_id."""
+
+    @property
+    def is_sender(self) -> bool:
+        if self._connector.afd_config.role != "attention":
+            return False
+        return int(getattr(self._connector, "group_local_rank", self._connector.role_rank)) == 0
+
+    def send_dp_metadata_list(self, payload: AFDControlPayload) -> None:
+        if not self.is_sender:
+            return
+        if self._closed:
+            raise AFDControlPlaneClosedError("control plane is closed")
+        group_id = int(getattr(self._connector, "attn_group_id", 0))
+        if group_id != 0 or int(getattr(self._connector, "num_attn_groups", 1)) > 1:
+            raw_dict = json.loads(encode_control_payload(payload).decode("utf-8"))
+            raw_dict["v2_group_id"] = group_id
+            raw = json.dumps(raw_dict, separators=(",", ":"), sort_keys=True).encode("utf-8")
+            with self._lock:
+                for sock in self._client_socks:
+                    _sock_send_frame(sock, raw)
+            return
+        super().send_dp_metadata_list(payload)
 
     def send_envelope(self, env: LookaheadControlEnvelope) -> None:
         if not self.is_sender:
@@ -421,6 +478,416 @@ class XMeshAFDControlPlaneV2(XMeshAFDControlPlane):
                     raise AFDControlPlaneClosedError("control plane closed") from exc
                 raise AFDControlPlaneClosedError(f"control plane disconnected: {exc}") from exc
         raise AFDControlPlaneClosedError("control plane is closed")
+
+
+def _parse_endpoint_spec(spec: str, default_host: str) -> tuple[str, int]:
+    s = spec.strip()
+    if ":" in s:
+        h, p_str = s.rsplit(":", 1)
+        return (h.strip() or default_host), int(p_str)
+    return default_host, int(s)
+
+
+class _NonBlockingFrameAccumulator:
+    """Accumulate length-prefixed TCP frames from a non-blocking selector socket."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self._buf = bytearray()
+
+    def read_available_frames(self) -> list[bytes]:
+        frames: list[bytes] = []
+        while True:
+            try:
+                chunk = self.sock.recv(65536)
+            except BlockingIOError:
+                break
+            if not chunk:
+                raise ConnectionError("peer closed control socket")
+            self._buf.extend(chunk)
+
+        offset = 0
+        buf_len = len(self._buf)
+        while buf_len - offset >= 4:
+            (frame_len,) = struct.unpack_from("!I", self._buf, offset)
+            if frame_len > 64 * 1024 * 1024:
+                raise ValueError(f"control frame too large: {frame_len}")
+            if buf_len - offset - 4 < frame_len:
+                break
+            start = offset + 4
+            end = start + frame_len
+            frames.append(bytes(self._buf[start:end]))
+            offset = end
+        if offset > 0:
+            del self._buf[:offset]
+        return frames
+
+
+class IndependentAGroupControlMux(AFDControlPlane):
+    """Multi-group AFD control-plane multiplexer for F-side (`ffn-1` / Cell F-pool).
+
+    Connects F ranks to `G` independent DP8 Attention group leaders (`G=2` in
+    dual-node `2x DP8`, `G=4..6` in 40-56 GPU Cells), eliminates cross-node GLOO
+    step barriers and head-of-line blocking:
+      - A single `selectors` event loop ingests frames from all `G` groups into
+        per-group FIFOs (`self._group_queues[g]`).
+      - `F0` (control leader) arbitrates the next ready `active_group_id` using
+        fair round-robin across non-empty queues (never waiting on a slow/idle group)
+        and broadcasts `(step_seq, active_group_id)` (12B) over a lightweight
+        intra-node TCP_NODELAY socket to `F1..F{ffn_size-1}`.
+      - All F ranks pop from the exact same `active_group_id` queue and switch
+        `XMeshCommunicator.set_active_attn_group(g)` before executing `_ffn_forward`,
+        keeping F-side CUDAGraph keys unified as `[B]*8`.
+    """
+
+    def __init__(
+        self,
+        connector: "XMeshAFDConnectorV2 | None" = None,
+        *,
+        endpoints: Sequence[tuple[str, int]] | None = None,
+        ffn_rank: int | None = None,
+        ffn_size: int | None = None,
+        arb_host: str = "127.0.0.1",
+        arb_port: int = 29580,
+    ) -> None:
+        self._connector = connector
+        self._explicit_endpoints = list(endpoints) if endpoints is not None else []
+        self._ffn_rank = int(
+            ffn_rank if ffn_rank is not None else (connector.role_rank if connector else 0)
+        )
+        self._ffn_size = int(
+            ffn_size if ffn_size is not None else (connector.ffn_size if connector else 1)
+        )
+        self._arb_host = arb_host
+        self._arb_port = int(arb_port)
+        self._bound_arb_port: int = self._arb_port
+
+        self._closed = False
+        self._rx_lock = threading.Lock()
+        self._rx_cond = threading.Condition(self._rx_lock)
+        self._rx_error: Exception | None = None
+        self._rx_thread: threading.Thread | None = None
+
+        self._group_socks: list[socket.socket] = []
+        self._group_queues: list[collections.deque[LookaheadControlEnvelope]] = []
+        self._arb_server_sock: socket.socket | None = None
+        self._arb_follower_socks: list[socket.socket] = []
+        self._arb_client_sock: socket.socket | None = None
+
+        self._rr_cursor: int = 0
+        self._arb_seq: int = 0
+        self.last_payload: AFDControlPayload | None = None
+        self.last_active_group_id: int = -1
+        self.group_dispatch_counts: dict[int, int] = {}
+        self.arbitration_decisions: int = 0
+        self.zero_hol_skips: int = 0
+
+    @property
+    def is_sender(self) -> bool:
+        return False
+
+    @property
+    def bound_arb_port(self) -> int:
+        return self._bound_arb_port
+
+    def _resolve_endpoints(self, default_host: str, base_port: int) -> list[tuple[str, int]]:
+        if self._explicit_endpoints:
+            return list(self._explicit_endpoints)
+        if self._connector is not None:
+            raw_eps = self._connector.extra_v2.attn_group_endpoints
+            if raw_eps:
+                return [_parse_endpoint_spec(ep, default_host) for ep in raw_eps]
+            num_groups = max(1, int(self._connector.extra_v2.num_attn_groups))
+        else:
+            num_groups = 1
+        return [(default_host, base_port + g) for g in range(num_groups)]
+
+    def start_endpoint(
+        self,
+        host: str,
+        port: int,
+        ffn_size: int,
+        timeout_s: float = 300.0,
+        *,
+        attn_size: int = 1,
+        local_expert_ids: Sequence[int] | None = None,
+        num_experts: int = 256,
+    ) -> list[int] | None:
+        _ = attn_size
+        self._ffn_size = int(ffn_size)
+        endpoints = self._resolve_endpoints(host, port)
+        num_groups = len(endpoints)
+        self._group_queues = [collections.deque() for _ in range(num_groups)]
+        self.group_dispatch_counts = {g: 0 for g in range(num_groups)}
+
+        # 1. Start intra-node F0 -> F1..F{N-1} arbitration channel (zero cross-node traffic)
+        if self._ffn_size > 1:
+            if self._ffn_rank == 0:
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                bind_host = self._arb_host if self._arb_host in ("127.0.0.1", "localhost") else "0.0.0.0"
+                srv.bind((bind_host, self._arb_port))
+                srv.listen(max(16, self._ffn_size * 2))
+                srv.settimeout(0.5)
+                self._arb_server_sock = srv
+                self._bound_arb_port = int(srv.getsockname()[1])
+
+        # 2. Connect to all G A-group control leaders in parallel / retry loop
+        e2f_result: list[int] | None = None
+        reg_payload = json.dumps(
+            {
+                "role": "ffn",
+                "role_rank": self._ffn_rank,
+                "expert_ids": list(local_expert_ids) if local_expert_ids is not None else [],
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        deadline = time.monotonic() + timeout_s
+        for g_host, g_port in endpoints:
+            last_err: Exception | None = None
+            connected_sock: socket.socket | None = None
+            while not self._closed and time.monotonic() < deadline:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+                try:
+                    s.connect((g_host, int(g_port)))
+                    s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    _sock_send_frame(s, reg_payload)
+                    ack = json.loads(_sock_recv_frame(s).decode("utf-8"))
+                    e2f = [int(x) for x in (ack.get("expert_to_f_rank") or [])]
+                    if e2f and e2f_result is None:
+                        e2f_result = e2f
+                    s.setblocking(False)
+                    connected_sock = s
+                    break
+                except OSError as exc:
+                    last_err = exc
+                    s.close()
+                    time.sleep(0.05)
+            if self._closed:
+                raise AFDControlPlaneClosedError("ControlMux closed during handshake")
+            if connected_sock is None:
+                raise TimeoutError(
+                    f"IndependentAGroupControlMux failed to connect to {g_host}:{g_port}: {last_err}"
+                )
+            self._group_socks.append(connected_sock)
+
+        # 3. Complete intra-node F0 <-> F1..F{N-1} arbitration connections
+        if self._ffn_size > 1:
+            if self._ffn_rank == 0:
+                assert self._arb_server_sock is not None
+                followers: dict[int, socket.socket] = {}
+                while not self._closed and len(followers) < (self._ffn_size - 1):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f"ControlMux F0 timed out waiting for local F1..F{self._ffn_size-1}: "
+                            f"{len(followers)}/{self._ffn_size-1}"
+                        )
+                    try:
+                        conn, _ = self._arb_server_sock.accept()
+                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        conn.settimeout(1.0)
+                        (f_r,) = struct.unpack("!I", _sock_recv_exact(conn, 4))
+                        followers[int(f_r)] = conn
+                    except socket.timeout:
+                        continue
+                self._arb_follower_socks = [followers[r] for r in sorted(followers)]
+            else:
+                arb_host = self._arb_host or "127.0.0.1"
+                while not self._closed and time.monotonic() < deadline:
+                    cs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                    cs.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+                    try:
+                        cs.connect((arb_host, self._bound_arb_port))
+                        cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        cs.sendall(struct.pack("!I", self._ffn_rank))
+                        cs.settimeout(1.0)
+                        self._arb_client_sock = cs
+                        break
+                    except OSError:
+                        cs.close()
+                        time.sleep(0.02)
+                if self._arb_client_sock is None:
+                    raise TimeoutError(
+                        f"ControlMux F{self._ffn_rank} failed to connect to F0 arb {arb_host}:{self._bound_arb_port}"
+                    )
+
+        # 4. Start selector-driven non-blocking receiver across all G A-group sockets
+        self._rx_thread = threading.Thread(
+            target=self._rx_selector_loop,
+            name=f"xmesh-mux-rx-f{self._ffn_rank}",
+            daemon=True,
+        )
+        self._rx_thread.start()
+        return e2f_result
+
+    def _rx_selector_loop(self) -> None:
+        sel = selectors.DefaultSelector()
+        accumulators: dict[int, _NonBlockingFrameAccumulator] = {}
+        for g_id, sock in enumerate(self._group_socks):
+            accumulators[g_id] = _NonBlockingFrameAccumulator(sock)
+            sel.register(sock, selectors.EVENT_READ, data=g_id)
+
+        try:
+            while not self._closed:
+                events = sel.select(timeout=0.05)
+                if not events:
+                    continue
+                for key, _ in events:
+                    g_id = int(key.data)
+                    acc = accumulators[g_id]
+                    try:
+                        frames = acc.read_available_frames()
+                    except (ConnectionError, OSError, ValueError) as exc:
+                        if self._closed:
+                            return
+                        with self._rx_cond:
+                            self._rx_error = AFDControlPlaneClosedError(
+                                f"A-group {g_id} control socket closed: {exc}"
+                            )
+                            self._rx_cond.notify_all()
+                        return
+                    if frames:
+                        decoded = [LookaheadControlEnvelope.decode(raw) for raw in frames]
+                        with self._rx_cond:
+                            q = self._group_queues[g_id]
+                            for env in decoded:
+                                if env.group_id == 0 and g_id != 0:
+                                    env.group_id = g_id
+                                q.append(env)
+                            self._rx_cond.notify_all()
+        finally:
+            sel.close()
+
+    def _select_next_group_locked(self) -> int | None:
+        num_g = len(self._group_queues)
+        if num_g == 0:
+            return None
+        for off in range(num_g):
+            g = (self._rr_cursor + off) % num_g
+            if self._group_queues[g]:
+                self._rr_cursor = (g + 1) % num_g
+                if any(not self._group_queues[other] for other in range(num_g) if other != g):
+                    self.zero_hol_skips += 1
+                return g
+        return None
+
+    def recv_envelope(self) -> LookaheadControlEnvelope:
+        num_g = len(self._group_queues)
+        if num_g == 0:
+            if self._closed:
+                raise AFDControlPlaneClosedError("ControlMux is closed")
+            raise RuntimeError("IndependentAGroupControlMux not started")
+
+        if self._ffn_rank == 0 or self._ffn_size <= 1:
+            with self._rx_cond:
+                while not self._closed:
+                    if self._rx_error is not None:
+                        raise self._rx_error
+                    chosen_g = self._select_next_group_locked()
+                    if chosen_g is not None:
+                        env = self._group_queues[chosen_g].popleft()
+                        break
+                    self._rx_cond.wait(timeout=0.05)
+                else:
+                    raise AFDControlPlaneClosedError("ControlMux is closed")
+
+            self._arb_seq += 1
+            if self._arb_follower_socks:
+                msg = struct.pack("!QI", self._arb_seq, chosen_g)
+                for fsock in self._arb_follower_socks:
+                    fsock.sendall(msg)
+        else:
+            assert self._arb_client_sock is not None
+            while not self._closed:
+                try:
+                    hdr = _sock_recv_exact(self._arb_client_sock, 12)
+                    _seq, chosen_g = struct.unpack("!QI", hdr)
+                    break
+                except socket.timeout:
+                    continue
+                except (ConnectionError, OSError) as exc:
+                    if self._closed:
+                        raise AFDControlPlaneClosedError("ControlMux closed") from exc
+                    raise AFDControlPlaneClosedError(f"ControlMux arb lost: {exc}") from exc
+            else:
+                raise AFDControlPlaneClosedError("ControlMux is closed")
+
+            with self._rx_cond:
+                while not self._closed:
+                    if self._rx_error is not None:
+                        raise self._rx_error
+                    if self._group_queues[chosen_g]:
+                        env = self._group_queues[chosen_g].popleft()
+                        break
+                    self._rx_cond.wait(timeout=0.05)
+                else:
+                    raise AFDControlPlaneClosedError("ControlMux is closed")
+
+        self.last_active_group_id = int(chosen_g)
+        self.arbitration_decisions += 1
+        self.group_dispatch_counts[chosen_g] = self.group_dispatch_counts.get(chosen_g, 0) + 1
+        self.last_payload = env.payload
+        if self._connector is not None and hasattr(self._connector, "set_active_attn_group"):
+            self._connector.set_active_attn_group(chosen_g)
+        return env
+
+    def send_dp_metadata_list(self, payload: AFDControlPayload) -> None:
+        """FFN-side control mux never originates DP metadata (satisfies AFDControlPlane ABC)."""
+        return None
+
+    def recv_dp_metadata_list(self) -> AFDControlPayload:
+        return self.recv_envelope().payload
+
+    def update_state_from_dp_metadata(self, payload: AFDControlPayload) -> None:
+        self.last_payload = payload
+        if self._connector is not None:
+            self._connector._apply_control_payload(payload)
+
+    def close(self) -> None:
+        self._closed = True
+        with self._rx_cond:
+            self._rx_cond.notify_all()
+        for s in self._group_socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        self._group_socks.clear()
+        for fs in self._arb_follower_socks:
+            try:
+                fs.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                fs.close()
+            except OSError:
+                pass
+        self._arb_follower_socks.clear()
+        if self._arb_client_sock is not None:
+            try:
+                self._arb_client_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                self._arb_client_sock.close()
+            except OSError:
+                pass
+            self._arb_client_sock = None
+        if self._arb_server_sock is not None:
+            try:
+                self._arb_server_sock.close()
+            except OSError:
+                pass
+            self._arb_server_sock = None
+        if self._rx_thread is not None:
+            self._rx_thread.join(timeout=2.0)
+            self._rx_thread = None
 
 
 # ---------------------------------------------------------------------------
@@ -652,8 +1119,27 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             if isinstance(self.extra_info, XMeshAFDExtraInfoV2)
             else XMeshAFDExtraInfoV2.from_mapping(self.extra_info.to_mapping())
         )
+        self.num_attn_groups: int = max(1, int(self.extra_v2.num_attn_groups))
+        self.attn_group_id: int = int(self.extra_v2.attn_group_id)
+        self.group_local_rank: int = int(role_rank)
+        self.effective_attn_group_size: int = (
+            int(self.extra_v2.attn_group_size)
+            if self.extra_v2.attn_group_size > 0
+            else max(1, self.attn_size // self.num_attn_groups)
+        )
+        if self.is_attn and self.num_attn_groups > 1:
+            self.role_rank = self.attn_group_id * self.effective_attn_group_size + self.group_local_rank
+        self._active_attn_group_id: int = 0 if self.num_attn_groups <= 1 else -1
+
         if control_plane_override is None:
-            self.control_plane = XMeshAFDControlPlaneV2(self)
+            if self.is_ffn and self.num_attn_groups > 1:
+                self.control_plane = IndependentAGroupControlMux(
+                    self,
+                    arb_host=self.extra_v2.ffn_arb_host,
+                    arb_port=self.extra_v2.ffn_arb_port,
+                )
+            else:
+                self.control_plane = XMeshAFDControlPlaneV2(self)
 
         # Resolve AFDModelSpec (explicit -> hf_text_config -> arch_name preset -> GLM-5.3 default)
         if model_spec is not None:
@@ -752,6 +1238,15 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
     def route_epoch(self) -> int:
         return self.eplb_manager.route_epoch if self.eplb_manager is not None else 1
 
+    @property
+    def active_attn_group_id(self) -> int:
+        return self._active_attn_group_id
+
+    def set_active_attn_group(self, group_id: int) -> None:
+        self._active_attn_group_id = int(group_id)
+        if self._comm is not None and hasattr(self._comm, "set_active_attn_group"):
+            self._comm.set_active_attn_group(int(group_id))
+
     def init_afd_connector(
         self,
         *,
@@ -772,18 +1267,26 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         coord_host = self.extra.coord_host or self.afd_config.host
         coord_port = int(self.extra.coord_port or self.afd_config.port)
         ctrl_port = int(self.extra.control_port)
+        ctrl_host = self.extra_v2.control_host or (
+            "127.0.0.1" if (self.is_attn and self.num_attn_groups > 1) else coord_host
+        )
 
         exchanged_e2f: list[int] | None = None
-        if isinstance(self.control_plane, XMeshAFDControlPlane):
+        if isinstance(self.control_plane, (XMeshAFDControlPlane, IndependentAGroupControlMux)):
             local_eids: list[int] | None = None
             if self.is_ffn and self._moe_layer_indices and self._moe_layer_indices[0] in self._local_experts:
                 local_eids = [int(x) for x in self._local_experts[self._moe_layer_indices[0]].expert_ids]
+            cp_attn_size = (
+                self.effective_attn_group_size
+                if (self.is_attn and self.num_attn_groups > 1)
+                else self.attn_size
+            )
             exchanged_e2f = self.control_plane.start_endpoint(
-                host=coord_host,
+                host=ctrl_host,
                 port=ctrl_port,
                 ffn_size=self.ffn_size,
                 timeout_s=self.extra.timeout_s,
-                attn_size=self.attn_size,
+                attn_size=cp_attn_size,
                 local_expert_ids=local_eids,
                 num_experts=self.num_experts,
             )
@@ -819,8 +1322,14 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             wire_dtype=self.wire_dtype,
             watchdog_timeout_ms=int(self.extra_v2.watchdog_timeout_ms),
             proxy_cpu_core_id=self.extra_v2.cpu_core_id,
+            num_attn_groups=self.num_attn_groups,
+            attn_group_size=self.effective_attn_group_size,
         )
         self._comm = XMeshCommunicator(xmesh_cfg, mock_bus=self._mock_bus)
+        if self.is_ffn and self.num_attn_groups > 1:
+            self._comm.set_attn_group_topology(
+                self.num_attn_groups, self.effective_attn_group_size
+            )
         self._build_expert_placement(exchanged_e2f=exchanged_e2f)
         self._initialized = True
 
@@ -877,7 +1386,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
         # Initialize Lookahead t+1 coordinator
         if self.enable_lookahead_t1 and self.control_plane is not None:
-            is_sender = self.is_attn and self.role_rank == 0 and hasattr(self.control_plane, "send_dp_metadata_list")
+            is_sender = self.is_attn and self.group_local_rank == 0 and hasattr(self.control_plane, "send_dp_metadata_list")
             is_receiver = self.is_ffn and hasattr(self.control_plane, "recv_dp_metadata_list")
             if is_sender or is_receiver:
                 self.lookahead_coord = LookaheadT1Coordinator(
@@ -974,7 +1483,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             if vals is not None:
                 dp_counts = [int(v) for v in (vals.tolist() if hasattr(vals, "tolist") else vals)]
                 dp_size = max(1, len(dp_counts))
-                tp_size = max(1, self.attn_size // dp_size) if self.attn_size >= dp_size else 1
+                eff_a = (
+                    getattr(self, "effective_attn_group_size", self.attn_size)
+                    if getattr(self, "num_attn_groups", 1) > 1
+                    else self.attn_size
+                )
+                tp_size = max(1, eff_a // dp_size) if eff_a >= dp_size else 1
                 total_dp = sum(((max(0, c) + tp_size - 1) // tp_size) * tp_size for c in dp_counts)
                 u_max = max(1, min(max_cap_u, total_dp))
                 m_max = max(1, min(max_cap_m, u_max * self.top_k))
@@ -1052,11 +1566,24 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
     def send_dp_metadata_list(self, payload: AFDControlPayload) -> None:
         self._check_graph_proxy_fault()
-        super().send_dp_metadata_list(payload)
+        cp = self.control_plane
+        if cp is None or not hasattr(cp, "send_dp_metadata_list"):
+            raise RuntimeError("XMeshAFDConnectorV2 control_plane does not support send_dp_metadata_list")
+        cp.send_dp_metadata_list(payload)  # type: ignore[attr-defined]
 
     def recv_dp_metadata_list(self) -> AFDControlPayload:
         self._check_graph_proxy_fault()
-        return super().recv_dp_metadata_list()
+        cp = self.control_plane
+        if cp is None or not hasattr(cp, "recv_dp_metadata_list"):
+            raise RuntimeError("XMeshAFDConnectorV2 control_plane does not support recv_dp_metadata_list")
+        return cp.recv_dp_metadata_list()  # type: ignore[attr-defined]
+
+    def update_state_from_dp_metadata(self, payload: AFDControlPayload) -> None:
+        cp = self.control_plane
+        if cp is not None and hasattr(cp, "update_state_from_dp_metadata"):
+            cp.update_state_from_dp_metadata(payload)  # type: ignore[attr-defined]
+        else:
+            self._apply_control_payload(payload)
 
     def schedule_lookahead_next_step(
         self,
@@ -1822,7 +2349,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         self.cell_watchdog.end_layer_heartbeat()
 
     def get_v2_telemetry(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "arch_name": self.model_spec.arch_name,
             "graph_mode": self.graph_mode,
             "wire_dtype": self.wire_dtype,
@@ -1835,7 +2362,17 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "cell_state": self.cell_watchdog.state.value,
             "watchdog_events": len(self.cell_watchdog.events),
             "kv_isolator": self.kv_isolator.stats(),
+            "num_attn_groups": self.num_attn_groups,
+            "attn_group_id": self.attn_group_id,
+            "active_attn_group_id": self._active_attn_group_id,
         }
+        if isinstance(self.control_plane, IndependentAGroupControlMux):
+            out["control_mux"] = {
+                "arbitration_decisions": self.control_plane.arbitration_decisions,
+                "zero_hol_skips": self.control_plane.zero_hol_skips,
+                "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
+            }
+        return out
 
     def synchronize_lanes(self) -> None:
         if self.graph_mode and self.graph_proxy is not None:
@@ -1856,6 +2393,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
 
 __all__ = [
+    "IndependentAGroupControlMux",
     "LookaheadControlEnvelope",
     "LookaheadT1Coordinator",
     "WIRE_BF16",

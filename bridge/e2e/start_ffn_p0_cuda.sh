@@ -46,6 +46,8 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6}"
 
 export MOONCAKE_CROSS_VERSION_COMPAT="${MOONCAKE_CROSS_VERSION_COMPAT:-0}"
 export MOONCAKE_PULL_READ_MODE="${MOONCAKE_PULL_READ_MODE:-}"
+export MOONCAKE_REVERSE_OVERLAY_V2="${MOONCAKE_REVERSE_OVERLAY_V2:-1}"
+export MOONCAKE_REVERSE_CONVERT_ON_PRODUCER="${MOONCAKE_REVERSE_CONVERT_ON_PRODUCER:-0}"
 
 PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
 NCCL_ROOT=$(python3 -c "import nvidia.nccl; print(nvidia.nccl.__path__[0])")
@@ -70,7 +72,7 @@ else
   EXTRA_ARGS+=(--max-cudagraph-capture-size 64)
 fi
 
-LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/collab_p0_ffn.log}"
+LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/c23a_p0_ffn-0.log}"
 KV_TRANSFER='{"kv_connector":"MooncakeConnector","kv_role":"kv_producer","kv_connector_extra_config":{"device_name":"ib7s400p0,ib7s400p1,ib7s400p2,ib7s400p3,ib7s400p4,ib7s400p5,ib7s400p6,ib7s400p7","mooncake_protocol":"rdma"}}'
 
 nohup vllm serve "${MODEL_PATH}" \
@@ -95,4 +97,4 @@ nohup vllm serve "${MODEL_PATH}" \
   "${EXTRA_ARGS[@]}" \
   > "${LOG_FILE}" 2>&1 < /dev/null &
 
-echo "COLLAB_FFN_P0_STARTED PID=$! HOST=${NODE_IP}:${PORT} MTP=${ENABLE_MTP}:${MTP_TOKENS} LOG=${LOG_FILE}"
+echo "C23A_ffn-0_P0_STARTED PID=$! HOST=${NODE_IP}:${PORT} MTP=${ENABLE_MTP}:${MTP_TOKENS} LOG=${LOG_FILE}"
