@@ -509,11 +509,31 @@ def patch_autoregressive_speculator_class(spec_cls: Any, cg_mode_enum: Any) -> b
                         else:
                             prepare_persistent_2k_work_metadata(b, num_reqs, padded_tokens)
                 else:
+                    padded_tokens = int(batch_desc.num_tokens)
+                    if (
+                        padded_tokens > num_reqs
+                        and hasattr(self, "input_buffers")
+                        and hasattr(self.input_buffers, "seq_lens")
+                    ):
+                        self.input_buffers.seq_lens[num_reqs:padded_tokens].zero_()
+                    if num_tokens_across_dp is not None:
+                        dp_rank = int(
+                            getattr(
+                                getattr(self, "parallel_config", None),
+                                "data_parallel_rank",
+                                0,
+                            )
+                        )
+                        if 0 <= dp_rank < int(num_tokens_across_dp.numel()):
+                            dp_tok = int(num_tokens_across_dp[dp_rank].item())
+                            if dp_tok > 0 and dp_tok != padded_tokens:
+                                num_tokens_across_dp = num_tokens_across_dp.clone()
+                                num_tokens_across_dp[dp_rank] = padded_tokens
                     eager_desc = dataclasses.replace(
                         batch_desc,
                         cg_mode=cg_mode_enum.NONE,
                         num_reqs=num_reqs,
-                        num_tokens=num_reqs,
+                        num_tokens=padded_tokens,
                     )
                     self._multi_step_decode(
                         num_reqs,

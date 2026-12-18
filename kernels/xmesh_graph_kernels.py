@@ -520,10 +520,12 @@ if HAS_TRITON:
         out_w_ptr,           # float32 [M_max]
         out_slot_ptr,        # int32 [M_max]
         out_tmap_ptr,        # int32 [M_max]
+        out_token_row_map_ptr,  # int32 [U_max, K] (when HAS_TOKEN_ROW_MAP=1)
         hidden_size,
         M_max,
         K: tl.constexpr,
         NUM_BLK: tl.constexpr,
+        HAS_TOKEN_ROW_MAP: tl.constexpr,
     ):
         u = tl.program_id(0)
         num_u = tl.load(num_unique_ptr)
@@ -532,11 +534,13 @@ if HAS_TRITON:
         src_x = unique_x_ptr + u.to(tl.int64) * hidden_size
         for kk in range(0, K):
             ek = tl.load(unique_e_ptr + u * K + kk)
+            assigned_row = -1
             if ek >= 0:
                 w = tl.load(unique_w_ptr + u * K + kk)
                 base_off = tl.load(expert_offsets_ptr + ek)
                 dst_row = base_off + tl.atomic_add(expert_cursors_ptr + ek, 1)
                 if dst_row < M_max:
+                    assigned_row = dst_row
                     tl.store(out_w_ptr + dst_row, w)
                     tl.store(out_slot_ptr + dst_row, ek)
                     tl.store(out_tmap_ptr + dst_row, u)
@@ -546,6 +550,8 @@ if HAS_TRITON:
                         m = offs < hidden_size
                         vals = tl.load(src_x + offs, mask=m)
                         tl.store(dst_x + offs, vals, mask=m)
+            if HAS_TOKEN_ROW_MAP:
+                tl.store(out_token_row_map_ptr + u.to(tl.int64) * K + kk, assigned_row)
 
     @triton.jit
     def _f_unpack_direct_triton_kernel(
@@ -680,6 +686,80 @@ if HAS_TRITON:
                 tl.store(dst_base + offs, q_u8, mask=m)
                 scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
                 tl.store(scale_ptr, scale)
+
+    @triton.jit
+    def _f_reduce_and_pack_combine_triton_kernel(
+        out_rows_ptr,        # bf16/fp32 [M_max, H]
+        row_tmap_ptr,        # int32 [M_max]
+        row_slot_ptr,        # int32 [M_max]
+        token_row_map_ptr,   # int32 [U_max, K] (when HAS_TOKEN_ROW_MAP=1)
+        send_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        peer_offsets_ptr,    # int32 [A]
+        stride_out_row,
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        M_max,
+        U_max,
+        K: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        HAS_TOKEN_ROW_MAP: tl.constexpr,
+    ):
+        pid_a = tl.program_id(0)
+        pos = tl.program_id(1)
+        b_idx = tl.program_id(2)
+
+        cnt_a = tl.load(peer_tokens_ptr + pid_a)
+        if pos >= cnt_a:
+            return
+        u = tl.load(peer_offsets_ptr + pid_a) + pos
+        if u < 0 or u >= U_max:
+            return
+
+        offs = b_idx * 128 + tl.arange(0, 128)
+        m = offs < hidden_size
+        acc = tl.zeros([128], dtype=tl.float32)
+
+        if HAS_TOKEN_ROW_MAP:
+            base_trm = u.to(tl.int64) * K
+            for kk in range(0, K):
+                r = tl.load(token_row_map_ptr + base_trm + kk)
+                if (r >= 0) and (r < M_max):
+                    slot = tl.load(row_slot_ptr + r)
+                    if slot >= 0:
+                        vals = tl.load(
+                            out_rows_ptr + r.to(tl.int64) * stride_out_row + offs,
+                            mask=m,
+                            other=0.0,
+                        ).to(tl.float32)
+                        acc += vals
+        else:
+            for r in range(0, M_max):
+                slot = tl.load(row_slot_ptr + r)
+                if slot >= 0:
+                    tmap = tl.load(row_tmap_ptr + r)
+                    if tmap == u:
+                        vals = tl.load(
+                            out_rows_ptr + r.to(tl.int64) * stride_out_row + offs,
+                            mask=m,
+                            other=0.0,
+                        ).to(tl.float32)
+                        acc += vals
+
+        dst_base = send_buf_ptr + pid_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        if WIRE_DTYPE == 0:
+            bf = acc.to(tl.bfloat16)
+            u16 = bf.to(tl.uint16, bitcast=True)
+            dst_u16 = (dst_base + b_idx.to(tl.int64) * 128 * 2).to(tl.pointer_type(tl.uint16))
+            tl.store(dst_u16 + tl.arange(0, 128), u16, mask=m)
+        else:
+            amax = tl.max(tl.abs(acc), axis=0)
+            scale = tl.maximum(amax / 448.0, 1e-12)
+            q_u8 = _triton_f32_to_e4m3fn_u8(acc / scale)
+            tl.store(dst_base + offs, q_u8, mask=m)
+            scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+            tl.store(scale_ptr, scale)
 
     @triton.jit
     def _a_combine_scatter_add_triton_kernel(
@@ -897,6 +977,12 @@ def _check_triton_scope_sys(dev: Any) -> bool:
 # Unified Static Kernel Dispatchers (Triton / PyTorch Static / NumPy Fallback)
 # =============================================================================
 
+def _as_contiguous_dtype(t: Any, dtype: Any) -> Any:
+    if t.dtype == dtype and t.is_contiguous():
+        return t
+    return t.to(dtype).contiguous()
+
+
 def _resolve_send_view(send_ring_buf: Any, mb_id: int) -> Any:
     if send_ring_buf.ndim == 3:
         return send_ring_buf[mb_id]
@@ -975,9 +1061,9 @@ def xmesh_a_pack_dispatch(
             k_pad = _next_pow2(K)
             _a_pack_dispatch_triton_kernel[(B_max, F)](
                 hidden_states,
-                topk_ids.to(torch.int32).contiguous(),
-                topk_weights.to(torch.float32).contiguous(),
-                expert_to_f_rank.to(torch.int32).contiguous(),
+                _as_contiguous_dtype(topk_ids, torch.int32),
+                _as_contiguous_dtype(topk_weights, torch.float32),
+                _as_contiguous_dtype(expert_to_f_rank, torch.int32),
                 send_mb,
                 out_peer_tokens,
                 out_tok_to_peer_pos,
@@ -1139,6 +1225,7 @@ def xmesh_f_unpack_permute(
     out_recv_count_psum: Optional[Any] = None,
     out_peer_offsets: Optional[Any] = None,
     out_num_unique: Optional[Any] = None,
+    out_token_row_map: Optional[Any] = None,
     scratch_unique_x: Optional[Any] = None,
     scratch_unique_e: Optional[Any] = None,
     scratch_unique_w: Optional[Any] = None,
@@ -1186,8 +1273,10 @@ def xmesh_f_unpack_permute(
             out_peer_offsets = torch.zeros((A,), dtype=torch.int32, device=dev)
         if out_num_unique is None:
             out_num_unique = torch.zeros((1,), dtype=torch.int32, device=dev)
+        if out_token_row_map is None:
+            out_token_row_map = torch.full((U_max, K), -1, dtype=torch.int32, device=dev)
 
-        pt_i32 = peer_tokens.to(torch.int32)
+        pt_i32 = peer_tokens if peer_tokens.dtype == torch.int32 else peer_tokens.to(torch.int32)
         psum_a = torch.cumsum(pt_i32, dim=0)
         out_peer_offsets.copy_(psum_a - pt_i32)
         out_num_unique.copy_(psum_a[-1:].to(torch.int32))
@@ -1226,7 +1315,7 @@ def xmesh_f_unpack_permute(
                 recv_mb,
                 pt_i32,
                 out_peer_offsets,
-                global_to_local_slot.to(torch.int32).contiguous(),
+                _as_contiguous_dtype(global_to_local_slot, torch.int32),
                 scratch_unique_x,
                 scratch_unique_e,
                 scratch_unique_w,
@@ -1255,16 +1344,19 @@ def xmesh_f_unpack_permute(
                 out_row_weights,
                 out_row_expert_slot,
                 out_row_token_map,
+                out_token_row_map,
                 H,
                 M_max,
                 K=K,
                 NUM_BLK=num_blk,
+                HAS_TOKEN_ROW_MAP=1,
             )
             return {
                 "x_padded": out_x_padded,
                 "row_weights": out_row_weights,
                 "row_expert_slot": out_row_expert_slot,
                 "row_token_map": out_row_token_map,
+                "token_row_map": out_token_row_map,
                 "recv_count_psum": out_recv_count_psum,
                 "peer_offsets": out_peer_offsets,
                 "num_unique": out_num_unique,
@@ -1348,12 +1440,15 @@ def xmesh_f_unpack_permute(
         out_row_weights.copy_(pad_w[:M_max])
         out_row_expert_slot.copy_(pad_s[:M_max])
         out_row_token_map.copy_(pad_t[:M_max])
+        tmap_val = torch.where(valid_pair & (dst_row < M_max), dst_row, torch.full_like(dst_row, -1))
+        out_token_row_map.copy_(tmap_val.to(torch.int32).view(U_max, K))
 
         return {
             "x_padded": out_x_padded,
             "row_weights": out_row_weights,
             "row_expert_slot": out_row_expert_slot,
             "row_token_map": out_row_token_map,
+            "token_row_map": out_token_row_map,
             "recv_count_psum": out_recv_count_psum,
             "peer_offsets": out_peer_offsets,
             "num_unique": out_num_unique,
@@ -1388,6 +1483,10 @@ def xmesh_f_unpack_permute(
         out_peer_offsets = np.zeros((A,), dtype=np.int32)
     if out_num_unique is None:
         out_num_unique = np.zeros((1,), dtype=np.int32)
+    if out_token_row_map is None:
+        out_token_row_map = np.full((U_max, K), -1, dtype=np.int32)
+    else:
+        out_token_row_map.fill(-1)
 
     psum_a = np.cumsum(pt_np, dtype=np.int32)
     out_peer_offsets[:] = psum_a - pt_np
@@ -1439,12 +1538,15 @@ def xmesh_f_unpack_permute(
                     out_row_weights[row] = uniq_w[u, k]
                     out_row_expert_slot[row] = ek
                     out_row_token_map[row] = u
+                    if u < U_max:
+                        out_token_row_map[u, k] = row
 
     return {
         "x_padded": out_x_padded,
         "row_weights": out_row_weights,
         "row_expert_slot": out_row_expert_slot,
         "row_token_map": out_row_token_map,
+        "token_row_map": out_token_row_map,
         "recv_count_psum": out_recv_count_psum,
         "peer_offsets": out_peer_offsets,
         "num_unique": out_num_unique,
@@ -1503,7 +1605,7 @@ def xmesh_f_unpack_direct(
         if out_num_unique is None:
             out_num_unique = torch.zeros((1,), dtype=torch.int32, device=dev)
 
-        pt_i32 = peer_tokens.to(torch.int32)
+        pt_i32 = peer_tokens if peer_tokens.dtype == torch.int32 else peer_tokens.to(torch.int32)
         psum_a = torch.cumsum(pt_i32, dim=0)
         out_peer_offsets.copy_(psum_a - pt_i32)
         out_num_unique.copy_(psum_a[-1:].to(torch.int32))
@@ -1795,6 +1897,161 @@ def xmesh_f_pack_combine(
     return pt_np, out_peer_nbytes
 
 
+def xmesh_f_reduce_and_pack_combine(
+    out_rows: Any,
+    row_token_map: Any,
+    row_expert_slot: Any,
+    peer_tokens: Any,
+    peer_offsets: Any,
+    send_ring_buf: Any,
+    *,
+    mb_id: int = 0,
+    max_unique_tokens: int,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    token_row_map: Optional[Any] = None,
+    out_peer_nbytes: Optional[Any] = None,
+    prefer_triton: bool = True,
+    skip_nbytes_compute: bool = False,
+) -> Tuple[Any, Any]:
+    """
+    Fused F-side register-level reduction + Combine wire packing (BF16 or FP8_BLK128).
+    Reads `out_rows` directly via `token_row_map` (or `row_token_map` fallback),
+    masks out dirty/sentinel tail rows with `row_expert_slot >= 0`, reduces in
+    FP32 registers, and writes quantized BF16/FP8_BLK128 directly into
+    `send_ring_buf[mb_id, peer, :]` without intermediate `sink` HBM traffic.
+    """
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    A = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    M_max = int(out_rows.shape[0])
+    H = int(out_rows.shape[1])
+    U_max = int(max_unique_tokens)
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+
+    if HAS_TORCH and isinstance(out_rows, torch.Tensor):
+        dev = out_rows.device
+        pt_i32 = _as_contiguous_dtype(peer_tokens, torch.int32)
+        po_i32 = _as_contiguous_dtype(peer_offsets, torch.int32)
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
+        if not skip_nbytes_compute:
+            out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
+
+        if U_max <= 0 or A <= 0 or H <= 0:
+            return pt_i32, out_peer_nbytes
+
+        rtm_i32 = _as_contiguous_dtype(row_token_map, torch.int32)
+        res_i32 = _as_contiguous_dtype(row_expert_slot, torch.int32)
+        has_trm = token_row_map is not None
+        if has_trm:
+            trm_i32 = _as_contiguous_dtype(token_row_map, torch.int32)
+            k_trm = max(1, int(trm_i32.shape[1]))
+        else:
+            trm_i32 = rtm_i32
+            k_trm = 1
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and out_rows.is_contiguous()
+        ):
+            max_pos = max(1, min(U_max, slot_bytes // tok_wire_stride))
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            _f_reduce_and_pack_combine_triton_kernel[(A, max_pos, num_blk)](
+                out_rows,
+                rtm_i32,
+                res_i32,
+                trm_i32,
+                send_mb,
+                pt_i32,
+                po_i32,
+                out_rows.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                M_max,
+                U_max,
+                K=k_trm,
+                WIRE_DTYPE=wire_dtype,
+                HAS_TOKEN_ROW_MAP=1 if has_trm else 0,
+                num_warps=4,
+            )
+            return pt_i32, out_peer_nbytes
+
+        # Pure PyTorch static fallback (matches Triton register-level FP32 reduction)
+        valid = (res_i32 >= 0) & (rtm_i32 >= 0) & (rtm_i32 < U_max)
+        safe_tmap = torch.where(valid, rtm_i32, torch.full_like(rtm_i32, U_max)).to(torch.int64)
+        sink_u = torch.zeros((U_max + 1, H), dtype=torch.float32, device=dev)
+        if M_max > 0:
+            masked_rows = torch.where(
+                valid.unsqueeze(-1),
+                out_rows.to(torch.float32),
+                torch.zeros((1, 1), dtype=torch.float32, device=dev),
+            )
+            sink_u.index_add_(0, safe_tmap, masked_rows)
+        reduced_u = sink_u[:U_max]
+
+        if wire_dtype == XMESH_WIRE_BF16:
+            u_bytes = reduced_u.to(torch.bfloat16).contiguous().view(torch.uint8).view(U_max, H * 2)
+        else:
+            q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(reduced_u)
+            u_bytes = torch.cat([q_u8.view(U_max, H), sc_f32.contiguous().view(torch.uint8).view(U_max, -1)], dim=1)
+
+        max_pos = slot_bytes // tok_wire_stride
+        if max_pos > 0:
+            pos_grid = torch.arange(max_pos, dtype=torch.int32, device=dev).view(1, max_pos).expand(A, max_pos)
+            valid_ap = pos_grid < pt_i32.view(A, 1)
+            u_grid = (po_i32.view(A, 1) + pos_grid).clamp(0, max(0, U_max - 1)).to(torch.int64)
+            gathered = u_bytes[u_grid.reshape(-1)].view(A, max_pos, tok_wire_stride)
+            gathered = torch.where(valid_ap.unsqueeze(-1), gathered, torch.zeros_like(gathered))
+            send_mb[:, : max_pos * tok_wire_stride].copy_(gathered.reshape(A, max_pos * tok_wire_stride))
+        return pt_i32, out_peer_nbytes
+
+    # NumPy CPU fallback
+    rows_np = np.asarray(out_rows)
+    if rows_np.dtype == np.uint16:
+        rows_f32 = _np_bf16_u16_to_f32(rows_np)
+    else:
+        rows_f32 = rows_np.astype(np.float32)
+
+    tmap_np = np.asarray(row_token_map, dtype=np.int32)
+    slot_np = np.asarray(row_expert_slot, dtype=np.int32)
+    pt_np = np.asarray(peer_tokens, dtype=np.int32)
+    po_np = np.asarray(peer_offsets, dtype=np.int32)
+
+    if out_peer_nbytes is None:
+        out_peer_nbytes = np.zeros((A,), dtype=np.int64)
+    if U_max <= 0 or A <= 0 or H <= 0:
+        out_peer_nbytes.fill(0)
+        return pt_np, out_peer_nbytes
+
+    reduced_np = np.zeros((U_max, H), dtype=np.float32)
+    for r in range(M_max):
+        if slot_np[r] >= 0 and 0 <= tmap_np[r] < U_max:
+            reduced_np[tmap_np[r]] += rows_f32[r]
+
+    if wire_dtype == XMESH_WIRE_BF16:
+        u_bytes = _np_f32_to_bf16_u16(reduced_np).view(np.uint8).reshape(U_max, H * 2)
+    else:
+        q_u8, sc_f32 = quantize_fp8_e4m3fn_blk128(reduced_np)
+        u_bytes = np.concatenate(
+            [q_u8.reshape(U_max, H), sc_f32.view(np.uint8).reshape(U_max, -1)],
+            axis=1,
+        )
+
+    for a in range(A):
+        cnt = int(pt_np[a])
+        base_u = int(po_np[a])
+        for pos in range(cnt):
+            off = pos * tok_wire_stride
+            send_mb[a, off : off + tok_wire_stride] = u_bytes[base_u + pos]
+        out_peer_nbytes[a] = cnt * tok_wire_stride
+
+    return pt_np, out_peer_nbytes
+
+
 def xmesh_f_pack_combine_direct(
     reduced_unique: Any,
     peer_tokens: Any,
@@ -1817,8 +2074,8 @@ def xmesh_f_pack_combine_direct(
 
     if HAS_TORCH and isinstance(reduced_unique, torch.Tensor):
         dev = reduced_unique.device
-        pt_i32 = peer_tokens.to(torch.int32)
-        po_i32 = peer_offsets.to(torch.int32)
+        pt_i32 = _as_contiguous_dtype(peer_tokens, torch.int32)
+        po_i32 = _as_contiguous_dtype(peer_offsets, torch.int32)
         if out_peer_nbytes is None:
             out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
         if not skip_nbytes_compute:
@@ -1915,8 +2172,8 @@ def xmesh_a_combine_scatter_add(
         if B_max == 0 or F == 0 or H == 0:
             return out_residual
         dev = out_residual.device
-        pt_i32 = peer_tokens.to(torch.int32)
-        t2p_i32 = tok_to_peer_pos.to(torch.int32)
+        pt_i32 = _as_contiguous_dtype(peer_tokens, torch.int32)
+        t2p_i32 = _as_contiguous_dtype(tok_to_peer_pos, torch.int32)
 
         if (
             prefer_triton
@@ -2190,7 +2447,8 @@ def xmesh_prewarm_triton_kernels(
         dummy_po = torch.zeros((p_cnt,), dtype=torch.int32, device=dev)
         dummy_ru = torch.zeros((1, hidden_size), dtype=torch.bfloat16, device=dev)
         dummy_rt = torch.zeros((1,), dtype=torch.int32, device=dev)
-        dummy_re = torch.zeros((1,), dtype=torch.int32, device=dev)
+        dummy_re = torch.full((1,), -1, dtype=torch.int32, device=dev)
+        dummy_trm = torch.full((1, max(1, int(top_k))), -1, dtype=torch.int32, device=dev)
         xmesh_f_unpack_permute(
             dummy_recv,
             dummy_pt,
@@ -2202,6 +2460,7 @@ def xmesh_prewarm_triton_kernels(
             max_expanded_rows=1,
             wire_dtype=wire_dtype,
             max_unique_tokens=1,
+            out_token_row_map=dummy_trm,
         )
         xmesh_f_unpack_direct(
             dummy_recv,
@@ -2232,6 +2491,32 @@ def xmesh_prewarm_triton_kernels(
             dummy_send,
             mb_id=0,
             wire_dtype=wire_dtype,
+        )
+        xmesh_f_reduce_and_pack_combine(
+            dummy_ru,
+            dummy_rt,
+            dummy_re,
+            dummy_pt,
+            dummy_po,
+            dummy_send,
+            mb_id=0,
+            max_unique_tokens=1,
+            wire_dtype=wire_dtype,
+            token_row_map=dummy_trm,
+            skip_nbytes_compute=True,
+        )
+        xmesh_f_reduce_and_pack_combine(
+            dummy_ru,
+            dummy_rt,
+            dummy_re,
+            dummy_pt,
+            dummy_po,
+            dummy_send,
+            mb_id=0,
+            max_unique_tokens=1,
+            wire_dtype=wire_dtype,
+            token_row_map=None,
+            skip_nbytes_compute=True,
         )
         for z_pt in (False, True):
             db_kernel[(1,)](
@@ -2323,10 +2608,11 @@ def xmesh_gpu_ring_doorbell(
                 seq_counter = torch.tensor([init_seq], dtype=torch.int32, device=dev)
                 seq_cache[(dev, slot_idx)] = seq_counter
         nbytes_arg = (
-            peer_nbytes.to(torch.int64).contiguous()
+            _as_contiguous_dtype(peer_nbytes, torch.int64)
             if peer_nbytes is not None
-            else peer_tokens.to(torch.int64)
+            else _as_contiguous_dtype(peer_tokens, torch.int64)
         )
+        pt_arg = _as_contiguous_dtype(peer_tokens, torch.int32)
         db_kernel = (
             _gpu_ring_doorbell_triton_kernel
             if _check_triton_scope_sys(dev)
@@ -2334,7 +2620,7 @@ def xmesh_gpu_ring_doorbell(
         )
         db_kernel[(1,)](
             addr_t,
-            peer_tokens.to(torch.int32).contiguous(),
+            pt_arg,
             nbytes_arg,
             seq_counter,
             op_type,
@@ -2509,6 +2795,7 @@ __all__ = [
     "xmesh_a_pack_dispatch",
     "xmesh_f_pack_combine",
     "xmesh_f_pack_combine_direct",
+    "xmesh_f_reduce_and_pack_combine",
     "xmesh_f_unpack_direct",
     "xmesh_f_unpack_permute",
     "xmesh_gpu_ring_doorbell",

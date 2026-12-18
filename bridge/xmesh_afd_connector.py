@@ -455,34 +455,46 @@ class XMeshAFDControlPlane(AFDControlPlane):
 
             def _accept_all() -> None:
                 deadline = time.monotonic() + timeout_s
-                while not self._closed and (len(ffn_conns) + len(attn_conns)) < total_clients:
+                while not self._closed and (len(ffn_conns) < ffn_size or len(attn_conns) < max(0, attn_size - 1)):
                     if time.monotonic() > deadline:
                         break
                     conn: socket.socket | None = None
                     try:
                         conn, _ = srv.accept()
                         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        conn.settimeout(timeout_s)
+                        conn.settimeout(min(10.0, max(1.0, deadline - time.monotonic())))
                         reg = json.loads(_sock_recv_frame(conn).decode("utf-8"))
                         c_role = str(reg.get("role", "ffn"))
                         c_rank = int(reg.get("role_rank", 0))
                         c_eids = [int(x) for x in (reg.get("expert_ids") or [])]
+                        stale_sock: socket.socket | None = None
                         with self._cond:
                             if c_role == "ffn":
+                                prev = ffn_conns.get(c_rank)
+                                if prev is not None:
+                                    stale_sock = prev[0]
                                 ffn_conns[c_rank] = (conn, c_eids)
                             else:
+                                stale_sock = attn_conns.get(c_rank)
                                 attn_conns[c_rank] = conn
                             self._cond.notify_all()
                         conn = None
+                        if stale_sock is not None:
+                            try:
+                                stale_sock.close()
+                            except OSError:
+                                pass
                     except socket.timeout:
                         continue
-                    except OSError:
+                    except (ConnectionError, OSError, ValueError):
                         if conn is not None:
                             try:
                                 conn.close()
                             except OSError:
                                 pass
-                        break
+                        if self._closed or self._server_sock is None or srv.fileno() < 0:
+                            break
+                        continue
 
             def _cleanup_failed_server() -> None:
                 self._closed = True
@@ -547,26 +559,39 @@ class XMeshAFDControlPlane(AFDControlPlane):
             with self._lock:
                 self._client_socks = [ffn_conns[f_r][0] for f_r in sorted(ffn_conns)]
                 for sock in self._client_socks:
+                    sock.settimeout(max(1.0, min(30.0, timeout_s)))
                     _sock_send_frame(sock, ack_bytes)
                 for a_sock in attn_conns.values():
                     try:
+                        a_sock.settimeout(max(1.0, min(30.0, timeout_s)))
                         _sock_send_frame(a_sock, ack_bytes)
                     finally:
                         try:
                             a_sock.close()
                         except OSError:
                             pass
+            if self._server_sock is not None:
+                try:
+                    self._server_sock.close()
+                except OSError:
+                    pass
+                self._server_sock = None
+            if self._accept_thread is not None:
+                self._accept_thread.join(timeout=2.0)
+                self._accept_thread = None
             return e2f if e2f else None
 
         # Client path: F[0..ffn_size-1] or A[1..attn_size-1]
         deadline = time.monotonic() + timeout_s
+        connect_cap_s = float(getattr(self, "_connect_timeout_s", 5.0))
         last_err: Exception | None = None
         while not self._closed and time.monotonic() < deadline:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+            s.settimeout(min(connect_cap_s, max(0.5, deadline - time.monotonic())))
             try:
                 s.connect((host, port))
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.settimeout(max(1.0, deadline - time.monotonic()))
                 reg_payload = json.dumps(
                     {
                         "role": role,

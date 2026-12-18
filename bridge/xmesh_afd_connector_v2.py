@@ -154,6 +154,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     attn_group_endpoints: tuple[str, ...] = ()
     ffn_arb_host: str = "127.0.0.1"
     ffn_arb_port: int = 29580
+    enable_layer_coalescing: bool = False
+    coalesce_window_us: int = 1500
+    active_group_ttl_ms: float = 250.0
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
@@ -204,6 +207,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             attn_group_endpoints=eps_tuple,
             ffn_arb_host=str(r.get("ffn_arb_host", "127.0.0.1")),
             ffn_arb_port=int(r.get("ffn_arb_port", 29580)),
+            enable_layer_coalescing=bool(r.get("enable_layer_coalescing", False)),
+            coalesce_window_us=int(r.get("coalesce_window_us", 1500)),
+            active_group_ttl_ms=float(r.get("active_group_ttl_ms", 250.0)),
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -225,6 +231,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
                 "attn_group_endpoints": list(self.attn_group_endpoints),
                 "ffn_arb_host": self.ffn_arb_host,
                 "ffn_arb_port": self.ffn_arb_port,
+                "enable_layer_coalescing": self.enable_layer_coalescing,
+                "coalesce_window_us": self.coalesce_window_us,
+                "active_group_ttl_ms": self.active_group_ttl_ms,
             }
         )
         return out
@@ -644,15 +653,17 @@ class IndependentAGroupControlMux(AFDControlPlane):
         ).encode("utf-8")
 
         deadline = time.monotonic() + timeout_s
+        connect_cap_s = float(getattr(self, "_connect_timeout_s", 5.0))
         for g_host, g_port in endpoints:
             last_err: Exception | None = None
             connected_sock: socket.socket | None = None
             while not self._closed and time.monotonic() < deadline:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+                s.settimeout(min(connect_cap_s, max(0.5, deadline - time.monotonic())))
                 try:
                     s.connect((g_host, int(g_port)))
                     s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    s.settimeout(max(1.0, deadline - time.monotonic()))
                     _sock_send_frame(s, reg_payload)
                     ack = json.loads(_sock_recv_frame(s).decode("utf-8"))
                     e2f = [int(x) for x in (ack.get("expert_to_f_rank") or [])]
@@ -666,8 +677,20 @@ class IndependentAGroupControlMux(AFDControlPlane):
                     s.close()
                     time.sleep(0.05)
             if self._closed:
+                for gs in self._group_socks:
+                    try:
+                        gs.close()
+                    except OSError:
+                        pass
+                self._group_socks.clear()
                 raise AFDControlPlaneClosedError("ControlMux closed during handshake")
             if connected_sock is None:
+                for gs in self._group_socks:
+                    try:
+                        gs.close()
+                    except OSError:
+                        pass
+                self._group_socks.clear()
                 raise TimeoutError(
                     f"IndependentAGroupControlMux failed to connect to {g_host}:{g_port}: {last_err}"
                 )
@@ -687,20 +710,33 @@ class IndependentAGroupControlMux(AFDControlPlane):
                     try:
                         conn, _ = self._arb_server_sock.accept()
                         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                        conn.settimeout(1.0)
+                        conn.settimeout(min(5.0, max(1.0, deadline - time.monotonic())))
                         (f_r,) = struct.unpack("!I", _sock_recv_exact(conn, 4))
+                        prev_follower = followers.get(int(f_r))
+                        if prev_follower is not None:
+                            try:
+                                prev_follower.close()
+                            except OSError:
+                                pass
                         followers[int(f_r)] = conn
                     except socket.timeout:
                         continue
                 self._arb_follower_socks = [followers[r] for r in sorted(followers)]
+                if self._arb_server_sock is not None:
+                    try:
+                        self._arb_server_sock.close()
+                    except OSError:
+                        pass
+                    self._arb_server_sock = None
             else:
                 arb_host = self._arb_host or "127.0.0.1"
                 while not self._closed and time.monotonic() < deadline:
                     cs = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                    cs.settimeout(min(5.0, max(0.5, deadline - time.monotonic())))
+                    cs.settimeout(min(connect_cap_s, max(0.5, deadline - time.monotonic())))
                     try:
                         cs.connect((arb_host, self._bound_arb_port))
                         cs.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        cs.settimeout(max(1.0, deadline - time.monotonic()))
                         cs.sendall(struct.pack("!I", self._ffn_rank))
                         cs.settimeout(1.0)
                         self._arb_client_sock = cs
@@ -987,6 +1023,8 @@ class XMeshTransferStateV2(XMeshTransferState):
     peer_offsets: Any = None
     peer_tokens_tensor: Any = None
     max_unique_tokens: int = 0
+    token_row_map: Any = None
+    _deferred_out_rows: Any = None
 
 
 def static_grouped_swiglu_moe(
@@ -997,6 +1035,8 @@ def static_grouped_swiglu_moe(
     w13: Any,
     w2: Any,
     out_rows: Any | None = None,
+    *,
+    zero_init: bool = True,
 ) -> Any:
     """
     Zero-sync static Grouped SwiGLU MoE execution on [M_max, H] with sentinel row_expert_slot == -1.
@@ -1007,8 +1047,8 @@ def static_grouped_swiglu_moe(
     e_local = int(w13.shape[0])
     inter = int(w2.shape[2])
     if out_rows is None:
-        out_rows = torch.zeros_like(x_padded)
-    else:
+        out_rows = torch.empty_like(x_padded)
+    elif zero_init:
         out_rows.zero_()
 
     valid = row_expert_slot >= 0
@@ -1130,14 +1170,27 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         if self.is_attn and self.num_attn_groups > 1:
             self.role_rank = self.attn_group_id * self.effective_attn_group_size + self.group_local_rank
         self._active_attn_group_id: int = 0 if self.num_attn_groups <= 1 else -1
+        self._active_attn_group_mask: int = 1 if self.num_attn_groups <= 1 else 0
 
         if control_plane_override is None:
             if self.is_ffn and self.num_attn_groups > 1:
-                self.control_plane = IndependentAGroupControlMux(
-                    self,
-                    arb_host=self.extra_v2.ffn_arb_host,
-                    arb_port=self.extra_v2.ffn_arb_port,
-                )
+                if self.extra_v2.enable_layer_coalescing:
+                    from layer_coalescing_mux import LayerCoalescingControlMux
+
+                    self.control_plane = LayerCoalescingControlMux(
+                        self,
+                        arb_host=self.extra_v2.ffn_arb_host,
+                        arb_port=self.extra_v2.ffn_arb_port,
+                        enable_layer_coalescing=True,
+                        coalesce_window_us=self.extra_v2.coalesce_window_us,
+                        active_group_ttl_ms=self.extra_v2.active_group_ttl_ms,
+                    )
+                else:
+                    self.control_plane = IndependentAGroupControlMux(
+                        self,
+                        arb_host=self.extra_v2.ffn_arb_host,
+                        arb_port=self.extra_v2.ffn_arb_port,
+                    )
             else:
                 self.control_plane = XMeshAFDControlPlaneV2(self)
 
@@ -1217,6 +1270,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         self._static_a_pt_recv: list[torch.Tensor] = []
         self._static_a_err: list[torch.Tensor] = []
         self._static_a_ml: list[torch.Tensor] = []
+        self._static_a_t2p: list[torch.Tensor] = []
         self._static_f_pt_recv: list[torch.Tensor] = []
         self._static_f_pnb_send: list[torch.Tensor] = []
         self._static_f_err: list[torch.Tensor] = []
@@ -1242,10 +1296,31 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
     def active_attn_group_id(self) -> int:
         return self._active_attn_group_id
 
+    @property
+    def active_attn_group_mask(self) -> int:
+        return self._active_attn_group_mask
+
     def set_active_attn_group(self, group_id: int) -> None:
-        self._active_attn_group_id = int(group_id)
+        gid = int(group_id)
+        self._active_attn_group_id = gid
+        self._active_attn_group_mask = 0 if gid < 0 else (1 << gid)
         if self._comm is not None and hasattr(self._comm, "set_active_attn_group"):
-            self._comm.set_active_attn_group(int(group_id))
+            self._comm.set_active_attn_group(gid)
+
+    def set_active_attn_group_mask(self, group_mask: int) -> None:
+        mask = int(group_mask)
+        self._active_attn_group_mask = mask
+        if mask > 0 and (mask & (mask - 1)) == 0:
+            self._active_attn_group_id = mask.bit_length() - 1
+        elif mask == 0:
+            self._active_attn_group_id = -1
+        else:
+            self._active_attn_group_id = -1
+        if self._comm is not None:
+            if hasattr(self._comm, "set_active_attn_group_mask"):
+                self._comm.set_active_attn_group_mask(mask)
+            elif self._active_attn_group_id >= 0 and hasattr(self._comm, "set_active_attn_group"):
+                self._comm.set_active_attn_group(self._active_attn_group_id)
 
     def init_afd_connector(
         self,
@@ -1417,6 +1492,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             self._static_a_pt_recv = [torch.zeros((num_f,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
             self._static_a_err = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
             self._static_a_ml = [torch.zeros((1,), dtype=torch.int32, device=dev) for _ in range(max_mb)]
+            self._static_a_t2p = [torch.full((max_tok, num_f), -1, dtype=torch.int32, device=dev) for _ in range(max_mb)]
         if self.is_ffn:
             num_a = max(1, self.attn_size)
             self._static_f_recv_ring = torch.zeros(
@@ -1460,6 +1536,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     "scratch_expert_offsets": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "scratch_expert_cursors": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "reduce_sink": torch.zeros((u_cap + 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "token_row_map": torch.full((u_cap, self.top_k), -1, dtype=torch.int32, device=dev),
                 }
                 for _ in range(max_mb)
             ]
@@ -1483,9 +1560,10 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             if vals is not None:
                 dp_counts = [int(v) for v in (vals.tolist() if hasattr(vals, "tolist") else vals)]
                 dp_size = max(1, len(dp_counts))
+                group_sz = getattr(self, "effective_attn_group_size", self.attn_size)
                 eff_a = (
-                    getattr(self, "effective_attn_group_size", self.attn_size)
-                    if getattr(self, "num_attn_groups", 1) > 1
+                    group_sz
+                    if (getattr(self, "num_attn_groups", 1) > 1 and dp_size <= group_sz)
                     else self.attn_size
                 )
                 tp_size = max(1, eff_a // dp_size) if eff_a >= dp_size else 1
@@ -1493,7 +1571,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 u_max = max(1, min(max_cap_u, total_dp))
                 m_max = max(1, min(max_cap_m, u_max * self.top_k))
                 return u_max, m_max
-        u_max = max(1, min(max_cap_u, self.extra_v2.max_tokens_per_peer))
+        active_groups = (
+            max(1, bin(int(self._active_attn_group_mask) & 0xFFFFFFFFFFFFFFFF).count("1"))
+            if getattr(self, "_active_attn_group_mask", 0) > 0
+            else 1
+        )
+        u_max = max(1, min(max_cap_u, self.extra_v2.max_tokens_per_peer * active_groups))
         m_max = max(1, min(max_cap_m, u_max * self.top_k))
         return u_max, m_max
 
@@ -1576,7 +1659,21 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         cp = self.control_plane
         if cp is None or not hasattr(cp, "recv_dp_metadata_list"):
             raise RuntimeError("XMeshAFDConnectorV2 control_plane does not support recv_dp_metadata_list")
-        return cp.recv_dp_metadata_list()  # type: ignore[attr-defined]
+        payload = cp.recv_dp_metadata_list()  # type: ignore[attr-defined]
+        if (
+            self.is_ffn
+            and self.role_rank == 0
+            and self.num_attn_groups > 1
+            and hasattr(cp, "arbitration_decisions")
+            and (int(cp.arbitration_decisions) % 500 == 0)
+        ):
+            telem = cp.get_telemetry() if hasattr(cp, "get_telemetry") else {
+                "arbitration_decisions": cp.arbitration_decisions,
+                "zero_hol_skips": getattr(cp, "zero_hol_skips", 0),
+                "group_dispatch_counts": dict(getattr(cp, "group_dispatch_counts", {})),
+            }
+            print(f"[XMeshAFDConnectorV2] control_mux telemetry={json.dumps(telem, sort_keys=True)}", flush=True)
+        return payload
 
     def update_state_from_dp_metadata(self, payload: AFDControlPayload) -> None:
         cp = self.control_plane
@@ -1652,16 +1749,8 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
         assert self._expert_to_f_rank is not None
         num_tokens = int(hidden_states.shape[0])
-        topk_ids_i32 = topk_ids.to(torch.int32)
-        topk_w_f32 = topk_weights.to(torch.float32)
-
-        valid_mask = (topk_ids_i32 >= 0) & (topk_ids_i32 < self.num_experts)
-        clamped_ids = topk_ids_i32.clamp(0, self.num_experts - 1)
-        target_f = torch.where(
-            valid_mask,
-            self._expert_to_f_rank[clamped_ids],
-            torch.full_like(topk_ids_i32, -1),
-        )
+        topk_ids_i32 = topk_ids if topk_ids.dtype == torch.int32 else topk_ids.to(torch.int32)
+        topk_w_f32 = topk_weights if topk_weights.dtype == torch.float32 else topk_weights.to(torch.float32)
 
         use_fp8_wire = self.wire_dtype == "fp8_blk128"
         wire_id = WIRE_FP8_BLK128 if use_fp8_wire else WIRE_BF16
@@ -1683,10 +1772,20 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 and getattr(getattr(self.graph_proxy, "arrays", None), "send_doorbells_gpu_ptr", 0) != 0
                 and str(self.device) != "cpu"
             )
-            if use_gpu_proxy and not self._static_a_pt_send:
+            if use_gpu_proxy and (not self._static_a_pt_send or not self._static_a_t2p):
                 self._init_static_graph_buffers()
 
-            hs_c = hidden_states.contiguous()
+            hs_c = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+            t2p_buf = (
+                self._static_a_t2p[stage_idx][:num_tokens]
+                if (
+                    self._static_a_t2p
+                    and stage_idx < len(self._static_a_t2p)
+                    and num_tokens <= int(self._static_a_t2p[stage_idx].shape[0])
+                    and not any(s == stage_idx for s, _ in self._static_t2p_pending)
+                )
+                else None
+            )
             pt, pnb, t2p = _xgk.xmesh_a_pack_dispatch(
                 hs_c,
                 topk_ids_i32,
@@ -1697,6 +1796,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 wire_dtype=wire_id,
                 out_peer_tokens=self._static_a_pt_send[stage_idx] if use_gpu_proxy else None,
                 out_peer_nbytes=self._static_a_pnb_send[stage_idx] if use_gpu_proxy else None,
+                out_tok_to_peer_pos=t2p_buf,
                 skip_zero_peer_tokens=use_gpu_proxy,
                 skip_nbytes_compute=use_gpu_proxy,
             )
@@ -1750,6 +1850,13 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
         if not self.graph_mode:
             # Eager reference path with optional FP8 wire
+            valid_mask = (topk_ids_i32 >= 0) & (topk_ids_i32 < self.num_experts)
+            clamped_ids = topk_ids_i32.clamp(0, self.num_experts - 1)
+            target_f = torch.where(
+                valid_mask,
+                self._expert_to_f_rank[clamped_ids],
+                torch.full_like(topk_ids_i32, -1),
+            )
             peer_acts = []
             peer_metas = []
             peer_indices: list[torch.Tensor] = []
@@ -2025,6 +2132,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 out_recv_count_psum=st_bufs["recv_count_psum"],
                 out_peer_offsets=st_bufs["peer_offsets"],
                 out_num_unique=st_bufs["num_unique"],
+                out_token_row_map=st_bufs["token_row_map"][:u_max],
                 scratch_unique_x=st_bufs["scratch_unique_x"][:u_max],
                 scratch_unique_e=st_bufs["scratch_unique_e"][:u_max],
                 scratch_unique_w=st_bufs["scratch_unique_w"][:u_max],
@@ -2046,6 +2154,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 peer_offsets=unpacked["peer_offsets"],
                 peer_tokens_tensor=pt_t,
                 max_unique_tokens=u_max,
+                token_row_map=unpacked.get("token_row_map"),
             )
             md = AFDTransferMetadata.create_ffn_metadata(layer_idx=layer_idx, stage_idx=stage_idx, seq_lens=toks_meta)
             return AFDA2FTransferPayload(
@@ -2163,12 +2272,21 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         rows_x = payload.hidden_states
         m_cnt = int(rows_x.shape[0])
         u_max = max(1, int(state.max_unique_tokens))
+        use_fused_reduce = (
+            self.graph_mode
+            and HAS_GRAPH_KERNELS
+            and hasattr(_xgk, "xmesh_f_reduce_and_pack_combine")
+            and bool(self._static_f_scratch_per_stage)
+        )
         if self._static_f_scratch_per_stage:
             st_bufs = self._static_f_scratch_per_stage[state.stage_idx % len(self._static_f_scratch_per_stage)]
             out_rows = st_bufs["out_rows"][:m_cnt]
-            out_rows.zero_()
-            sink = st_bufs["reduce_sink"][: u_max + 1]
-            sink.zero_()
+            if not use_fused_reduce:
+                out_rows.zero_()
+                sink = st_bufs["reduce_sink"][: u_max + 1]
+                sink.zero_()
+            else:
+                sink = st_bufs["reduce_sink"][:u_max]
         else:
             out_rows = torch.zeros_like(rows_x)
             sink = torch.zeros((u_max + 1, self.hidden_size), dtype=out_rows.dtype, device=out_rows.device)
@@ -2203,7 +2321,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 weights.w13,
                 weights.w2,
                 out_rows=out_rows,
+                zero_init=not use_fused_reduce,
             )
+
+        if use_fused_reduce:
+            state._deferred_out_rows = out_rows
+            return sink
 
         # Static reduction into [u_max, H] with sentinel tail index = u_max (zero .item())
         valid = (state.row_expert_slot >= 0) & (state.row_token_map >= 0) & (state.row_token_map < u_max)
@@ -2242,12 +2365,78 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 assert self._static_f_send_ring is not None
                 send_ring = self._static_f_send_ring
 
+            deferred_rows = getattr(state, "_deferred_out_rows", None)
+            if deferred_rows is not None and hasattr(_xgk, "xmesh_f_reduce_and_pack_combine"):
+                state._deferred_out_rows = None
+                use_gpu_proxy = (
+                    self.graph_proxy is not None
+                    and has_comm_buf
+                    and getattr(getattr(self.graph_proxy, "arrays", None), "send_doorbells_gpu_ptr", 0) != 0
+                    and str(self.device) != "cpu"
+                )
+                if use_gpu_proxy and not self._static_f_pnb_send:
+                    self._init_static_graph_buffers()
+                comb_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, 0)
+                pt, pnb = _xgk.xmesh_f_reduce_and_pack_combine(
+                    deferred_rows if deferred_rows.is_contiguous() else deferred_rows.contiguous(),
+                    state.row_token_map,
+                    state.row_expert_slot,
+                    state.peer_tokens_tensor,
+                    state.peer_offsets,
+                    send_ring,
+                    mb_id=state.stage_idx,
+                    max_unique_tokens=max(1, int(state.max_unique_tokens)),
+                    wire_dtype=wire_id,
+                    token_row_map=getattr(state, "token_row_map", None),
+                    out_peer_nbytes=self._static_f_pnb_send[state.stage_idx] if use_gpu_proxy else None,
+                    skip_nbytes_compute=use_gpu_proxy,
+                )
+                if self.graph_proxy is not None and has_comm_buf:
+                    _xgk.xmesh_gpu_ring_doorbell(
+                        self.graph_proxy,
+                        1,
+                        state.stage_idx,
+                        layer_idx,
+                        pt,
+                        pnb,
+                        wire_dtype=wire_id,
+                        tok_wire_stride=comb_stride,
+                        zero_peer_tokens_after_read=False,
+                    )
+                    self.cell_watchdog.end_layer_heartbeat()
+                    return
+
+                act_b = _xgk.get_wire_act_bytes_per_token(wire_id, self.hidden_size)
+                per_peer: list[torch.Tensor | None] = []
+                for a in range(self.attn_size):
+                    cnt = int(state.peer_token_counts[a])
+                    if cnt == 0:
+                        per_peer.append(None)
+                    else:
+                        slot_u8 = send_ring[state.stage_idx, a, : cnt * act_b]
+                        wire_t = (
+                            slot_u8.view(cnt, act_b).clone()
+                            if use_fp8_wire
+                            else slot_u8.view(torch.bfloat16).view(cnt, self.hidden_size).clone()
+                        )
+                        per_peer.append(wire_t)
+                        self._wire_bytes_sent += cnt * act_b
+                comm.combine_async(
+                    mb_id=state.stage_idx,
+                    layer_id=layer_idx,
+                    peer_activations=per_peer,
+                    peer_metadata=None,
+                    sync_stream=True,
+                )
+                self.cell_watchdog.end_layer_heartbeat()
+                return
+
             if self.graph_proxy is not None and has_comm_buf and hasattr(_xgk, "xmesh_f_pack_combine_direct"):
                 if not self._static_f_pnb_send:
                     self._init_static_graph_buffers()
                 comb_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, 0)
                 pt, pnb = _xgk.xmesh_f_pack_combine_direct(
-                    ffn_output.contiguous(),
+                    ffn_output if ffn_output.is_contiguous() else ffn_output.contiguous(),
                     state.peer_tokens_tensor,
                     state.peer_offsets,
                     send_ring,
@@ -2365,13 +2554,18 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "num_attn_groups": self.num_attn_groups,
             "attn_group_id": self.attn_group_id,
             "active_attn_group_id": self._active_attn_group_id,
+            "active_attn_group_mask": self._active_attn_group_mask,
+            "enable_layer_coalescing": self.extra_v2.enable_layer_coalescing,
         }
         if isinstance(self.control_plane, IndependentAGroupControlMux):
-            out["control_mux"] = {
-                "arbitration_decisions": self.control_plane.arbitration_decisions,
-                "zero_hol_skips": self.control_plane.zero_hol_skips,
-                "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
-            }
+            if hasattr(self.control_plane, "get_telemetry"):
+                out["control_mux"] = self.control_plane.get_telemetry()
+            else:
+                out["control_mux"] = {
+                    "arbitration_decisions": self.control_plane.arbitration_decisions,
+                    "zero_hol_skips": self.control_plane.zero_hol_skips,
+                    "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
+                }
         return out
 
     def synchronize_lanes(self) -> None:
@@ -2381,6 +2575,22 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
 
     def close(self) -> None:
         try:
+            if (
+                self.is_ffn
+                and self.role_rank == 0
+                and self.num_attn_groups > 1
+                and isinstance(self.control_plane, IndependentAGroupControlMux)
+            ):
+                telem = (
+                    self.control_plane.get_telemetry()
+                    if hasattr(self.control_plane, "get_telemetry")
+                    else {
+                        "arbitration_decisions": self.control_plane.arbitration_decisions,
+                        "zero_hol_skips": self.control_plane.zero_hol_skips,
+                        "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
+                    }
+                )
+                print(f"[XMeshAFDConnectorV2] final control_mux telemetry={json.dumps(telem, sort_keys=True)}", flush=True)
             if self.lookahead_coord is not None:
                 self.lookahead_coord.close()
                 self.lookahead_coord = None

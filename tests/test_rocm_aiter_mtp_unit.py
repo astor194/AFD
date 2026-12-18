@@ -358,12 +358,37 @@ class TestRocmMlaSparseInplaceUpdate(unittest.TestCase):
         )
         self.assertEqual(calls, [("prep_2k", 3, 4, ""), ("fused_graph", 3, 4, "FULL")])
 
-        # Case 2: < 2068 -> safe eager fallback with cg_mode=NONE and num_tokens=num_reqs
+        # Case 2: < 2068 -> safe eager fallback preserving DP-padded num_tokens while zeroing tail seq_lens
         calls.clear()
+        spec.parallel_config = SimpleNamespace(data_parallel_rank=0)
+        spec.input_buffers.seq_lens = torch.tensor([128, 4000, 5000, 99999], dtype=torch.int32)
+        dp_toks = torch.tensor([4, 4, 4, 4, 4, 4, 4, 4], dtype=torch.int32)
         spec._run_fused_multi_step_decode(
-            3, False, FakeDesc("FULL", 4, 4), None, torch.tensor([128, 4000, 5000, 0]), 4
+            3, False, FakeDesc("FULL", 4, 4), dp_toks, torch.tensor([128, 4000, 5000, 0]), 4
         )
-        self.assertEqual(calls, [("eager_fallback", 3, 3, "NONE")])
+        self.assertEqual(calls, [("eager_fallback", 3, 4, "NONE")])
+        self.assertEqual(int(spec.input_buffers.seq_lens[3].item()), 0)
+
+        # Case 3: DP=8 C=256 edge case (num_reqs=7, batch_desc.num_tokens=8, num_tokens_across_dp[r]=8)
+        calls.clear()
+        spec.parallel_config = SimpleNamespace(data_parallel_rank=2)
+        spec.input_buffers.seq_lens = torch.tensor([100, 200, 300, 400, 500, 600, 700, 88888], dtype=torch.int32)
+        dp8_toks = torch.tensor([8, 8, 8, 8, 8, 8, 8, 8], dtype=torch.int32)
+
+        def _check_dp_eager(n_reqs, skip_attn, bdesc, n_across_dp, *rest):
+            self.assertEqual(int(bdesc.num_tokens), int(n_across_dp[2].item()))
+            calls.append(("eager_dp8", n_reqs, int(bdesc.num_tokens), bdesc.cg_mode))
+
+        orig_msd = spec._multi_step_decode
+        spec._multi_step_decode = _check_dp_eager
+        try:
+            spec._run_fused_multi_step_decode(
+                7, False, FakeDesc("FULL", 8, 8), dp8_toks, torch.tensor([100, 200, 300, 400, 500, 600, 700, 0]), 4
+            )
+            self.assertEqual(calls, [("eager_dp8", 7, 8, "NONE")])
+            self.assertEqual(int(spec.input_buffers.seq_lens[7].item()), 0)
+        finally:
+            spec._multi_step_decode = orig_msd
 
 
 @unittest.skipUnless(_has_rocm_vllm_aiter(), "requires ROCm ROCm-Accelerator GPU + vllm + aiter")

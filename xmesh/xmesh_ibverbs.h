@@ -484,6 +484,28 @@ int xmesh_set_active_attn_group(
     xmesh_ctx_t* ctx,
     int32_t group_id);
 
+int xmesh_set_active_attn_group_mask(
+    xmesh_ctx_t* ctx,
+    uint64_t group_mask);
+
+uint64_t xmesh_get_active_attn_group_mask(
+    const xmesh_ctx_t* ctx);
+
+int xmesh_set_dispatch_hold(
+    xmesh_ctx_t* ctx,
+    int32_t hold);
+
+/*
+ * Mock-only arrival injection for cross-platform (macOS & Linux) unit testing.
+ */
+int xmesh_mock_inject_arrival(
+    xmesh_ctx_t* ctx,
+    int32_t op_type,
+    int32_t mb_id,
+    int32_t layer_id,
+    int32_t peer_idx,
+    uint32_t token_count);
+
 /*
  * Destroy context and release all IB/memory resources cleanly (zero leak).
  */

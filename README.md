@@ -77,6 +77,11 @@
    - **异步 `reverse_overlay_v2` (`overlay/mooncake_cross_vendor_reverse_overlay_v2.py`)**：Mode A 高优先级异步流 + 非阻塞 `Event.query()`（Decode 主线程零 `synchronize()`）与 Mode B Producer 预转换。
    - **`G×独立 DP8` Mux 与 `40–56` 卡 Cell 模板 (`xmesh/`, `bridge/xmesh_afd_connector_v2.py`, `manifests/cell_40_56gpu/`)**：`IndependentAGroupControlMux` + `xmesh` 按组 `a_ranks` 隔离消除跨机 GLOO 栅栏，并沉淀 `4×/6× DP8 + 1× 8F` Cell 模板与统一 `vLLM >= 0.34.0 / mooncake >= 0.3.14` 基线。
 
+9. **R10 — Phase 2: Two-State PLL Layer Coalescing, Hot-Path Fusion & ROCm `S=2` DBO Isolation (`xmesh/`, `kernels/`, `bridge/`, `tests/`)**
+   - **P0-1 两态 PLL 层内跨组汇聚 (`xmesh/`, `bridge/layer_coalescing_mux.py`)**：C++ `active_attn_group_mask` (64-bit) 与 `xmesh_set_dispatch_hold` 配合 `LayerCoalescingControlMux` 两态锁相环（失相 `35ms` 捕相 + 冷却退避，锁相后回落 `4ms` 短窗跟踪），消除异组 `+39.5ms` TDM 串行惩罚并使峰值翻倍。
+   - **P0-2 热路径融合清零 (`kernels/xmesh_graph_kernels.py`, `bridge/xmesh_afd_connector_v2.py`)**：静态 `_static_a_t2p` 消除 Attention 侧每层动态张量分配，F 侧融合 Triton 核 `xmesh_f_reduce_and_pack_combine` 一步完成按槽掩码归约与 BF16/FP8_BLK128 打包直写发送环，清零 750+ 冗余核。
+   - **ROCm `S=2` DBO `topk_indices_buffer` 隔离守卫与零死锁握手 (`bridge/sitecustomize.py`, `bridge/xmesh_afd_connector.py`, `bridge/rocm_mla_sparse_inplace_update.py`)**：新增 per-ubatch 影子缓冲隔离与 Fail-Safe 阻断守卫、修复启动握手 5s 超时重连 `CLOSE_WAIT` 泄漏及 DP-aligned eager fallback 越界缺陷。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）

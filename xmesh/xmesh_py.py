@@ -554,6 +554,29 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
         lib.xmesh_set_active_attn_group.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         lib.xmesh_set_active_attn_group.restype = ctypes.c_int
 
+    if hasattr(lib, "xmesh_set_active_attn_group_mask"):
+        lib.xmesh_set_active_attn_group_mask.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+        lib.xmesh_set_active_attn_group_mask.restype = ctypes.c_int
+
+    if hasattr(lib, "xmesh_get_active_attn_group_mask"):
+        lib.xmesh_get_active_attn_group_mask.argtypes = [ctypes.c_void_p]
+        lib.xmesh_get_active_attn_group_mask.restype = ctypes.c_uint64
+
+    if hasattr(lib, "xmesh_set_dispatch_hold"):
+        lib.xmesh_set_dispatch_hold.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+        lib.xmesh_set_dispatch_hold.restype = ctypes.c_int
+
+    if hasattr(lib, "xmesh_mock_inject_arrival"):
+        lib.xmesh_mock_inject_arrival.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_uint32,
+        ]
+        lib.xmesh_mock_inject_arrival.restype = ctypes.c_int
+
     lib.xmesh_destroy.argtypes = [ctypes.c_void_p]
     lib.xmesh_destroy.restype = None
 
@@ -613,18 +636,24 @@ class MockMeshBus:
         timeout_ms: int,
         peer_begin: int = 0,
         peer_end: Optional[int] = None,
+        active_peers: Optional[Sequence[int]] = None,
     ) -> Tuple[List[Tuple[bytes, int, int]], int]:
         import time
 
-        p_beg = max(0, int(peer_begin))
-        p_end = num_peers if peer_end is None else min(num_peers, int(peer_end))
+        if active_peers is not None:
+            peers_list = sorted({int(p) for p in active_peers if 0 <= int(p) < num_peers})
+        else:
+            p_beg = max(0, int(peer_begin))
+            p_end = num_peers if peer_end is None else min(num_peers, int(peer_end))
+            peers_list = list(range(p_beg, p_end))
+        active_set = set(peers_list)
         deadline = None if timeout_ms < 0 else (time.monotonic() + timeout_ms / 1000.0)
         with self._cond:
             while True:
                 matched_layer: Optional[int] = None
                 if layer_id >= 0:
-                    ready = p_beg < p_end
-                    for p in range(p_beg, p_end):
+                    ready = len(peers_list) > 0
+                    for p in peers_list:
                         if (dst_role, dst_rank, op_type, mb_id, layer_id, p) not in self._mailboxes:
                             ready = False
                             break
@@ -632,10 +661,14 @@ class MockMeshBus:
                         matched_layer = layer_id
                 else:
                     best_seq = None
-                    if p_beg < p_end:
+                    if peers_list:
+                        first_p = peers_list[0]
                         for (dr, rk, op, mb, ly, p0), val in self._mailboxes.items():
-                            if dr == dst_role and rk == dst_rank and op == op_type and mb == mb_id and p0 == p_beg:
-                                if all((dst_role, dst_rank, op_type, mb_id, ly, p) in self._mailboxes for p in range(p_beg + 1, p_end)):
+                            if dr == dst_role and rk == dst_rank and op == op_type and mb == mb_id and p0 == first_p:
+                                if all(
+                                    (dst_role, dst_rank, op_type, mb_id, ly, p) in self._mailboxes
+                                    for p in peers_list[1:]
+                                ):
                                     seq = val[3]
                                     if best_seq is None or seq < best_seq:
                                         best_seq = seq
@@ -644,7 +677,7 @@ class MockMeshBus:
                 if matched_layer is not None:
                     res: List[Tuple[bytes, int, int]] = []
                     for p in range(num_peers):
-                        if p_beg <= p < p_end:
+                        if p in active_set:
                             b, tok, imm, _ = self._mailboxes.pop(
                                 (dst_role, dst_rank, op_type, mb_id, matched_layer, p)
                             )
@@ -1032,6 +1065,7 @@ class XMeshCommunicator:
         self._num_attn_groups: int = max(1, int(getattr(cfg, "num_attn_groups", 1)))
         self._attn_group_size: int = int(getattr(cfg, "attn_group_size", 0))
         self._active_attn_group: int = -1
+        self._active_attn_group_mask: int = 0
 
         if self.backend == "mock":
             if self._mock_bus is None:
@@ -1047,6 +1081,9 @@ class XMeshCommunicator:
     def set_attn_group_topology(self, num_groups: int, group_size: int) -> None:
         self._num_attn_groups = max(1, int(num_groups))
         self._attn_group_size = max(0, int(group_size))
+        if self._num_attn_groups <= 1:
+            self._active_attn_group = -1
+            self._active_attn_group_mask = 0
         if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
             if hasattr(self._lib, "xmesh_set_attn_group_topology"):
                 rc = self._lib.xmesh_set_attn_group_topology(
@@ -1056,12 +1093,74 @@ class XMeshCommunicator:
                     raise RuntimeError(f"xmesh_set_attn_group_topology failed rc={rc}")
 
     def set_active_attn_group(self, group_id: int) -> None:
-        self._active_attn_group = int(group_id)
+        gid = int(group_id)
+        if self._num_attn_groups > 1 and (gid < 0 or gid >= self._num_attn_groups):
+            raise ValueError(f"invalid group_id={gid} for num_attn_groups={self._num_attn_groups}")
+        mask = 0 if gid < 0 else (1 << gid)
+        self._active_attn_group = gid
+        self._active_attn_group_mask = mask
         if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
             if hasattr(self._lib, "xmesh_set_active_attn_group"):
-                rc = self._lib.xmesh_set_active_attn_group(self._ctx, int(group_id))
+                rc = self._lib.xmesh_set_active_attn_group(self._ctx, gid)
                 if rc != 0:
                     raise RuntimeError(f"xmesh_set_active_attn_group failed rc={rc}")
+
+    def set_active_attn_group_mask(self, group_mask: int) -> None:
+        mask = int(group_mask) & 0xFFFFFFFFFFFFFFFF
+        if self._num_attn_groups > 1 and self._num_attn_groups < 64 and mask != 0:
+            allowed = (1 << self._num_attn_groups) - 1
+            if (mask & ~allowed) != 0:
+                raise ValueError(
+                    f"group_mask=0x{mask:x} has bits outside num_attn_groups={self._num_attn_groups}"
+                )
+        self._active_attn_group_mask = mask
+        if mask == 0:
+            self._active_attn_group = -1
+        elif (mask & (mask - 1)) == 0:
+            self._active_attn_group = mask.bit_length() - 1
+        else:
+            self._active_attn_group = -1
+        if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
+            if hasattr(self._lib, "xmesh_set_active_attn_group_mask"):
+                rc = self._lib.xmesh_set_active_attn_group_mask(self._ctx, ctypes.c_uint64(mask))
+                if rc != 0:
+                    raise RuntimeError(f"xmesh_set_active_attn_group_mask failed rc={rc}")
+            elif mask != 0 and (mask & (mask - 1)) == 0 and hasattr(self._lib, "xmesh_set_active_attn_group"):
+                rc = self._lib.xmesh_set_active_attn_group(self._ctx, mask.bit_length() - 1)
+                if rc != 0:
+                    raise RuntimeError(f"xmesh_set_active_attn_group failed rc={rc}")
+
+    def get_active_attn_group_mask(self) -> int:
+        if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
+            if hasattr(self._lib, "xmesh_get_active_attn_group_mask"):
+                return int(self._lib.xmesh_get_active_attn_group_mask(self._ctx))
+        return int(self._active_attn_group_mask)
+
+    def set_dispatch_hold(self, hold: bool) -> None:
+        if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
+            if hasattr(self._lib, "xmesh_set_dispatch_hold"):
+                rc = self._lib.xmesh_set_dispatch_hold(self._ctx, 1 if hold else 0)
+                if rc != 0:
+                    raise RuntimeError(f"xmesh_set_dispatch_hold failed rc={rc}")
+
+    def _active_peers_for_op(self, op_type: int) -> List[int]:
+        if (
+            self.cfg.role == "F"
+            and self._num_attn_groups > 1
+            and self._attn_group_size > 0
+        ):
+            mask = self._active_attn_group_mask
+            if mask != 0:
+                return [
+                    p
+                    for p in range(self.num_peers)
+                    if ((mask >> (p // self._attn_group_size)) & 1) != 0
+                ]
+            if op_type == XMESH_OP_DISPATCH:
+                raise RuntimeError(
+                    f"active_attn_group_mask=0 unset for num_attn_groups={self._num_attn_groups}"
+                )
+        return list(range(self.num_peers))
 
     def _active_peer_range(self, op_type: int) -> Tuple[int, int]:
         if (
@@ -1512,8 +1611,8 @@ class XMeshCommunicator:
 
         if self.backend == "mock":
             assert self._mock_bus is not None
-            p_beg, p_end = self._active_peer_range(op_type)
-            for p in range(p_beg, p_end):
+            active_peers = self._active_peers_for_op(op_type)
+            for p in active_peers:
                 act_p = peer_activations[p]
                 meta_p = peer_metadata[p] if peer_metadata is not None else None
                 buf = bytearray(nbytes_arr[p])
@@ -1604,7 +1703,7 @@ class XMeshCommunicator:
 
         if self.backend == "mock":
             assert self._mock_bus is not None
-            p_beg, p_end = self._active_peer_range(op_type)
+            active_peers = self._active_peers_for_op(op_type)
             entries, matched_layer = self._mock_bus.wait_all(
                 dst_role=self.cfg.role,
                 dst_rank=self.cfg.role_rank,
@@ -1613,8 +1712,7 @@ class XMeshCommunicator:
                 layer_id=layer_id,
                 num_peers=self.num_peers,
                 timeout_ms=timeout_ms,
-                peer_begin=p_beg,
-                peer_end=p_end,
+                active_peers=active_peers,
             )
             self.last_matched_layer[mb_id] = matched_layer
             if self.cfg.role == "A" and op_type == XMESH_OP_COMBINE:
@@ -2157,6 +2255,7 @@ class GraphProxyHandle:
         self._py_latched_error = 0
         self._py_reset_req = False
         self._py_arm_mask = 0
+        self._py_active_attn_group_mask = 0
         self._py_stats = {
             "proxy_doorbell_ops": 0,
             "proxy_inline_posts": 0,
@@ -2311,6 +2410,66 @@ class GraphProxyHandle:
         else:
             with self._py_lock:
                 self._py_loopback = bool(enable)
+
+    def set_attn_group_topology(self, num_groups: int, group_size: int) -> None:
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_set_attn_group_topology"):
+            rc = self._lib.xmesh_set_attn_group_topology(self._ctx, int(num_groups), int(group_size))
+            if rc != 0:
+                raise RuntimeError(f"xmesh_set_attn_group_topology failed rc={rc}")
+
+    def set_active_attn_group_mask(self, group_mask: int) -> None:
+        mask = int(group_mask) & 0xFFFFFFFFFFFFFFFF
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_set_active_attn_group_mask"):
+            rc = self._lib.xmesh_set_active_attn_group_mask(self._ctx, ctypes.c_uint64(mask))
+            if rc != 0:
+                raise RuntimeError(f"xmesh_set_active_attn_group_mask failed rc={rc}")
+        else:
+            with self._py_lock:
+                self._py_active_attn_group_mask = mask
+
+    def get_active_attn_group_mask(self) -> int:
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_get_active_attn_group_mask"):
+            return int(self._lib.xmesh_get_active_attn_group_mask(self._ctx))
+        with self._py_lock:
+            return int(self._py_active_attn_group_mask)
+
+    def set_dispatch_hold(self, hold: bool) -> None:
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_set_dispatch_hold"):
+            rc = self._lib.xmesh_set_dispatch_hold(self._ctx, 1 if hold else 0)
+            if rc != 0:
+                raise RuntimeError(f"xmesh_set_dispatch_hold failed rc={rc}")
+
+    def mock_inject_arrival(
+        self,
+        op_type: int,
+        mb_id: int,
+        layer_id: int,
+        peer_idx: int,
+        token_count: int,
+    ) -> None:
+        if self._lib is None or not self._ctx.value or not hasattr(self._lib, "xmesh_mock_inject_arrival"):
+            raise RuntimeError("xmesh_mock_inject_arrival requires C++ mock context")
+        rc = self._lib.xmesh_mock_inject_arrival(
+            self._ctx, int(op_type), int(mb_id), int(layer_id), int(peer_idx), int(token_count)
+        )
+        if rc != 0:
+            raise RuntimeError(f"xmesh_mock_inject_arrival failed rc={rc}")
+
+    def get_stats(self) -> Dict[str, int]:
+        if self._lib is not None and self._ctx.value:
+            st = XMeshStats()
+            self._lib.xmesh_get_stats(self._ctx, ctypes.byref(st))
+            return {
+                "dispatch_posts": int(st.dispatch_posts),
+                "combine_posts": int(st.combine_posts),
+                "dispatch_bytes": int(st.dispatch_bytes),
+                "combine_bytes": int(st.combine_bytes),
+                "cq_polls": int(st.cq_polls),
+                "cq_completions_recv": int(st.cq_completions_recv),
+                "cq_completions_send": int(st.cq_completions_send),
+                "rx_reposts": int(st.rx_reposts),
+            }
+        return {}
 
     def inject_fault(self, error_code: int = XMESH_ERR_IO) -> None:
         if self._lib is not None and self._ctx.value:

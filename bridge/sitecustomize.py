@@ -96,6 +96,288 @@ def install_rocm_mla_sparse_inplace_hook(*, fail_fast: bool = True) -> bool:
         return False
 
 
+_ROCM_DBO_WARNING_EMITTED = False
+
+
+def _is_truthy_env(name: str, default: str = "0") -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _detect_rocm_dbo_sparse_context() -> dict[str, bool]:
+    """Detect whether ROCm + DBO (S>=2) + SparseMLA signals are present."""
+    is_rocm = _is_truthy_env("ROCM_MLA_SPARSE_INPLACE_DRAFT") or _is_truthy_env(
+        "VLLM_ROCM_USE_AITER"
+    ) or _is_truthy_env("XMESH_FORCE_ROCM_DBO_CHECK")
+    if not is_rocm:
+        try:
+            import torch  # type: ignore[import-not-found]
+
+            is_rocm = getattr(getattr(torch, "version", None), "hip", None) is not None
+        except Exception:
+            is_rocm = False
+
+    try:
+        num_stages = int(os.environ.get("NUM_AFD_STAGES", "1") or "1")
+    except ValueError:
+        num_stages = 1
+    is_dbo = (
+        num_stages >= 2
+        or "--enable-dbo" in sys.argv
+        or _is_truthy_env("XMESH_DBO_ENABLED")
+    )
+    is_sparse_mla = _is_truthy_env("ROCM_MLA_SPARSE_INPLACE_DRAFT") or _is_truthy_env(
+        "XMESH_FORCE_SPARSE_MLA_CHECK"
+    )
+    return {
+        "is_rocm": bool(is_rocm),
+        "is_dbo": bool(is_dbo),
+        "is_sparse_mla": bool(is_sparse_mla),
+    }
+
+
+def _emit_rocm_dbo_warning_once(*, isolation_active: bool, detail: str = "") -> None:
+    global _ROCM_DBO_WARNING_EMITTED
+    if _ROCM_DBO_WARNING_EMITTED:
+        return
+    _ROCM_DBO_WARNING_EMITTED = True
+    import warnings
+
+    status = "ACTIVE (per-ubatch shadow+stitch)" if isolation_active else "INACTIVE"
+    extra = f" ({detail})" if detail else ""
+    msg = (
+        "[sitecustomize] WARNING: ROCm + DBO (S>=2) + SparseMLA detected"
+        f"{extra}. topk_indices_buffer isolation guard={status}; "
+        "note S=2 also doubles HBM expert/attention weight reads per step on HBM-BW-bound topologies."
+    )
+    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+    print(msg, file=sys.stderr, flush=True)
+
+
+def install_rocm_dbo_topk_isolation_guard(*, fail_fast: bool = False) -> dict[str, object]:
+    """Protect AFDDeepseekV2Model.topk_indices_buffer across S>=2 DBO ubatches on ROCm.
+
+    In DBO (S=2), ubatch-0 and ubatch-1 both run SparseMLA indexers that write
+    ``topk_indices_buffer[:ub_tokens]`` starting from index 0. Without isolation,
+    ubatch-1 overwrites ubatch-0's top-k indices before MTP-4 ``propose()`` runs.
+    """
+    import importlib
+    import threading
+
+    _ensure_paths()
+    ctx_info = _detect_rocm_dbo_sparse_context()
+    disable_guard = _is_truthy_env("XMESH_DISABLE_ROCM_DBO_TOPK_ISOLATION")
+    block_unsafe = _is_truthy_env("XMESH_BLOCK_UNSAFE_ROCM_DBO")
+
+    if disable_guard:
+        if ctx_info["is_rocm"] and ctx_info["is_dbo"]:
+            _emit_rocm_dbo_warning_once(
+                isolation_active=False,
+                detail="XMESH_DISABLE_ROCM_DBO_TOPK_ISOLATION=1",
+            )
+            if block_unsafe:
+                raise RuntimeError(
+                    "[sitecustomize] XMESH_BLOCK_UNSAFE_ROCM_DBO=1: ROCm + DBO (S>=2) + "
+                    "SparseMLA blocked because topk_indices_buffer isolation is disabled."
+                )
+        return {"patched": False, "isolation_active": False, "reason": "disabled", **ctx_info}
+
+    try:
+        afd_ds2 = importlib.import_module("afd_plugin.model_executor.models.deepseek_v2")
+    except Exception as exc:
+        if ctx_info["is_rocm"] and ctx_info["is_dbo"] and ctx_info["is_sparse_mla"]:
+            _emit_rocm_dbo_warning_once(isolation_active=False, detail=f"import failed: {exc}")
+            if block_unsafe or fail_fast:
+                raise RuntimeError(
+                    f"[sitecustomize] Cannot install ROCm DBO topk isolation guard: {exc}"
+                ) from exc
+        return {"patched": False, "isolation_active": False, "reason": "no_afd_ds2", **ctx_info}
+
+    ds2_cls = getattr(afd_ds2, "AFDDeepseekV2Model", None)
+    if ds2_cls is None:
+        return {"patched": False, "isolation_active": False, "reason": "no_ds2_cls", **ctx_info}
+
+    orig_ds2_forward = getattr(ds2_cls, "forward", None)
+    if not callable(orig_ds2_forward):
+        return {"patched": False, "isolation_active": False, "reason": "no_ds2_forward", **ctx_info}
+
+    if getattr(orig_ds2_forward, "_xmesh_dbo_topk_isolation_patched", False):
+        return {"patched": True, "isolation_active": True, "reason": "already_patched", **ctx_info}
+
+    def _resolve_forward_context():
+        try:
+            fc_mod = importlib.import_module("vllm.forward_context")
+            fn = getattr(fc_mod, "get_forward_context", None)
+            return fn() if callable(fn) else None
+        except Exception:
+            return None
+
+    def _extract_ub_tokens(ub_slice, args, kwargs) -> int:
+        if ub_slice is not None:
+            ntok = getattr(ub_slice, "num_tokens", None)
+            if isinstance(ntok, int) and ntok > 0:
+                return ntok
+            ts = getattr(ub_slice, "token_slice", ub_slice if isinstance(ub_slice, slice) else None)
+            if isinstance(ts, slice) and ts.start is not None and ts.stop is not None:
+                return max(0, int(ts.stop) - int(ts.start))
+        for key in ("input_ids", "positions", "hidden_states"):
+            val = kwargs.get(key)
+            if val is not None and hasattr(val, "shape") and len(val.shape) >= 1:
+                return int(val.shape[0])
+        for arg in args:
+            if arg is not None and hasattr(arg, "shape") and len(arg.shape) >= 1:
+                return int(arg.shape[0])
+        return 0
+
+    def _snapshot_ubatch_topk(model_obj, ub_idx: int, num_ubatches: int, ub_tokens: int) -> None:
+        buf = getattr(model_obj, "topk_indices_buffer", None)
+        if buf is None or ub_tokens <= 0 or ub_idx < 0 or ub_idx >= num_ubatches:
+            return
+        snap_len = min(int(ub_tokens), int(buf.shape[0]))
+        if snap_len <= 0:
+            return
+        shadows = getattr(model_obj, "_xmesh_dbo_topk_shadows", None)
+        if (
+            shadows is None
+            or len(shadows) < num_ubatches
+            or shadows[0].shape != buf.shape
+            or shadows[0].dtype != buf.dtype
+            or shadows[0].device != buf.device
+        ):
+            shadows = [buf.new_empty(buf.shape) for _ in range(num_ubatches)]
+            model_obj._xmesh_dbo_topk_shadows = shadows
+        counts = getattr(model_obj, "_xmesh_dbo_ub_token_counts", None)
+        if counts is None or len(counts) < num_ubatches:
+            counts = [0] * num_ubatches
+            model_obj._xmesh_dbo_ub_token_counts = counts
+        shadows[ub_idx][:snap_len].copy_(buf[:snap_len])
+        counts[ub_idx] = snap_len
+
+    def _stitch_topk_shadows(model_obj, num_ubatches: int) -> None:
+        buf = getattr(model_obj, "topk_indices_buffer", None)
+        shadows = getattr(model_obj, "_xmesh_dbo_topk_shadows", None)
+        counts = getattr(model_obj, "_xmesh_dbo_ub_token_counts", None)
+        if buf is None or shadows is None or counts is None:
+            return
+        offset = 0
+        buf_cap = int(buf.shape[0])
+        for idx in range(num_ubatches):
+            cnt = int(counts[idx])
+            if cnt > 0 and offset + cnt <= buf_cap:
+                buf[offset : offset + cnt].copy_(shadows[idx][:cnt])
+                offset += cnt
+
+    def _get_exec_key():
+        tid = threading.get_ident()
+        gl_mod = sys.modules.get("greenlet")
+        if gl_mod is not None:
+            get_cur = getattr(gl_mod, "getcurrent", None)
+            if callable(get_cur):
+                return (tid, id(get_cur()))
+        return tid
+
+    def _ensure_last_attn_hook(model_obj) -> None:
+        if getattr(model_obj, "_xmesh_dbo_last_attn_hooked", False):
+            return
+        layers = getattr(model_obj, "layers", None)
+        if not layers:
+            return
+        last_attn = getattr(layers[-1], "self_attn", None)
+        if last_attn is None or not callable(getattr(last_attn, "forward", None)):
+            return
+        orig_attn_fwd = last_attn.forward
+        if getattr(orig_attn_fwd, "_xmesh_dbo_last_attn_patched", False):
+            model_obj._xmesh_dbo_last_attn_hooked = True
+            return
+
+        def _guarded_last_attn_forward(*attn_args, **attn_kwargs):
+            res = orig_attn_fwd(*attn_args, **attn_kwargs)
+            ub_map = getattr(model_obj, "_xmesh_dbo_active_ub_map", None)
+            ub_ctx = ub_map.get(_get_exec_key()) if ub_map is not None else None
+            if ub_ctx is not None:
+                ub_idx, num_ubatches, ub_tokens, snapped_flag = ub_ctx
+                _snapshot_ubatch_topk(model_obj, ub_idx, num_ubatches, ub_tokens)
+                snapped_flag[0] = True
+            return res
+
+        _guarded_last_attn_forward._xmesh_dbo_last_attn_patched = True  # type: ignore[attr-defined]
+        last_attn.forward = _guarded_last_attn_forward
+        model_obj._xmesh_dbo_last_attn_hooked = True
+
+    def _guarded_ds2_forward(self, *args, **kwargs):
+        fc = _resolve_forward_context()
+        ub_slices = getattr(fc, "ubatch_slices", None) if fc is not None else None
+        if not isinstance(ub_slices, (list, tuple)) or len(ub_slices) < 2:
+            return orig_ds2_forward(self, *args, **kwargs)
+
+        has_topk_buf = getattr(self, "topk_indices_buffer", None) is not None
+        if not (has_topk_buf or ctx_info["is_sparse_mla"]):
+            return orig_ds2_forward(self, *args, **kwargs)
+
+        if ctx_info["is_rocm"]:
+            _emit_rocm_dbo_warning_once(isolation_active=True, detail="AFDDeepseekV2Model.forward")
+
+        num_ubatches = len(ub_slices)
+        lock = getattr(self, "_xmesh_dbo_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._xmesh_dbo_lock = lock
+        ub_map = getattr(self, "_xmesh_dbo_active_ub_map", None)
+        if ub_map is None:
+            ub_map = {}
+            self._xmesh_dbo_active_ub_map = ub_map
+
+        _ensure_last_attn_hook(self)
+
+        explicit_ub = getattr(
+            fc,
+            "ubatch_id",
+            getattr(fc, "current_ubatch_id", kwargs.get("ubatch_id")),
+        )
+        with lock:
+            if explicit_ub is not None:
+                ub_idx = int(explicit_ub) % num_ubatches
+            else:
+                seq = int(getattr(self, "_xmesh_dbo_ub_seq", 0))
+                ub_idx = seq % num_ubatches
+                self._xmesh_dbo_ub_seq = (seq + 1) % num_ubatches
+            if ub_idx == 0:
+                self._xmesh_dbo_completed_ubs = 0
+
+        ub_tokens = _extract_ub_tokens(ub_slices[ub_idx], args, kwargs)
+        exec_key = _get_exec_key()
+        snapped_flag = [False]
+        prev_ub = ub_map.get(exec_key)
+        ub_map[exec_key] = (ub_idx, num_ubatches, ub_tokens, snapped_flag)
+        try:
+            out = orig_ds2_forward(self, *args, **kwargs)
+        finally:
+            if prev_ub is None:
+                ub_map.pop(exec_key, None)
+            else:
+                ub_map[exec_key] = prev_ub
+
+        if getattr(self, "topk_indices_buffer", None) is not None and ub_tokens > 0:
+            if not snapped_flag[0]:
+                _snapshot_ubatch_topk(self, ub_idx, num_ubatches, ub_tokens)
+            with lock:
+                completed = int(getattr(self, "_xmesh_dbo_completed_ubs", 0)) + 1
+                self._xmesh_dbo_completed_ubs = completed
+                if completed >= num_ubatches:
+                    _stitch_topk_shadows(self, num_ubatches)
+                    self._xmesh_dbo_completed_ubs = 0
+        return out
+
+    _guarded_ds2_forward._xmesh_dbo_topk_isolation_patched = True  # type: ignore[attr-defined]
+    ds2_cls.forward = _guarded_ds2_forward
+
+    if ctx_info["is_rocm"] and ctx_info["is_dbo"] and (
+        ctx_info["is_sparse_mla"] or hasattr(ds2_cls, "topk_indices_buffer")
+    ):
+        _emit_rocm_dbo_warning_once(isolation_active=True, detail="install")
+
+    return {"patched": True, "isolation_active": True, "reason": "patched", **ctx_info}
+
+
 def install_xmesh_afd_plugin() -> bool:
     """Register XMeshAFDConnector and apply dual-ABI patches idempotently."""
     _ensure_paths()
@@ -336,44 +618,64 @@ def install_xmesh_afd_plugin() -> bool:
     # 5d. Multi-independent DP8 A-group CUDAGraph reuse on FFN runner (single [B]*8 graph key)
     try:
         _ffn_mr_mod = importlib.import_module("afd_plugin.v1.worker.ffn_model_runner")
+        _make_ffn_graph_key_fn = getattr(_ffn_mr_mod, "make_ffn_graph_key", None)
+        _runner_classes = []
         _ffn_runner_cls = getattr(_ffn_mr_mod, "GPUFFNModelRunner", None)
-        if _ffn_runner_cls is not None and not getattr(
-            _ffn_runner_cls, "_xmesh_multigroup_graph_patched", False
-        ):
-            _orig_capture_model = _ffn_runner_cls.capture_model
-            _make_ffn_graph_key_fn = getattr(_ffn_mr_mod, "make_ffn_graph_key", None)
+        if _ffn_runner_cls is not None:
+            _runner_classes.append(_ffn_runner_cls)
+        try:
+            _ffn_re_mod = importlib.import_module("afd_plugin.v1.worker.ffn_routed_experts_model_runner")
+            _ffn_re_cls = getattr(_ffn_re_mod, "GPUFFNRoutedExpertsModelRunner", None)
+            if _ffn_re_cls is not None and _ffn_re_cls not in _runner_classes:
+                _runner_classes.append(_ffn_re_cls)
+        except Exception:
+            pass
 
-            def _multigroup_capture_model(
-                self,
-                dp_metadata_list=None,
-                is_warmup: bool = False,
-                is_attn_graph_capturing: bool = True,
-            ) -> int:
-                if (
-                    self.use_cuda_graph
-                    and not is_warmup
-                    and is_attn_graph_capturing
-                    and dp_metadata_list is not None
-                    and callable(_make_ffn_graph_key_fn)
-                ):
-                    gkey = _make_ffn_graph_key_fn(dp_metadata_list)
-                    if gkey in getattr(self, "_cuda_graphs", {}):
-                        # Attention is only recording `torch.cuda.graph(...)` (zero wire RDMA);
-                        # do NOT replay an existing F graph or wait on xmesh_gpu_wait_ready.
-                        return 0
-                return _orig_capture_model(
+        for _r_cls in _runner_classes:
+            if getattr(_r_cls.capture_model, "_xmesh_multigroup_graph_patched", False):
+                continue
+            _orig_capture_model = _r_cls.capture_model
+
+            def _make_multigroup_capture(orig_fn):
+                def _multigroup_capture_model(
                     self,
-                    dp_metadata_list=dp_metadata_list,
-                    is_warmup=is_warmup,
-                    is_attn_graph_capturing=is_attn_graph_capturing,
-                )
+                    dp_metadata_list=None,
+                    is_warmup: bool = False,
+                    is_attn_graph_capturing: bool = True,
+                ) -> int:
+                    if (
+                        self.use_cuda_graph
+                        and not is_warmup
+                        and is_attn_graph_capturing
+                        and dp_metadata_list is not None
+                        and callable(_make_ffn_graph_key_fn)
+                    ):
+                        gkey = _make_ffn_graph_key_fn(dp_metadata_list)
+                        if gkey in getattr(self, "_cuda_graphs", {}):
+                            # Attention is only recording `torch.cuda.graph(...)` (zero wire RDMA);
+                            # do NOT replay an existing F graph or wait on xmesh_gpu_wait_ready.
+                            return 0
+                    return orig_fn(
+                        self,
+                        dp_metadata_list=dp_metadata_list,
+                        is_warmup=is_warmup,
+                        is_attn_graph_capturing=is_attn_graph_capturing,
+                    )
 
-            _ffn_runner_cls.capture_model = _multigroup_capture_model
-            _ffn_runner_cls._xmesh_multigroup_graph_patched = True
+                _multigroup_capture_model._xmesh_multigroup_graph_patched = True  # type: ignore[attr-defined]
+                return _multigroup_capture_model
+
+            _r_cls.capture_model = _make_multigroup_capture(_orig_capture_model)
+            _r_cls._xmesh_multigroup_graph_patched = True
     except Exception:
         pass
 
-    # 6. Cross-version / cross-vendor Mooncake hooks are installed by install_mooncake_compat()
+    # 6. ROCm + DBO (S>=2) + SparseMLA per-ubatch topk_indices_buffer isolation guard
+    install_rocm_dbo_topk_isolation_guard(
+        fail_fast=_is_truthy_env("XMESH_BLOCK_UNSAFE_ROCM_DBO")
+    )
+
+    # 7. Cross-version / cross-vendor Mooncake hooks are installed by install_mooncake_compat()
     #    at entry so P0 (`ffn-0`, without afd_plugin) and A (`attn-0/attn-1`, with afd_plugin) both activate.
 
     return True

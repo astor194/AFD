@@ -88,20 +88,31 @@ WIRE_DTYPE="${WIRE_DTYPE:-fp8_blk128}"
 GRAPH_MODE="${GRAPH_MODE:-true}"
 ENFORCE_EAGER="${ENFORCE_EAGER:-0}"
 MAX_TOKENS_PER_PEER="${MAX_TOKENS_PER_PEER:-4096}"
-MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-32768}"
+MAX_PADDED_ROWS="${MAX_PADDED_ROWS:-65536}"
 MAX_NUM_SEQS="${MAX_NUM_SEQS:-256}"
 MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-4096}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}"
 NUM_AFD_STAGES="${NUM_AFD_STAGES:-1}"
+DBO_DECODE_THRESHOLD="${DBO_DECODE_THRESHOLD:-32}"
+DBO_PREFILL_THRESHOLD="${DBO_PREFILL_THRESHOLD:-999999}"
+ENABLE_F_DBO="${ENABLE_F_DBO:-0}"
 WATCHDOG_TIMEOUT_MS="${WATCHDOG_TIMEOUT_MS:-60000.0}"
 NUM_ATTN_GROUPS="${NUM_ATTN_GROUPS:-1}"
 ATTN_GROUP_SIZE="${ATTN_GROUP_SIZE:-8}"
 ATTN_GROUP_ENDPOINTS="${ATTN_GROUP_ENDPOINTS:-}"
 FFN_ARB_HOST="${FFN_ARB_HOST:-127.0.0.1}"
 FFN_ARB_PORT="${FFN_ARB_PORT:-29580}"
+ENABLE_LAYER_COALESCING="${ENABLE_LAYER_COALESCING:-0}"
+export COALESCE_WINDOW_US="${COALESCE_WINDOW_US:-4000}"
+export COALESCE_ACQUIRE_WINDOW_US="${COALESCE_ACQUIRE_WINDOW_US:-35000}"
+ACTIVE_GROUP_TTL_MS="${ACTIVE_GROUP_TTL_MS:-250.0}"
+case "${ENABLE_LAYER_COALESCING,,}" in
+  1|true|yes|on) COALESCING_JSON=true ;;
+  *) COALESCING_JSON=false ;;
+esac
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/ffn_ep${NUM_FFN_RANKS}.log}"
 
-AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT}}"
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT},\"enable_layer_coalescing\":${COALESCING_JSON},\"coalesce_window_us\":${COALESCE_WINDOW_US},\"active_group_ttl_ms\":${ACTIVE_GROUP_TTL_MS}}"
 AFD_CONFIG="{\"afd\":{\"role\":\"ffn\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
 COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]}'
 
@@ -112,8 +123,8 @@ fi
 if [ "${NUM_REDUNDANT_EXPERTS}" -gt 0 ]; then
   EXTRA_ARGS+=(--enable-eplb --eplb-config "{\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS}}")
 fi
-if [ "${NUM_AFD_STAGES}" = "2" ]; then
-  EXTRA_ARGS+=(--enable-dbo --ubatch-size 2 --dbo-decode-token-threshold 32 --dbo-prefill-token-threshold 999999)
+if [ "${ENABLE_F_DBO}" = "1" ] && [ "${NUM_AFD_STAGES}" = "2" ]; then
+  EXTRA_ARGS+=(--enable-dbo --ubatch-size 2 --dbo-decode-token-threshold "${DBO_DECODE_THRESHOLD}" --dbo-prefill-token-threshold "${DBO_PREFILL_THRESHOLD}")
 fi
 
 nohup python3 -m vllm.entrypoints.cli.main serve "${MODEL_PATH}" \
@@ -137,4 +148,4 @@ nohup python3 -m vllm.entrypoints.cli.main serve "${MODEL_PATH}" \
   "${EXTRA_ARGS[@]}" \
   > "${LOG_FILE}" 2>&1 < /dev/null &
 
-echo "VLLM_E2E_FFN_STARTED PID=$! HOST=${FFN_HOST_IP}:${FFN_PORT} EP=${NUM_FFN_RANKS} NUM_A=${NUM_ATTENTION_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} MOE=${MOE_BACKEND} LOG=${LOG_FILE}"
+echo "VLLM_E2E_FFN_STARTED PID=$! HOST=${FFN_HOST_IP}:${FFN_PORT} EP=${NUM_FFN_RANKS} NUM_A=${NUM_ATTENTION_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} MOE=${MOE_BACKEND} COALESCE=${COALESCING_JSON}(track=${COALESCE_WINDOW_US}us,acquire=${COALESCE_ACQUIRE_WINDOW_US}us) STAGES=${NUM_AFD_STAGES} LOG=${LOG_FILE}"
