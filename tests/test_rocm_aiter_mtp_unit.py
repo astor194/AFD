@@ -151,6 +151,8 @@ class TestSafeAiterTuner(unittest.TestCase):
                 "    sys.stdout.write(json.dumps({'event':'STARTED','task_id':t['task_id']})+'\\n')\n"
                 "    sys.stdout.flush()\n"
                 "    if t['libtype'] == 'cktile' and t['n'] == 28672:\n"
+                "        if sys.platform == 'darwin':\n"
+                "            os._exit(134)\n"
                 "        os.abort()\n"
                 "    sys.stdout.write(json.dumps({'event':'RESULT','task_id':t['task_id'],'status':'OK','us':12.5,'cos_sim':0.9999,'err_ratio':0.001})+'\\n')\n"
                 "    sys.stdout.flush()\n",
