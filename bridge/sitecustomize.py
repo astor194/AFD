@@ -96,6 +96,57 @@ def install_rocm_mla_sparse_inplace_hook(*, fail_fast: bool = True) -> bool:
         return False
 
 
+def install_adaptive_mtp_hook(*, fail_fast: bool = False) -> bool:
+    """Activate Adaptive MTP controller hook when ENABLE_ADAPTIVE_MTP=1 (default 0)."""
+    _ensure_paths()
+    if not _is_truthy_env("ENABLE_ADAPTIVE_MTP"):
+        return False
+    try:
+        import adaptive_mtp_controller  # type: ignore[import-not-found]
+
+        ctrl = adaptive_mtp_controller.get_global_adaptive_mtp_controller(refresh_from_env=True)
+        patched_any = False
+        candidates = (
+            ("vllm.v1.worker.gpu.spec_decode.mtp.speculator", "MTPSpeculator"),
+            ("vllm.v1.worker.gpu.spec_decode.target_dependent_ar.speculator", "TargetDependentARSpeculator"),
+            ("vllm.v1.worker.gpu.spec_decode.autoregressive.speculator", "AutoRegressiveSpeculator"),
+            ("vllm.v1.worker.gpu.spec_decode.autoregressive.autoregressive_speculator", "AutoRegressiveSpeculator"),
+            ("vllm.v1.spec_decode.mtp", "MtpProposer"),
+            ("vllm.v1.spec_decode.eagle", "EagleProposer"),
+        )
+        for mod_path, cls_name in candidates:
+            try:
+                mod = importlib.import_module(mod_path)
+            except Exception:
+                continue
+            cls_obj = getattr(mod, cls_name, None)
+            if cls_obj is not None and adaptive_mtp_controller.patch_speculator_class(cls_obj, ctrl):
+                patched_any = True
+        try:
+            spec_cfg_mod = importlib.import_module("vllm.config.speculative")
+            spec_cfg_cls = getattr(spec_cfg_mod, "SpeculativeConfig", None)
+            uses_dyn = getattr(spec_cfg_cls, "uses_dynamic_speculative_decoding", None)
+            if callable(uses_dyn) and not getattr(uses_dyn, "_xmesh_adaptive_dyn_patched", False):
+                def _adaptive_uses_dynamic_speculative_decoding(self) -> bool:
+                    if getattr(self, "method", None) == "mtp":
+                        return True
+                    return bool(uses_dyn(self))
+
+                _adaptive_uses_dynamic_speculative_decoding._xmesh_adaptive_dyn_patched = True  # type: ignore[attr-defined]
+                spec_cfg_cls.uses_dynamic_speculative_decoding = _adaptive_uses_dynamic_speculative_decoding
+        except Exception:
+            pass
+        return patched_any
+    except Exception as exc:
+        print(
+            f"[sitecustomize] WARNING: adaptive_mtp_controller hook failed: {exc}",
+            file=sys.stderr,
+        )
+        if fail_fast:
+            raise
+        return False
+
+
 _ROCM_DBO_WARNING_EMITTED = False
 
 
@@ -383,6 +434,7 @@ def install_xmesh_afd_plugin() -> bool:
     _ensure_paths()
     install_mooncake_compat(fail_fast=True)
     install_rocm_mla_sparse_inplace_hook(fail_fast=True)
+    install_adaptive_mtp_hook(fail_fast=False)
 
     try:
         import afd_plugin.config as afd_cfg

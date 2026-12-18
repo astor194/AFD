@@ -18,7 +18,9 @@ Upgrades R3 XMeshAFDConnector with:
 from __future__ import annotations
 
 import collections
+import inspect
 import json
+import math
 import os
 import queue
 import selectors
@@ -157,6 +159,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     enable_layer_coalescing: bool = False
     coalesce_window_us: int = 1500
     active_group_ttl_ms: float = 250.0
+    ep_tight_m_cap: bool = True
+    ep_skew_factor: float = 2.5
+    enable_supergroup_pingpong: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
@@ -169,16 +174,36 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             eps_tuple = tuple(str(x).strip() for x in raw_eps if str(x).strip())
         else:
             eps_tuple = ()
+
+        env_tight = os.environ.get("XMESH_F_EP_TIGHT_M_CAP", "").strip()
+        default_tight = (env_tight.lower() in ("1", "true", "yes", "on")) if env_tight else True
+        env_skew = os.environ.get("XMESH_F_EP_SKEW_FACTOR", "").strip()
+        default_skew = float(env_skew) if env_skew else 2.5
+        env_sg = os.environ.get("XMESH_SUPERGROUP_PINGPONG", "").strip()
+        default_sg = (env_sg.lower() in ("1", "true", "yes", "on")) if env_sg else False
+
+        env_rail_aff = os.environ.get("XMESH_RAIL_AFFINITY", "").strip()
+        eff_rail_affinity = str(r.get("rail_affinity", env_rail_aff or base.rail_affinity))
+        env_stripe = os.environ.get("XMESH_STRIPE_THRESHOLD", "").strip()
+        if "stripe_threshold" in r:
+            eff_stripe_threshold = int(r["stripe_threshold"])
+        elif env_stripe:
+            eff_stripe_threshold = int(env_stripe)
+        elif eff_rail_affinity == "pcie_numa_2rail":
+            eff_stripe_threshold = 262144
+        else:
+            eff_stripe_threshold = base.stripe_threshold
+
         return cls(
             coord_host=base.coord_host,
             coord_port=base.coord_port,
             control_port=base.control_port,
             devices=base.devices,
-            rail_affinity=base.rail_affinity,
+            rail_affinity=eff_rail_affinity,
             local_gpu_id=base.local_gpu_id,
             rail_mode=base.rail_mode,
             mr_mode=base.mr_mode,
-            stripe_threshold=base.stripe_threshold,
+            stripe_threshold=eff_stripe_threshold,
             max_tokens_per_peer=base.max_tokens_per_peer,
             max_microbatches=base.max_microbatches,
             num_experts=base.num_experts,
@@ -210,6 +235,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             enable_layer_coalescing=bool(r.get("enable_layer_coalescing", False)),
             coalesce_window_us=int(r.get("coalesce_window_us", 1500)),
             active_group_ttl_ms=float(r.get("active_group_ttl_ms", 250.0)),
+            ep_tight_m_cap=bool(r.get("ep_tight_m_cap", default_tight)),
+            ep_skew_factor=max(0.05, float(r.get("ep_skew_factor", default_skew))),
+            enable_supergroup_pingpong=bool(r.get("enable_supergroup_pingpong", default_sg)),
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -234,6 +262,9 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
                 "enable_layer_coalescing": self.enable_layer_coalescing,
                 "coalesce_window_us": self.coalesce_window_us,
                 "active_group_ttl_ms": self.active_group_ttl_ms,
+                "ep_tight_m_cap": self.ep_tight_m_cap,
+                "ep_skew_factor": self.ep_skew_factor,
+                "enable_supergroup_pingpong": self.enable_supergroup_pingpong,
             }
         )
         return out
@@ -363,10 +394,7 @@ class LookaheadT1Coordinator:
 
             with self._recv_cond:
                 self.recv_count += 1
-                if env.step_id >= 0:
-                    self._recv_buf[env.step_id] = env
-                else:
-                    self._recv_fifo.append(env)
+                self._recv_fifo.append(env)
                 self._recv_cond.notify_all()
 
             if self._on_epoch_update is not None and env.expert_to_f_rank is not None:
@@ -380,6 +408,7 @@ class LookaheadT1Coordinator:
         route_epoch: int = 1,
         wire_dtype: str = "fp8_blk128",
         expert_to_f_rank: Sequence[int] | None = None,
+        group_id: int = 0,
     ) -> None:
         """Non-blocking enqueue of step t+1 control metadata while step t runs on GPU."""
         if not self._is_sender or self._closed:
@@ -391,6 +420,7 @@ class LookaheadT1Coordinator:
             wire_dtype=wire_dtype,
             expert_to_f_rank=list(expert_to_f_rank) if expert_to_f_rank is not None else None,
             sent_at_monotonic=time.monotonic(),
+            group_id=int(group_id),
         )
         self._send_q.put(env)
 
@@ -405,16 +435,16 @@ class LookaheadT1Coordinator:
         deadline = time.monotonic() + timeout_s
         with self._recv_cond:
             while not self._closed:
-                if step_id is not None and step_id in self._recv_buf:
-                    self.prefetched_hits += 1
-                    return self._recv_buf.pop(step_id)
                 if step_id is None and self._recv_fifo:
                     self.prefetched_hits += 1
                     return self._recv_fifo.popleft()
-                if step_id is None and self._recv_buf:
-                    first_k = min(self._recv_buf)
-                    self.prefetched_hits += 1
-                    return self._recv_buf.pop(first_k)
+                if step_id is not None and self._recv_fifo:
+                    target_sid = int(step_id)
+                    for idx, env in enumerate(self._recv_fifo):
+                        if env.step_id == target_sid:
+                            del self._recv_fifo[idx]
+                            self.prefetched_hits += 1
+                            return env
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError(f"LookaheadT1Coordinator timed out waiting for step_id={step_id}")
@@ -1171,6 +1201,10 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             self.role_rank = self.attn_group_id * self.effective_attn_group_size + self.group_local_rank
         self._active_attn_group_id: int = 0 if self.num_attn_groups <= 1 else -1
         self._active_attn_group_mask: int = 1 if self.num_attn_groups <= 1 else 0
+        self._active_attn_group_mask_per_mb: list[int] = [0] * 8
+        self._use_per_mb_group_mask: bool = False
+        self._tx_step_seq: int = 0
+        self._cached_overflow_events: int = 0
 
         if control_plane_override is None:
             if self.is_ffn and self.num_attn_groups > 1:
@@ -1184,6 +1218,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         enable_layer_coalescing=True,
                         coalesce_window_us=self.extra_v2.coalesce_window_us,
                         active_group_ttl_ms=self.extra_v2.active_group_ttl_ms,
+                        enable_supergroup_pingpong=self.extra_v2.enable_supergroup_pingpong,
                     )
                 else:
                     self.control_plane = IndependentAGroupControlMux(
@@ -1231,10 +1266,15 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         # control_plane.recv_dp_metadata_list() on _ffn_sock, so do not start
         # a competing LookaheadT1Coordinator receiver thread unless explicitly requested.
         raw_extra = getattr(afd_config, "connector_extra_config", None) or {}
+        env_la = os.environ.get("ENABLE_LOOKAHEAD_T1", "").strip().lower()
         if enable_lookahead_t1 is not None:
             self.enable_lookahead_t1 = bool(enable_lookahead_t1)
         elif "enable_lookahead_t1" in raw_extra:
             self.enable_lookahead_t1 = bool(raw_extra["enable_lookahead_t1"])
+        elif env_la in ("1", "true", "yes", "on"):
+            self.enable_lookahead_t1 = True
+        elif env_la in ("0", "false", "no", "off"):
+            self.enable_lookahead_t1 = False
         elif hasattr(vllm_config, "scheduler_config") and os.environ.get("XMESH_FORCE_LOOKAHEAD_T1") != "1":
             self.enable_lookahead_t1 = False
         else:
@@ -1304,12 +1344,14 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         gid = int(group_id)
         self._active_attn_group_id = gid
         self._active_attn_group_mask = 0 if gid < 0 else (1 << gid)
+        self._use_per_mb_group_mask = False
         if self._comm is not None and hasattr(self._comm, "set_active_attn_group"):
             self._comm.set_active_attn_group(gid)
 
     def set_active_attn_group_mask(self, group_mask: int) -> None:
         mask = int(group_mask)
         self._active_attn_group_mask = mask
+        self._use_per_mb_group_mask = False
         if mask > 0 and (mask & (mask - 1)) == 0:
             self._active_attn_group_id = mask.bit_length() - 1
         elif mask == 0:
@@ -1321,6 +1363,23 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 self._comm.set_active_attn_group_mask(mask)
             elif self._active_attn_group_id >= 0 and hasattr(self._comm, "set_active_attn_group"):
                 self._comm.set_active_attn_group(self._active_attn_group_id)
+
+    def set_mb_attn_group_mask(self, mb_id: int, group_mask: int) -> None:
+        mb = int(mb_id)
+        mask = int(group_mask)
+        if 0 <= mb < len(self._active_attn_group_mask_per_mb):
+            self._active_attn_group_mask_per_mb[mb] = mask
+        self._use_per_mb_group_mask = True
+        if self._comm is not None and hasattr(self._comm, "set_mb_attn_group_mask"):
+            self._comm.set_mb_attn_group_mask(mb, mask)
+
+    def get_mb_attn_group_mask(self, mb_id: int) -> int:
+        mb = int(mb_id)
+        if self._comm is not None and hasattr(self._comm, "get_mb_attn_group_mask"):
+            return int(self._comm.get_mb_attn_group_mask(mb))
+        if self._use_per_mb_group_mask and 0 <= mb < len(self._active_attn_group_mask_per_mb):
+            return int(self._active_attn_group_mask_per_mb[mb])
+        return int(self._active_attn_group_mask)
 
     def init_afd_connector(
         self,
@@ -1383,10 +1442,10 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             max_tokens_per_peer=self.extra.max_tokens_per_peer,
             max_microbatches=self.extra.max_microbatches,
             devices=self.extra.devices,
-            rail_affinity=self.extra.rail_affinity,
+            rail_affinity=self.extra_v2.rail_affinity,
             local_gpu_id=self.resolved_local_gpu_id,
-            rail_mode=self.extra.rail_mode,
-            stripe_threshold=self.extra.stripe_threshold,
+            rail_mode=self.extra_v2.rail_mode,
+            stripe_threshold=self.extra_v2.stripe_threshold,
             mr_mode=self.extra.mr_mode,
             device=str(self.device),
             use_grh=self.extra.use_grh,
@@ -1462,7 +1521,11 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         # Initialize Lookahead t+1 coordinator
         if self.enable_lookahead_t1 and self.control_plane is not None:
             is_sender = self.is_attn and self.group_local_rank == 0 and hasattr(self.control_plane, "send_dp_metadata_list")
-            is_receiver = self.is_ffn and hasattr(self.control_plane, "recv_dp_metadata_list")
+            is_receiver = (
+                self.is_ffn
+                and hasattr(self.control_plane, "recv_dp_metadata_list")
+                and not isinstance(self.control_plane, IndependentAGroupControlMux)
+            )
             if is_sender or is_receiver:
                 self.lookahead_coord = LookaheadT1Coordinator(
                     self.control_plane,
@@ -1537,6 +1600,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     "scratch_expert_cursors": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "reduce_sink": torch.zeros((u_cap + 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
                     "token_row_map": torch.full((u_cap, self.top_k), -1, dtype=torch.int32, device=dev),
+                    "overflow_count": torch.zeros((1,), dtype=torch.int32, device=dev),
                 }
                 for _ in range(max_mb)
             ]
@@ -1550,6 +1614,35 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 recv_count_psum=s0["recv_count_psum"],
                 global_to_local_slot=lut,
             )
+
+    def _compute_tight_m_max(self, u_max: int, max_cap_m: int) -> int:
+        top_k = int(getattr(self, "top_k", 8))
+        ffn_size = int(getattr(self, "ffn_size", 1))
+        full_m = max(1, int(u_max) * top_k)
+        extra_v2 = getattr(self, "extra_v2", None)
+        ep_tight = bool(getattr(extra_v2, "ep_tight_m_cap", False)) if extra_v2 is not None else False
+        if ep_tight and ffn_size >= 4:
+            skew = max(0.05, float(getattr(extra_v2, "ep_skew_factor", 2.5)))
+            tight_raw = math.ceil((float(u_max) * float(top_k) / float(ffn_size)) * skew)
+            tight_aligned = ((max(1, tight_raw) + 63) // 64) * 64
+            m_max = max(64, min(full_m, tight_aligned))
+            return max(1, min(max_cap_m, m_max))
+        return max(1, min(max_cap_m, full_m))
+
+    def get_ep_tight_m_overflow_events(self) -> int:
+        if not HAS_TORCH or not self._static_f_scratch_per_stage:
+            return int(self._cached_overflow_events)
+        if hasattr(torch, "cuda"):
+            is_cap = getattr(torch.cuda, "is_current_stream_capturing", None)
+            if callable(is_cap) and is_cap():
+                return int(self._cached_overflow_events)
+        total = 0
+        for st in self._static_f_scratch_per_stage:
+            oc = st.get("overflow_count")
+            if oc is not None:
+                total += int(oc.detach().cpu().reshape(-1)[0].item())
+        self._cached_overflow_events = total
+        return total
 
     def _resolve_ffn_static_caps(self, stage_idx: int) -> tuple[int, int]:
         max_cap_u = self._static_f_u_cap or max(1, self.extra_v2.max_tokens_per_peer * max(1, self.attn_size))
@@ -1569,7 +1662,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 tp_size = max(1, eff_a // dp_size) if eff_a >= dp_size else 1
                 total_dp = sum(((max(0, c) + tp_size - 1) // tp_size) * tp_size for c in dp_counts)
                 u_max = max(1, min(max_cap_u, total_dp))
-                m_max = max(1, min(max_cap_m, u_max * self.top_k))
+                m_max = XMeshAFDConnectorV2._compute_tight_m_max(self, u_max, max_cap_m)
                 return u_max, m_max
         active_groups = (
             max(1, bin(int(self._active_attn_group_mask) & 0xFFFFFFFFFFFFFFFF).count("1"))
@@ -1577,7 +1670,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             else 1
         )
         u_max = max(1, min(max_cap_u, self.extra_v2.max_tokens_per_peer * active_groups))
-        m_max = max(1, min(max_cap_m, u_max * self.top_k))
+        m_max = XMeshAFDConnectorV2._compute_tight_m_max(self, u_max, max_cap_m)
         return u_max, m_max
 
     def _handle_remote_epoch_update(self, route_epoch: int, e2f: list[int]) -> None:
@@ -1652,14 +1745,42 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         cp = self.control_plane
         if cp is None or not hasattr(cp, "send_dp_metadata_list"):
             raise RuntimeError("XMeshAFDConnectorV2 control_plane does not support send_dp_metadata_list")
+        is_sync_frame = bool(payload.is_graph_capturing or payload.is_warmup or payload.is_profile)
+        if self.enable_lookahead_t1 and self.lookahead_coord is not None and self.lookahead_coord._is_sender:
+            if self.lookahead_coord._last_error is not None:
+                raise self.lookahead_coord._last_error
+            if is_sync_frame:
+                self.lookahead_coord.flush_sender(timeout_s=max(1.0, float(self.extra.timeout_s)))
+                cp.send_dp_metadata_list(payload)  # type: ignore[attr-defined]
+                return
+            self._tx_step_seq += 1
+            self.schedule_lookahead_next_step(self._tx_step_seq, payload)
+            return
         cp.send_dp_metadata_list(payload)  # type: ignore[attr-defined]
+
+    def flush_lookahead_sender(self, timeout_s: float = 5.0) -> bool:
+        if self.lookahead_coord is not None and self.lookahead_coord._is_sender:
+            ok = self.lookahead_coord.flush_sender(timeout_s=timeout_s)
+            if self.lookahead_coord._last_error is not None:
+                raise self.lookahead_coord._last_error
+            return ok
+        return True
 
     def recv_dp_metadata_list(self) -> AFDControlPayload:
         self._check_graph_proxy_fault()
         cp = self.control_plane
         if cp is None or not hasattr(cp, "recv_dp_metadata_list"):
             raise RuntimeError("XMeshAFDConnectorV2 control_plane does not support recv_dp_metadata_list")
-        payload = cp.recv_dp_metadata_list()  # type: ignore[attr-defined]
+        if self.lookahead_coord is not None and self.lookahead_coord._is_receiver:
+            env = self.lookahead_coord.consume_step(
+                step_id=None,
+                timeout_s=max(1.0, float(self.extra.timeout_s)),
+            )
+            if hasattr(cp, "last_payload"):
+                cp.last_payload = env.payload
+            payload = env.payload
+        else:
+            payload = cp.recv_dp_metadata_list()  # type: ignore[attr-defined]
         if (
             self.is_ffn
             and self.role_rank == 0
@@ -1672,6 +1793,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 "zero_hol_skips": getattr(cp, "zero_hol_skips", 0),
                 "group_dispatch_counts": dict(getattr(cp, "group_dispatch_counts", {})),
             }
+            telem["ep_tight_m_overflow_events"] = self.get_ep_tight_m_overflow_events()
             print(f"[XMeshAFDConnectorV2] control_mux telemetry={json.dumps(telem, sort_keys=True)}", flush=True)
         return payload
 
@@ -1688,7 +1810,13 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         payload: AFDControlPayload,
     ) -> None:
         """Dispatch step t+1 control metadata asynchronously during step t Graph replay."""
+        if payload.is_graph_capturing or payload.is_warmup or payload.is_profile:
+            self.send_dp_metadata_list(payload)
+            return
         if self.lookahead_coord is not None:
+            if self.lookahead_coord._last_error is not None:
+                raise self.lookahead_coord._last_error
+            self._tx_step_seq = max(self._tx_step_seq, int(next_step_id))
             e2f = self.eplb_manager.expert_to_f_rank if self.eplb_manager is not None else None
             self.lookahead_coord.prefetch_next_step(
                 next_step_id,
@@ -1696,6 +1824,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 route_epoch=self.route_epoch,
                 wire_dtype=self.wire_dtype,
                 expert_to_f_rank=e2f,
+                group_id=self.attn_group_id,
             )
 
     def _route_logits_to_topk(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2109,9 +2238,13 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         recv_ring[0, stage_idx, a, : row_u8.numel()].copy_(row_u8)
                         self._wire_bytes_recv += cnt * stride_b
                 u_max = max(1, min(self._static_f_u_cap, sum(toks)))
-                m_max = max(1, min(self._static_f_m_cap, max(u_max * self.top_k, 64)))
+                m_max = self._compute_tight_m_max(u_max, self._static_f_m_cap)
                 pt_t = torch.tensor(toks, dtype=torch.int32, device=self.device)
                 toks_meta = toks
+
+            unpack_kwargs: dict[str, Any] = {}
+            if "out_overflow_count" in inspect.signature(_xgk.xmesh_f_unpack_permute).parameters:
+                unpack_kwargs["out_overflow_count"] = st_bufs.get("overflow_count")
 
             unpacked = _xgk.xmesh_f_unpack_permute(
                 recv_ring,
@@ -2139,6 +2272,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 scratch_expert_counts=st_bufs["scratch_expert_counts"],
                 scratch_expert_offsets=st_bufs["scratch_expert_offsets"],
                 scratch_expert_cursors=st_bufs["scratch_expert_cursors"],
+                **unpack_kwargs,
             )
             state = XMeshTransferStateV2(
                 stage_idx=stage_idx,
@@ -2555,7 +2689,15 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "attn_group_id": self.attn_group_id,
             "active_attn_group_id": self._active_attn_group_id,
             "active_attn_group_mask": self._active_attn_group_mask,
+            "use_per_mb_group_mask": self._use_per_mb_group_mask,
+            "active_attn_group_mask_per_mb": list(self._active_attn_group_mask_per_mb),
             "enable_layer_coalescing": self.extra_v2.enable_layer_coalescing,
+            "enable_supergroup_pingpong": self.extra_v2.enable_supergroup_pingpong,
+            "ep_tight_m_cap": self.extra_v2.ep_tight_m_cap,
+            "ep_skew_factor": self.extra_v2.ep_skew_factor,
+            "ep_tight_m_overflow_events": self.get_ep_tight_m_overflow_events(),
+            "rail_affinity": self.extra_v2.rail_affinity,
+            "stripe_threshold": self.extra_v2.stripe_threshold,
         }
         if isinstance(self.control_plane, IndependentAGroupControlMux):
             if hasattr(self.control_plane, "get_telemetry"):
@@ -2578,7 +2720,6 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             if (
                 self.is_ffn
                 and self.role_rank == 0
-                and self.num_attn_groups > 1
                 and isinstance(self.control_plane, IndependentAGroupControlMux)
             ):
                 telem = (
@@ -2590,7 +2731,13 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
                     }
                 )
+                telem["ep_tight_m_overflow_events"] = self.get_ep_tight_m_overflow_events()
                 print(f"[XMeshAFDConnectorV2] final control_mux telemetry={json.dumps(telem, sort_keys=True)}", flush=True)
+            elif self.is_ffn and self.role_rank == 0:
+                print(
+                    f"[XMeshAFDConnectorV2] final ep_tight_m_overflow_events={self.get_ep_tight_m_overflow_events()}",
+                    flush=True,
+                )
             if self.lookahead_coord is not None:
                 self.lookahead_coord.close()
                 self.lookahead_coord = None

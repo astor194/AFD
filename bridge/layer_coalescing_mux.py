@@ -235,6 +235,151 @@ def merge_afd_control_payloads(
     )
 
 
+class CoalescedSupergroupScheduler:
+    """Partition `G >= 4` DP8 Attention groups into 2 coalesced supergroups for Ping-Pong.
+
+    - Dual-supergroup mode (`enable_supergroup=True` and `num_groups >= 4`):
+        * `G=4`: `SG0={0,1}` -> `mb=0`, `SG1={2,3}` -> `mb=1`
+        * `G=6`: `SG0={0,1,2}` -> `mb=0`, `SG1={3,4,5}` -> `mb=1`
+    - Single-supergroup mode (`enable_supergroup=False` or `num_groups < 4`):
+        * `SG0={0..G-1}` -> `mb=0`, `SG1={}` (`sg1_mask=0`)
+    """
+
+    def __init__(
+        self,
+        num_groups: int,
+        *,
+        enable_supergroup: bool = True,
+        min_groups_for_split: int = 4,
+        sg0_mb_id: int = 0,
+        sg1_mb_id: int = 1,
+    ) -> None:
+        self.num_groups: int = max(1, int(num_groups))
+        self.min_groups_for_split: int = max(2, int(min_groups_for_split))
+        self.sg0_mb_id: int = int(sg0_mb_id)
+        self.sg1_mb_id: int = int(sg1_mb_id)
+        self.enable_supergroup: bool = bool(enable_supergroup)
+
+        self.sg0_groups: tuple[int, ...] = ()
+        self.sg1_groups: tuple[int, ...] = ()
+        self.sg0_mask: int = 0
+        self.sg1_mask: int = 0
+
+        self.supergroup_pingpong_steps: int = 0
+        self.sg0_steps: int = 0
+        self.sg1_steps: int = 0
+        self.supergroup_alternations: int = 0
+        self._last_mb_id: int | None = None
+        self._turn_cursor: int = 0
+
+        self._recompute_partition()
+
+    def _recompute_partition(self) -> None:
+        if self.enable_supergroup and self.num_groups >= self.min_groups_for_split:
+            mid = self.num_groups // 2
+            self.sg0_groups = tuple(range(0, mid))
+            self.sg1_groups = tuple(range(mid, self.num_groups))
+        else:
+            self.sg0_groups = tuple(range(self.num_groups))
+            self.sg1_groups = ()
+        self.sg0_mask = sum(1 << g for g in self.sg0_groups)
+        self.sg1_mask = sum(1 << g for g in self.sg1_groups)
+
+    @property
+    def is_dual_supergroup(self) -> bool:
+        return bool(self.enable_supergroup and len(self.sg1_groups) > 0)
+
+    def set_supergroup_mode(self, enabled: bool) -> None:
+        self.enable_supergroup = bool(enabled)
+        self._recompute_partition()
+
+    def allowed_mask_for_mb(self, mb_id: int) -> int:
+        if not self.is_dual_supergroup:
+            return self.sg0_mask
+        if int(mb_id) == self.sg1_mb_id:
+            return self.sg1_mask
+        return self.sg0_mask
+
+    def supergroup_for_group(self, group_id: int) -> int:
+        g = int(group_id)
+        if self.is_dual_supergroup and g in self.sg1_groups:
+            return 1
+        return 0
+
+    def mb_for_supergroup(self, sg_idx: int) -> int:
+        if self.is_dual_supergroup and int(sg_idx) == 1:
+            return self.sg1_mb_id
+        return self.sg0_mb_id
+
+    def mb_for_group(self, group_id: int) -> int:
+        return self.mb_for_supergroup(self.supergroup_for_group(group_id))
+
+    def mb_for_mask(self, chosen_mask: int) -> int:
+        if self.is_dual_supergroup and (int(chosen_mask) & self.sg1_mask) != 0 and (int(chosen_mask) & self.sg0_mask) == 0:
+            return self.sg1_mb_id
+        return self.sg0_mb_id
+
+    def next_pingpong_schedule(self, ready_group_mask: int) -> list[tuple[int, int]]:
+        """Given ready group bitmask, return ordered `(mb_id, sg_ready_mask)` pairs."""
+        ready = int(ready_group_mask) & 0xFFFFFFFFFFFFFFFF
+        if not self.is_dual_supergroup:
+            m0 = ready & self.sg0_mask
+            return [(self.sg0_mb_id, m0)] if m0 else []
+
+        m0 = ready & self.sg0_mask
+        m1 = ready & self.sg1_mask
+        out: list[tuple[int, int]] = []
+        if self._turn_cursor == 0:
+            if m0:
+                out.append((self.sg0_mb_id, m0))
+            if m1:
+                out.append((self.sg1_mb_id, m1))
+        else:
+            if m1:
+                out.append((self.sg1_mb_id, m1))
+            if m0:
+                out.append((self.sg0_mb_id, m0))
+        if len(out) == 1:
+            self._turn_cursor = 1 if out[0][0] == self.sg0_mb_id else 0
+        elif len(out) == 2:
+            self._turn_cursor ^= 1
+        return out
+
+    def record_step(self, mb_id: int, chosen_mask: int) -> None:
+        if int(chosen_mask) == 0:
+            return
+        mb = int(mb_id)
+        if self.is_dual_supergroup:
+            self.supergroup_pingpong_steps += 1
+            if mb == self.sg1_mb_id:
+                self.sg1_steps += 1
+            else:
+                self.sg0_steps += 1
+            if self._last_mb_id is not None and self._last_mb_id != mb:
+                self.supergroup_alternations += 1
+            self._last_mb_id = mb
+        else:
+            self.sg0_steps += 1
+            self._last_mb_id = self.sg0_mb_id
+
+    def get_telemetry(self) -> dict[str, Any]:
+        return {
+            "enable_supergroup": self.enable_supergroup,
+            "is_dual_supergroup": self.is_dual_supergroup,
+            "num_groups": self.num_groups,
+            "sg0_groups": list(self.sg0_groups),
+            "sg1_groups": list(self.sg1_groups),
+            "sg0_mask": self.sg0_mask,
+            "sg1_mask": self.sg1_mask,
+            "sg0_mb_id": self.sg0_mb_id,
+            "sg1_mb_id": self.sg1_mb_id,
+            "supergroup_pingpong_steps": self.supergroup_pingpong_steps,
+            "sg0_steps": self.sg0_steps,
+            "sg1_steps": self.sg1_steps,
+            "supergroup_alternations": self.supergroup_alternations,
+        }
+
+
 class LayerCoalescingControlMux(IndependentAGroupControlMux):
     """Adaptive micro-window multi-group ControlMux for F-side layer coalescing."""
 
@@ -253,6 +398,8 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
         acquire_fail_cooldown_steps: int | None = None,
         active_group_ttl_ms: float = 250.0,
         capture_sizes: Sequence[int] | None = None,
+        enable_supergroup_pingpong: bool | None = None,
+        disable_dispatch_hold: bool = False,
     ) -> None:
         super().__init__(
             connector,
@@ -290,6 +437,15 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
         self.last_active_group_mask: int = 0
         self._acquire_cooldown_remaining: int = 0
         self._observed_capture_shapes: dict[tuple[int, ...], list[dict[int, int | tuple[int, ...]]]] = {}
+        if enable_supergroup_pingpong is None:
+            env_sg = os.environ.get("XMESH_SUPERGROUP_PINGPONG", "0").strip().lower()
+            enable_supergroup_pingpong = env_sg in ("1", "true", "yes", "on")
+        self.enable_supergroup_pingpong: bool = bool(enable_supergroup_pingpong)
+        self.disable_dispatch_hold: bool = bool(disable_dispatch_hold)
+        self.supergroup_scheduler: CoalescedSupergroupScheduler | None = None
+        self._sg_cursor: int = 0
+        self._last_mask_by_mb: dict[int, int] = {}
+        self.last_supergroup_mb_id: int = 0
 
         # Coalescing & PLL observability telemetry
         self.coalesced_steps: int = 0
@@ -297,6 +453,8 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
         self.total_groups_coalesced: int = 0
         self.pll_acquisitions: int = 0
         self.pll_acquire_failures: int = 0
+        self.lookahead_frames_received: int = 0
+        self.lookahead_reordered_frames: int = 0
         self.mask_histogram: dict[int, int] = {}
         self._wait_us_samples: collections.deque[float] = collections.deque(maxlen=4096)
 
@@ -322,9 +480,30 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
     def coalesce_wait_us_p95(self) -> float:
         return self._percentile_wait_us(95.0)
 
+    def _ensure_supergroup_scheduler(self, num_groups: int | None = None) -> CoalescedSupergroupScheduler:
+        n_g = max(1, int(num_groups if num_groups is not None else len(self._group_queues)))
+        if self.supergroup_scheduler is None or self.supergroup_scheduler.num_groups != n_g:
+            self.supergroup_scheduler = CoalescedSupergroupScheduler(
+                n_g,
+                enable_supergroup=self.enable_supergroup_pingpong,
+            )
+        return self.supergroup_scheduler
+
+    def set_supergroup_pingpong(self, enabled: bool) -> None:
+        self.enable_supergroup_pingpong = bool(enabled)
+        if self.supergroup_scheduler is not None:
+            self.supergroup_scheduler.set_supergroup_mode(self.enable_supergroup_pingpong)
+        elif len(self._group_queues) > 0:
+            self._ensure_supergroup_scheduler(len(self._group_queues))
+        if not self.enable_supergroup_pingpong and self._connector is not None:
+            if hasattr(self._connector, "set_active_attn_group_mask") and self.last_active_group_mask > 0:
+                self._connector.set_active_attn_group_mask(self.last_active_group_mask)
+
     def get_telemetry(self) -> dict[str, Any]:
+        sg_telem = self.supergroup_scheduler.get_telemetry() if self.supergroup_scheduler is not None else None
         return {
             "enable_layer_coalescing": self.enable_layer_coalescing,
+            "enable_supergroup_pingpong": self.enable_supergroup_pingpong,
             "coalesce_window_us": self.coalesce_window_us,
             "acquire_window_us": self.acquire_window_us,
             "acquire_fail_cooldown_steps": self.acquire_fail_cooldown_steps,
@@ -342,6 +521,12 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             "zero_hol_skips": self.zero_hol_skips,
             "group_dispatch_counts": dict(self.group_dispatch_counts),
             "last_active_group_mask": self.last_active_group_mask,
+            "lookahead_frames_received": self.lookahead_frames_received,
+            "lookahead_reordered_frames": self.lookahead_reordered_frames,
+            "supergroup_pingpong_steps": sg_telem["supergroup_pingpong_steps"] if sg_telem else 0,
+            "sg0_mask": sg_telem["sg0_mask"] if sg_telem else ((1 << max(1, len(self._group_queues))) - 1),
+            "sg1_mask": sg_telem["sg1_mask"] if sg_telem else 0,
+            "supergroup_scheduler": sg_telem,
         }
 
     def start_endpoint(
@@ -357,6 +542,7 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
     ) -> list[int] | None:
         endpoints = self._resolve_endpoints(host, port)
         self._last_seen_ns = [0] * len(endpoints)
+        self._ensure_supergroup_scheduler(len(endpoints))
         return super().start_endpoint(
             host=host,
             port=port,
@@ -408,8 +594,14 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
                             for env in decoded:
                                 if env.group_id == 0 and g_id != 0:
                                     env.group_id = g_id
-                                q.append(env)
+                                self._enqueue_group_envelope_locked(q, env)
                             self._rx_cond.notify_all()
+                        if self._connector is not None and hasattr(self._connector, "_handle_remote_epoch_update"):
+                            for env in decoded:
+                                if env.expert_to_f_rank is not None:
+                                    self._connector._handle_remote_epoch_update(
+                                        env.route_epoch, env.expert_to_f_rank
+                                    )
         finally:
             sel.close()
 
@@ -477,23 +669,56 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             return False
         return True
 
-    def _arbitrate_mask_locked(self) -> tuple[int, int, float]:
-        """Must be called with `self._rx_cond` held and at least one non-empty queue.
+    def _enqueue_group_envelope_locked(
+        self,
+        q: collections.deque[LookaheadControlEnvelope],
+        env: LookaheadControlEnvelope,
+    ) -> None:
+        """Append envelope while preserving capture barriers and ascending positive step_id."""
+        if self._is_non_coalesceable(env) or env.step_id <= 0:
+            q.append(env)
+            return
+        self.lookahead_frames_received += 1
+        if q and not self._is_non_coalesceable(q[-1]) and q[-1].step_id > 0 and q[-1].step_id > env.step_id:
+            idx = len(q)
+            while idx > 0:
+                prev = q[idx - 1]
+                if self._is_non_coalesceable(prev) or prev.step_id <= 0 or prev.step_id <= env.step_id:
+                    break
+                idx -= 1
+            q.insert(idx, env)
+            self.lookahead_reordered_frames += 1
+            return
+        q.append(env)
+
+    def _arbitrate_mask_locked(
+        self,
+        *,
+        allowed_mask: int | None = None,
+        prev_mask: int | None = None,
+    ) -> tuple[int, int, float]:
+        """Must be called with `self._rx_cond` held and at least one allowed non-empty queue.
 
         Returns `(chosen_mask, anchor_g, wait_us)`.
         """
         num_g = len(self._group_queues)
+        cand_groups = [
+            g for g in range(num_g) if allowed_mask is None or ((allowed_mask >> g) & 1) != 0
+        ]
+        if not cand_groups:
+            cand_groups = list(range(num_g))
+
         anchor_g: int | None = None
         for off in range(num_g):
             g = (self._rr_cursor + off) % num_g
-            if self._group_queues[g]:
+            if (allowed_mask is None or ((allowed_mask >> g) & 1) != 0) and self._group_queues[g]:
                 anchor_g = g
                 break
         assert anchor_g is not None
 
         anchor_env = self._group_queues[anchor_g][0]
         if (not self.enable_layer_coalescing) or self._is_non_coalesceable(anchor_env):
-            if any(not self._group_queues[g] for g in range(num_g) if g != anchor_g):
+            if any(not self._group_queues[g] for g in cand_groups if g != anchor_g):
                 self.zero_hol_skips += 1
             self._rr_cursor = (anchor_g + 1) % num_g
             return (1 << anchor_g), anchor_g, 0.0
@@ -512,7 +737,8 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
         #     short track_window_us (coalesce_window_us).
         in_acquisition = False
         window_ns = track_window_ns
-        prev_pop = _popcount64(self.last_active_group_mask)
+        eff_prev_mask = self.last_active_group_mask if prev_mask is None else prev_mask
+        prev_pop = _popcount64(eff_prev_mask)
         if prev_pop == 1:
             if self._acquire_cooldown_remaining > 0:
                 window_ns = 0
@@ -528,7 +754,7 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
                             and (now_probe_ns - self._last_seen_ns[g]) <= ttl_ns
                         )
                     )
-                    for g in range(num_g)
+                    for g in cand_groups
                 )
                 if has_active_peer and acquire_window_ns > 0:
                     in_acquisition = True
@@ -546,7 +772,7 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             selected_envs: list[LookaheadControlEnvelope] = [anchor_env]
             pending_active = False
 
-            for g in range(num_g):
+            for g in cand_groups:
                 if g == anchor_g:
                     continue
                 q = self._group_queues[g]
@@ -573,7 +799,7 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
                     self._acquire_cooldown_remaining = self.acquire_fail_cooldown_steps
                 if any(
                     ((ready_mask >> g) & 1) == 0 and not self._group_queues[g]
-                    for g in range(num_g)
+                    for g in cand_groups
                 ):
                     self.zero_hol_skips += 1
                 self._rr_cursor = (anchor_g + 1) % num_g
@@ -628,25 +854,66 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             group_id=-1 if _popcount64(chosen_mask) > 1 else lead.group_id,
         )
 
-    def recv_envelope(self) -> LookaheadControlEnvelope:
+    def recv_supergroup_envelope(self, *, mb_id: int | None = None) -> tuple[int, LookaheadControlEnvelope]:
         num_g = len(self._group_queues)
         if num_g == 0:
             if self._closed:
                 raise AFDControlPlaneClosedError("ControlMux is closed")
             raise RuntimeError("LayerCoalescingControlMux not started")
 
+        sched = self._ensure_supergroup_scheduler(num_g)
+        is_dual = sched.is_dual_supergroup
         wait_us = 0.0
         comm = getattr(self._connector, "_comm", None) if self._connector is not None else None
-        if comm is not None and hasattr(comm, "set_dispatch_hold"):
-            comm.set_dispatch_hold(True)
+        use_hold = (
+            (not is_dual)
+            and (not self.disable_dispatch_hold)
+            and (comm is not None and hasattr(comm, "set_dispatch_hold"))
+        )
+        hold_engaged = False
+        target_mb = 0 if mb_id is None else int(mb_id)
+
         try:
+            if use_hold:
+                comm.set_dispatch_hold(True)
+                hold_engaged = True
+
             if self._ffn_rank == 0 or self._ffn_size <= 1:
+                allowed_groups = (
+                    [g for g in range(num_g) if ((sched.allowed_mask_for_mb(target_mb) >> g) & 1) != 0]
+                    if (is_dual and mb_id is not None)
+                    else list(range(num_g))
+                )
                 with self._rx_cond:
                     while not self._closed:
                         if self._rx_error is not None:
                             raise self._rx_error
-                        if any(self._group_queues[g] for g in range(num_g)):
-                            chosen_mask, _anchor_g, wait_us = self._arbitrate_mask_locked()
+                        if any(self._group_queues[g] for g in allowed_groups):
+                            if is_dual:
+                                if mb_id is None:
+                                    sg0_ready = any(self._group_queues[g] for g in sched.sg0_groups)
+                                    sg1_ready = any(self._group_queues[g] for g in sched.sg1_groups)
+                                    if sg0_ready and sg1_ready:
+                                        chosen_sg = self._sg_cursor
+                                        self._sg_cursor ^= 1
+                                    elif sg0_ready:
+                                        chosen_sg = 0
+                                        self._sg_cursor = 1
+                                    else:
+                                        chosen_sg = 1
+                                        self._sg_cursor = 0
+                                    target_mb = sched.mb_for_supergroup(chosen_sg)
+                                allowed_mask = sched.allowed_mask_for_mb(target_mb)
+                                prev_m = self._last_mask_by_mb.get(target_mb, 0)
+                            else:
+                                target_mb = 0
+                                allowed_mask = None
+                                prev_m = self.last_active_group_mask
+
+                            chosen_mask, _anchor_g, wait_us = self._arbitrate_mask_locked(
+                                allowed_mask=allowed_mask,
+                                prev_mask=prev_m,
+                            )
                             chosen_groups = _mask_to_groups(chosen_mask)
                             envs = [self._group_queues[g].popleft() for g in chosen_groups]
                             break
@@ -678,6 +945,7 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
                 chosen_groups = _mask_to_groups(chosen_mask)
                 if not chosen_groups:
                     raise RuntimeError(f"LayerCoalescingControlMux received empty chosen_mask={chosen_mask}")
+                target_mb = sched.mb_for_mask(chosen_mask) if is_dual else 0
 
                 with self._rx_cond:
                     while not self._closed:
@@ -693,6 +961,8 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             merged_env = self._build_merged_envelope(envs, chosen_mask)
             k = len(chosen_groups)
             self.last_active_group_mask = int(chosen_mask)
+            self._last_mask_by_mb[target_mb] = int(chosen_mask)
+            self.last_supergroup_mb_id = target_mb
             self.last_active_group_id = chosen_groups[0] if k == 1 else -1
             self.arbitration_decisions += 1
             if k >= 2:
@@ -705,14 +975,17 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
             for g in chosen_groups:
                 self.group_dispatch_counts[g] = self.group_dispatch_counts.get(g, 0) + 1
             self.last_payload = merged_env.payload
+            sched.record_step(target_mb, chosen_mask)
 
             if self._connector is not None:
-                if hasattr(self._connector, "set_active_attn_group_mask"):
+                if is_dual and hasattr(self._connector, "set_mb_attn_group_mask"):
+                    self._connector.set_mb_attn_group_mask(target_mb, chosen_mask)
+                elif hasattr(self._connector, "set_active_attn_group_mask"):
                     self._connector.set_active_attn_group_mask(chosen_mask)
                 elif k == 1 and hasattr(self._connector, "set_active_attn_group"):
                     self._connector.set_active_attn_group(chosen_groups[0])
         finally:
-            if comm is not None and hasattr(comm, "set_dispatch_hold"):
+            if hold_engaged and comm is not None and hasattr(comm, "set_dispatch_hold"):
                 comm.set_dispatch_hold(False)
 
         if self._ffn_rank == 0 and (self.arbitration_decisions % 2000 == 0):
@@ -720,10 +993,15 @@ class LayerCoalescingControlMux(IndependentAGroupControlMux):
                 f"[LayerCoalescingControlMux] periodic telemetry={json.dumps(self.get_telemetry(), sort_keys=True)}",
                 flush=True,
             )
-        return merged_env
+        return target_mb, merged_env
+
+    def recv_envelope(self, *, mb_id: int | None = None) -> LookaheadControlEnvelope:
+        _, env = self.recv_supergroup_envelope(mb_id=mb_id)
+        return env
 
 
 __all__ = [
+    "CoalescedSupergroupScheduler",
     "DEFAULT_FFN_CAPTURE_SIZES",
     "LayerCoalescingControlMux",
     "merge_afd_control_payloads",

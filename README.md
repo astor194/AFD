@@ -82,6 +82,12 @@
    - **P0-2 热路径融合清零 (`kernels/xmesh_graph_kernels.py`, `bridge/xmesh_afd_connector_v2.py`)**：静态 `_static_a_t2p` 消除 Attention 侧每层动态张量分配，F 侧融合 Triton 核 `xmesh_f_reduce_and_pack_combine` 一步完成按槽掩码归约与 BF16/FP8_BLK128 打包直写发送环，清零 750+ 冗余核。
    - **ROCm `S=2` DBO `topk_indices_buffer` 隔离守卫与零死锁握手 (`bridge/sitecustomize.py`, `bridge/xmesh_afd_connector.py`, `bridge/rocm_mla_sparse_inplace_update.py`)**：新增 per-ubatch 影子缓冲隔离与 Fail-Safe 阻断守卫、修复启动握手 5s 超时重连 `CLOSE_WAIT` 泄漏及 DP-aligned eager fallback 越界缺陷。
 
+10. **R11 — Six-Bottleneck Breakthrough: EP-Tight `m_max`, Adaptive `MTP-4/2/1`, `dispatch_hold` Single-Supergroup Fix & `128K` Long-Context Support (`xmesh/`, `kernels/`, `bridge/`, `tests/`)**
+    - **EP-Aware Tight `m_max` (`bridge/xmesh_afd_connector_v2.py`, `kernels/xmesh_graph_kernels.py`)**：按 `EP` 感知紧致上界 `m_max = ceil(u_max * top_k / ffn_size * skew_factor)`（默认 `skew=2.5×`）消除 `8×` 过填充与在线量化废流量，实测 `0` 溢出并砍掉 `-10.2~-21.9ms` ITL。
+    - **自适应投机调度 (`bridge/adaptive_mtp_controller.py`, `bridge/sitecustomize.py`)**：内置基于并发与置信度门限的 `MTP-4 ↔ MTP-2 ↔ MTP-1` 动态切换与提前截断策略，兼顾低并发 `<30ms` 与高并发峰值。
+    - **`dispatch_hold` 单超组原子守卫与 Lookahead `t+1` / Per-MB 掩码 (`bridge/layer_coalescing_mux.py`, `xmesh/xmesh_ibverbs.{h,cpp}`)**：单超组模式无条件强制 `use_hold=True` 彻底根治 `0x1↔0x3`/`0x2↔0x3` 切换窗口 `ready_seq` 失步（含回归单测 `test_08`）；新增 C++ 64-bit Per-MB 分组掩码与 `CoalescedSupergroupScheduler` 双超组 Ping-Pong 调度。
+    - **A 侧融合尾核、连接池加固与 `128K` 编排 (`kernels/xmesh_graph_kernels.py`, `bridge/e2e/pd_proxy.py`, `bridge/e2e/run_r11_e2e.sh`)**：新增 A 侧 `shared_experts` + FP8 量化打包与 Combine 融合核、`pd_proxy` keepalive 自动重试与 `128K` 长上下文启动模板。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）

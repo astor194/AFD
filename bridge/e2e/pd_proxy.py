@@ -89,7 +89,22 @@ class SchemeBProxyConfig:
     bootstrap_refresh_s: float = 15.0
     chars_per_token: float = 3.8
     request_timeout_s: float = 1800.0
+    connector_limit: int = 2048
+    connector_limit_per_host: int = 1024
+    keepalive_timeout_s: float = 15.0
+    max_reconnect_retries: int = 2
     static_bootstrap_map: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _reconnect_exceptions() -> tuple[type[BaseException], ...]:
+    if aiohttp is None:
+        return (OSError,)
+    excs: list[type[BaseException]] = []
+    for name in ("ServerDisconnectedError", "ClientOSError"):
+        cls = getattr(aiohttp, name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            excs.append(cls)
+    return tuple(excs) if excs else (OSError,)
 
 
 def extract_prefix_key(req_json: dict[str, Any], *, prefix_chars: int = 8192) -> str:
@@ -212,6 +227,7 @@ class SchemeBDP7PDProxy:
             "prefill_errors": 0,
             "decode_requests": 0,
             "decode_errors": 0,
+            "proxy_reconnect_retries": 0,
             "dp_requests": {},
             "decode_url_requests": {u: 0 for u in self.decode_urls},
             "prefix_affinity_hits": 0,
@@ -235,7 +251,14 @@ class SchemeBDP7PDProxy:
         if aiohttp is None:
             raise RuntimeError("aiohttp is required to run SchemeBDP7PDProxy")
         if self.session is None:
-            connector = aiohttp.TCPConnector(limit=0, limit_per_host=0, ttl_dns_cache=300)
+            connector = aiohttp.TCPConnector(
+                limit=int(self.config.connector_limit),
+                limit_per_host=int(self.config.connector_limit_per_host),
+                keepalive_timeout=float(self.config.keepalive_timeout_s),
+                force_close=False,
+                enable_cleanup_closed=True,
+                ttl_dns_cache=300,
+            )
             timeout = aiohttp.ClientTimeout(
                 total=None,
                 connect=30.0,
@@ -459,6 +482,7 @@ class SchemeBDP7PDProxy:
             self.stats["prefill_errors"] = 0
             self.stats["decode_requests"] = 0
             self.stats["decode_errors"] = 0
+            self.stats["proxy_reconnect_retries"] = 0
             self.stats["dp_requests"] = {}
             self.stats["decode_url_requests"] = {u: 0 for u in self.decode_urls}
             self.stats["prefix_affinity_hits"] = 0
@@ -584,33 +608,53 @@ class SchemeBDP7PDProxy:
         prefill_bytes = json.dumps(prefill_payload, separators=(",", ":")).encode("utf-8")
 
         prefill_resp_json: dict[str, Any] | None = None
+        max_retries = max(0, int(self.config.max_reconnect_retries))
+        reconn_excs = _reconnect_exceptions()
         try:
             try:
-                async with self.session.post(
-                    f"{self.prefill_url}{request.rel_url}",
-                    data=prefill_bytes,
-                    headers=prefill_headers,
-                ) as p_resp:
-                    p_body = await p_resp.read()
-                    if p_resp.status >= 400:
-                        async with self.lock:
-                            self.stats["prefill_errors"] += 1
-                        p_headers = {
-                            k: v
-                            for k, v in p_resp.headers.items()
-                            if k.lower() not in _HOP_BY_HOP_RESP_HEADERS
-                        }
-                        p_headers["X-Proxy-DP-Rank"] = lease.dp_rank
-                        p_headers["X-Proxy-Stage"] = "prefill"
-                        return self._raw_response(
-                            status=p_resp.status, headers=p_headers, body=p_body
-                        )
+                p_attempt = 0
+                while True:
                     try:
-                        parsed = json.loads(p_body)
-                        if isinstance(parsed, dict):
-                            prefill_resp_json = parsed
-                    except Exception:
-                        prefill_resp_json = None
+                        async with self.session.post(
+                            f"{self.prefill_url}{request.rel_url}",
+                            data=prefill_bytes,
+                            headers=prefill_headers,
+                        ) as p_resp:
+                            p_body = await p_resp.read()
+                            if p_resp.status >= 400:
+                                async with self.lock:
+                                    self.stats["prefill_errors"] += 1
+                                p_headers = {
+                                    k: v
+                                    for k, v in p_resp.headers.items()
+                                    if k.lower() not in _HOP_BY_HOP_RESP_HEADERS
+                                }
+                                p_headers["X-Proxy-DP-Rank"] = lease.dp_rank
+                                p_headers["X-Proxy-Stage"] = "prefill"
+                                return self._raw_response(
+                                    status=p_resp.status, headers=p_headers, body=p_body
+                                )
+                            try:
+                                parsed = json.loads(p_body)
+                                if isinstance(parsed, dict):
+                                    prefill_resp_json = parsed
+                            except Exception:
+                                prefill_resp_json = None
+                            break
+                    except reconn_excs as exc:
+                        if p_attempt >= max_retries:
+                            raise
+                        p_attempt += 1
+                        async with self.lock:
+                            self.stats["proxy_reconnect_retries"] += 1
+                        logger.warning(
+                            "Prefill reconnect retry %d/%d after %s: %s",
+                            p_attempt,
+                            max_retries,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        await asyncio.sleep(0)
             except Exception:
                 async with self.lock:
                     self.stats["prefill_errors"] += 1
@@ -627,30 +671,53 @@ class SchemeBDP7PDProxy:
             decode_bytes = json.dumps(decode_payload, separators=(",", ":")).encode("utf-8")
 
             try:
-                async with self.session.post(
-                    f"{lease.decode_url}{request.rel_url}",
-                    data=decode_bytes,
-                    headers=fwd_headers,
-                ) as d_resp:
-                    resp_headers = {
-                        k: v
-                        for k, v in d_resp.headers.items()
-                        if k.lower() not in _HOP_BY_HOP_RESP_HEADERS
-                    }
-                    resp_headers["X-Proxy-DP-Rank"] = lease.dp_rank
-                    resp_headers["X-Proxy-Engine-Id"] = lease.engine_id
-                    resp_headers["X-Proxy-Decode-Url"] = lease.decode_url
-                    resp_headers["X-Proxy-Transfer-Id"] = lease.transfer_id
-                    resp = self._stream_response(status=d_resp.status, headers=resp_headers)
-                    await resp.prepare(request)
-                    async for chunk in d_resp.content.iter_any():
-                        if chunk:
-                            await resp.write(chunk)
-                    await resp.write_eof()
-                    if d_resp.status >= 400:
+                d_attempt = 0
+                while True:
+                    resp_prepared = False
+                    try:
+                        async with self.session.post(
+                            f"{lease.decode_url}{request.rel_url}",
+                            data=decode_bytes,
+                            headers=fwd_headers,
+                        ) as d_resp:
+                            resp_headers = {
+                                k: v
+                                for k, v in d_resp.headers.items()
+                                if k.lower() not in _HOP_BY_HOP_RESP_HEADERS
+                            }
+                            resp_headers["X-Proxy-DP-Rank"] = lease.dp_rank
+                            resp_headers["X-Proxy-Engine-Id"] = lease.engine_id
+                            resp_headers["X-Proxy-Decode-Url"] = lease.decode_url
+                            resp_headers["X-Proxy-Transfer-Id"] = lease.transfer_id
+                            resp = self._stream_response(status=d_resp.status, headers=resp_headers)
+                            async for chunk in d_resp.content.iter_any():
+                                if chunk:
+                                    if not resp_prepared:
+                                        await resp.prepare(request)
+                                        resp_prepared = True
+                                    await resp.write(chunk)
+                            if not resp_prepared:
+                                await resp.prepare(request)
+                                resp_prepared = True
+                            await resp.write_eof()
+                            if d_resp.status >= 400:
+                                async with self.lock:
+                                    self.stats["decode_errors"] += 1
+                            return resp
+                    except reconn_excs as exc:
+                        if resp_prepared or d_attempt >= max_retries:
+                            raise
+                        d_attempt += 1
                         async with self.lock:
-                            self.stats["decode_errors"] += 1
-                    return resp
+                            self.stats["proxy_reconnect_retries"] += 1
+                        logger.warning(
+                            "Decode reconnect retry %d/%d after %s: %s",
+                            d_attempt,
+                            max_retries,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        await asyncio.sleep(0)
             except asyncio.CancelledError:
                 raise
             except Exception:

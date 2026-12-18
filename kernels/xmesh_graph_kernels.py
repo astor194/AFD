@@ -435,6 +435,101 @@ if HAS_TRITON:
         tl.store(meta_i32 + 1 + K + k_offs, w_bits, mask=k_mask)
 
     @triton.jit
+    def _a_fused_epilogue_pack_dispatch_triton_kernel(
+        hidden_ptr,          # bf16/fp16/fp32 [B_max, H]
+        residual_ptr,        # bf16/fp16/fp32 [B_max, H] (when HAS_RESIDUAL=1)
+        shared_ptr,          # bf16/fp16/fp32 [B_max, H] (when HAS_SHARED=1)
+        out_hidden_ptr,      # bf16/fp16/fp32 [B_max, H] (when HAS_OUT_HIDDEN=1)
+        topk_ids_ptr,        # int32 [B_max, K]
+        topk_w_ptr,          # float32 [B_max, K]
+        e2f_ptr,             # int32 [E]
+        send_buf_ptr,        # uint8 [..., F, slot_bytes] (offset to mb_id already added)
+        peer_tokens_ptr,     # int32 [F] (must be zeroed before launch)
+        tok_to_pos_ptr,      # int32 [B_max, F]
+        stride_h_row,        # hidden_states.stride(0) in elements
+        stride_res_row,      # residual.stride(0) in elements
+        stride_sh_row,       # shared_output.stride(0) in elements
+        stride_out_row,      # out_hidden.stride(0) in elements
+        slot_bytes,          # bytes per peer slot
+        tok_wire_stride,     # bytes per token on wire
+        num_experts,
+        hidden_size,
+        num_f,
+        residual_scale,
+        shared_scale,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
+        HAS_SHARED: tl.constexpr,
+        HAS_OUT_HIDDEN: tl.constexpr,
+    ):
+        pid_t = tl.program_id(0)
+        pid_f = tl.program_id(1)
+
+        k_offs = tl.arange(0, K_PAD)
+        k_mask = k_offs < K
+        eids = tl.load(topk_ids_ptr + pid_t * K + k_offs, mask=k_mask, other=-1)
+        ws = tl.load(topk_w_ptr + pid_t * K + k_offs, mask=k_mask, other=0.0)
+
+        valid = k_mask & (eids >= 0) & (eids < num_experts)
+        safe_eids = tl.where(valid, eids, 0)
+        target_f = tl.load(e2f_ptr + safe_eids, mask=valid, other=-1)
+        local_match = valid & (target_f == pid_f)
+        hit_count = tl.sum(local_match.to(tl.int32), axis=0)
+
+        if hit_count == 0:
+            tl.store(tok_to_pos_ptr + pid_t * num_f + pid_f, -1)
+            if not (HAS_OUT_HIDDEN and (pid_f == 0)):
+                return
+            pos = 0
+        else:
+            pos = tl.atomic_add(peer_tokens_ptr + pid_f, 1)
+            tl.store(tok_to_pos_ptr + pid_t * num_f + pid_f, pos)
+
+        dst_base = send_buf_ptr + pid_f.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        src_row = hidden_ptr + pid_t.to(tl.int64) * stride_h_row
+        res_row = residual_ptr + pid_t.to(tl.int64) * stride_res_row
+        sh_row = shared_ptr + pid_t.to(tl.int64) * stride_sh_row
+        out_row = out_hidden_ptr + pid_t.to(tl.int64) * stride_out_row
+
+        for b_idx in range(0, NUM_BLK):
+            offs = b_idx * 128 + tl.arange(0, 128)
+            m = offs < hidden_size
+            vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
+            if HAS_RESIDUAL:
+                vals = vals + residual_scale * tl.load(res_row + offs, mask=m, other=0.0).to(tl.float32)
+            if HAS_SHARED:
+                vals = vals + shared_scale * tl.load(sh_row + offs, mask=m, other=0.0).to(tl.float32)
+            if HAS_OUT_HIDDEN and (pid_f == 0):
+                tl.store(out_row + offs, vals.to(out_row.dtype.element_ty), mask=m)
+            if hit_count > 0:
+                if WIRE_DTYPE == 0:
+                    u16 = vals.to(tl.bfloat16).to(tl.uint16, bitcast=True)
+                    dst_u16 = (dst_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                    tl.store(dst_u16 + tl.arange(0, 128), u16, mask=m)
+                else:
+                    amax = tl.max(tl.abs(vals), axis=0)
+                    scale = tl.maximum(amax / 448.0, 1e-12)
+                    q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
+                    tl.store(dst_base + offs, q_u8, mask=m)
+                    scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                    tl.store(scale_ptr, scale)
+
+        if hit_count == 0:
+            return
+
+        act_bytes = hidden_size * 2 if WIRE_DTYPE == 0 else (hidden_size + NUM_BLK * 4)
+        meta_i32 = (dst_base + act_bytes).to(tl.pointer_type(tl.int32))
+        tl.store(meta_i32, pid_t)
+        masked_ids = tl.where(local_match, eids, -1)
+        masked_ws = tl.where(local_match, ws, 0.0)
+        w_bits = masked_ws.to(tl.int32, bitcast=True)
+        tl.store(meta_i32 + 1 + k_offs, masked_ids, mask=k_mask)
+        tl.store(meta_i32 + 1 + K + k_offs, w_bits, mask=k_mask)
+
+    @triton.jit
     def _f_unpack_stage1_triton_kernel(
         recv_buf_ptr,        # uint8 [A, slot_bytes]
         peer_tokens_ptr,     # int32 [A]
@@ -521,11 +616,13 @@ if HAS_TRITON:
         out_slot_ptr,        # int32 [M_max]
         out_tmap_ptr,        # int32 [M_max]
         out_token_row_map_ptr,  # int32 [U_max, K] (when HAS_TOKEN_ROW_MAP=1)
+        out_overflow_ptr,    # int32 [1] (when HAS_OVERFLOW_COUNT=1)
         hidden_size,
         M_max,
         K: tl.constexpr,
         NUM_BLK: tl.constexpr,
         HAS_TOKEN_ROW_MAP: tl.constexpr,
+        HAS_OVERFLOW_COUNT: tl.constexpr,
     ):
         u = tl.program_id(0)
         num_u = tl.load(num_unique_ptr)
@@ -550,6 +647,9 @@ if HAS_TRITON:
                         m = offs < hidden_size
                         vals = tl.load(src_x + offs, mask=m)
                         tl.store(dst_x + offs, vals, mask=m)
+                else:
+                    if HAS_OVERFLOW_COUNT:
+                        tl.atomic_add(out_overflow_ptr, 1)
             if HAS_TOKEN_ROW_MAP:
                 tl.store(out_token_row_map_ptr + u.to(tl.int64) * K + kk, assigned_row)
 
@@ -767,12 +867,15 @@ if HAS_TRITON:
         peer_tokens_ptr,     # int32 [F]
         tok_to_pos_ptr,      # int32 [B_max, F]
         out_res_ptr,         # bf16/fp16/fp32 [B_max, H]
+        residual_ptr,        # bf16/fp16/fp32 [B_max, H] (when HAS_RESIDUAL=1)
         stride_out_row,
+        stride_res_row,
         slot_bytes,
         tok_wire_stride,
         hidden_size,
         WIRE_DTYPE: tl.constexpr,
         ZERO_INIT: tl.constexpr,
+        HAS_RESIDUAL: tl.constexpr,
         NUM_F: tl.constexpr,
         BLOCK_H: tl.constexpr,
     ):
@@ -781,9 +884,12 @@ if HAS_TRITON:
         offs = pid_b * BLOCK_H + tl.arange(0, BLOCK_H)
         m = offs < hidden_size
 
-        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
-        if not ZERO_INIT:
+        if HAS_RESIDUAL:
+            acc = tl.load(residual_ptr + pid_t.to(tl.int64) * stride_res_row + offs, mask=m, other=0.0).to(tl.float32)
+        elif not ZERO_INIT:
             acc = tl.load(out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs, mask=m, other=0.0).to(tl.float32)
+        else:
+            acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
         for f in range(0, NUM_F):
             pos = tl.load(tok_to_pos_ptr + pid_t * NUM_F + f)
@@ -1205,6 +1311,178 @@ def xmesh_a_pack_dispatch(
     return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
 
 
+def xmesh_a_fused_epilogue_pack_dispatch(
+    hidden_states: Any,
+    topk_ids: Any,
+    topk_weights: Any,
+    expert_to_f_rank: Any,
+    send_ring_buf: Any,
+    *,
+    residual: Optional[Any] = None,
+    shared_output: Optional[Any] = None,
+    out_hidden: Optional[Any] = None,
+    residual_scale: float = 1.0,
+    shared_scale: float = 1.0,
+    mb_id: int = 0,
+    wire_dtype: int = XMESH_WIRE_FP8_BLK128,
+    out_peer_tokens: Optional[Any] = None,
+    out_peer_nbytes: Optional[Any] = None,
+    out_tok_to_peer_pos: Optional[Any] = None,
+    prefer_triton: bool = True,
+    skip_zero_peer_tokens: bool = False,
+    skip_nbytes_compute: bool = False,
+) -> Tuple[Any, Any, Any]:
+    """
+    A-side zero-copy fused epilogue + Blockwise-128 OCP FP8 quant + pack_dispatch.
+    Fuses `hidden_states + residual_scale * residual + shared_scale * shared_output`
+    with wire quantization and scatter into `send_ring_buf[mb_id, F, slot_bytes]`
+    in a single kernel launch (zero intermediate global memory read/write).
+    """
+    B_max = int(hidden_states.shape[0])
+    H = int(hidden_states.shape[1])
+    K = int(topk_ids.shape[1])
+    E = int(expert_to_f_rank.shape[0])
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    F = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    meta_ints = 1 + 2 * K
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints)
+
+    if HAS_TORCH and isinstance(hidden_states, torch.Tensor):
+        dev = hidden_states.device
+        use_triton = (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and hidden_states.is_contiguous()
+            and (residual is None or residual.is_contiguous())
+            and (shared_output is None or shared_output.is_contiguous())
+            and (out_hidden is None or out_hidden.is_contiguous())
+        )
+        if out_peer_tokens is None:
+            out_peer_tokens = torch.zeros((F,), dtype=torch.int32, device=dev)
+        elif not (use_triton and skip_zero_peer_tokens):
+            out_peer_tokens.zero_()
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((F,), dtype=torch.int64, device=dev)
+        elif not (use_triton and skip_nbytes_compute):
+            out_peer_nbytes.zero_()
+        if out_tok_to_peer_pos is None:
+            out_tok_to_peer_pos = torch.full((B_max, F), -1, dtype=torch.int32, device=dev)
+        elif not use_triton:
+            out_tok_to_peer_pos.fill_(-1)
+
+        if B_max == 0 or F == 0:
+            if out_hidden is not None and B_max > 0:
+                fused_f32 = hidden_states.to(torch.float32)
+                if residual is not None:
+                    fused_f32 = fused_f32 + residual.to(torch.float32) * float(residual_scale)
+                if shared_output is not None:
+                    fused_f32 = fused_f32 + shared_output.to(torch.float32) * float(shared_scale)
+                out_hidden.copy_(fused_f32.to(out_hidden.dtype))
+            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+        if use_triton:
+            num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            k_pad = _next_pow2(K)
+            has_res = 1 if residual is not None else 0
+            has_sh = 1 if shared_output is not None else 0
+            has_out_h = 1 if out_hidden is not None else 0
+            res_t = residual if residual is not None else hidden_states
+            sh_t = shared_output if shared_output is not None else hidden_states
+            out_h_t = out_hidden if out_hidden is not None else hidden_states
+            _a_fused_epilogue_pack_dispatch_triton_kernel[(B_max, F)](
+                hidden_states,
+                res_t,
+                sh_t,
+                out_h_t,
+                _as_contiguous_dtype(topk_ids, torch.int32),
+                _as_contiguous_dtype(topk_weights, torch.float32),
+                _as_contiguous_dtype(expert_to_f_rank, torch.int32),
+                send_mb,
+                out_peer_tokens,
+                out_tok_to_peer_pos,
+                hidden_states.stride(0),
+                res_t.stride(0) if has_res else 0,
+                sh_t.stride(0) if has_sh else 0,
+                out_h_t.stride(0) if has_out_h else 0,
+                slot_bytes,
+                tok_wire_stride,
+                E,
+                H,
+                F,
+                float(residual_scale),
+                float(shared_scale),
+                K=K,
+                K_PAD=k_pad,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK=num_blk,
+                HAS_RESIDUAL=has_res,
+                HAS_SHARED=has_sh,
+                HAS_OUT_HIDDEN=has_out_h,
+                num_warps=2,
+            )
+            if not skip_nbytes_compute:
+                out_peer_nbytes.copy_(out_peer_tokens.to(torch.int64) * tok_wire_stride)
+            return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
+
+        # Pure PyTorch static fallback
+        fused_f32 = hidden_states.to(torch.float32)
+        if residual is not None:
+            fused_f32 = fused_f32 + residual.to(torch.float32) * float(residual_scale)
+        if shared_output is not None:
+            fused_f32 = fused_f32 + shared_output.to(torch.float32) * float(shared_scale)
+        if out_hidden is not None:
+            out_hidden.copy_(fused_f32.to(out_hidden.dtype))
+        return xmesh_a_pack_dispatch(
+            fused_f32.to(torch.bfloat16) if wire_dtype == XMESH_WIRE_BF16 else fused_f32,
+            topk_ids,
+            topk_weights,
+            expert_to_f_rank,
+            send_ring_buf,
+            mb_id=mb_id,
+            wire_dtype=wire_dtype,
+            out_peer_tokens=out_peer_tokens,
+            out_peer_nbytes=out_peer_nbytes,
+            out_tok_to_peer_pos=out_tok_to_peer_pos,
+            prefer_triton=False,
+            skip_zero_peer_tokens=False,
+            skip_nbytes_compute=False,
+        )
+
+    # NumPy CPU reference implementation
+    def _to_f32_np(arr: Any) -> np.ndarray:
+        a_np = np.asarray(arr)
+        if a_np.dtype == np.uint16:
+            return _np_bf16_u16_to_f32(a_np)
+        return a_np.astype(np.float32, copy=True)
+
+    fused_np = _to_f32_np(hidden_states)
+    if residual is not None:
+        fused_np = fused_np + _to_f32_np(residual) * np.float32(residual_scale)
+    if shared_output is not None:
+        fused_np = fused_np + _to_f32_np(shared_output) * np.float32(shared_scale)
+    if out_hidden is not None:
+        if out_hidden.dtype == np.uint16:
+            out_hidden[:] = _np_f32_to_bf16_u16(fused_np)
+        else:
+            out_hidden[:] = fused_np.astype(out_hidden.dtype)
+    return xmesh_a_pack_dispatch(
+        _np_f32_to_bf16_u16(fused_np) if wire_dtype == XMESH_WIRE_BF16 else fused_np,
+        topk_ids,
+        topk_weights,
+        expert_to_f_rank,
+        send_ring_buf,
+        mb_id=mb_id,
+        wire_dtype=wire_dtype,
+        out_peer_tokens=out_peer_tokens,
+        out_peer_nbytes=out_peer_nbytes,
+        out_tok_to_peer_pos=out_tok_to_peer_pos,
+        prefer_triton=False,
+    )
+
+
 def xmesh_f_unpack_permute(
     recv_ring_buf: Any,
     peer_tokens: Any,
@@ -1232,6 +1510,7 @@ def xmesh_f_unpack_permute(
     scratch_expert_counts: Optional[Any] = None,
     scratch_expert_offsets: Optional[Any] = None,
     scratch_expert_cursors: Optional[Any] = None,
+    out_overflow_count: Optional[Any] = None,
     prefer_triton: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -1333,6 +1612,12 @@ def xmesh_f_unpack_permute(
             psum_e = torch.cumsum(scratch_expert_counts, dim=0).to(torch.int32)
             out_recv_count_psum.copy_(psum_e)
             scratch_expert_offsets.copy_(psum_e - scratch_expert_counts)
+            has_overflow = 1 if out_overflow_count is not None else 0
+            if out_overflow_count is not None:
+                out_overflow_count.zero_()
+                overflow_ptr_arg = out_overflow_count
+            else:
+                overflow_ptr_arg = out_num_unique
             _f_unpack_stage2_permute_triton_kernel[(U_max,)](
                 scratch_unique_x,
                 scratch_unique_e,
@@ -1345,11 +1630,13 @@ def xmesh_f_unpack_permute(
                 out_row_expert_slot,
                 out_row_token_map,
                 out_token_row_map,
+                overflow_ptr_arg,
                 H,
                 M_max,
                 K=K,
                 NUM_BLK=num_blk,
                 HAS_TOKEN_ROW_MAP=1,
+                HAS_OVERFLOW_COUNT=has_overflow,
             )
             return {
                 "x_padded": out_x_padded,
@@ -1360,6 +1647,7 @@ def xmesh_f_unpack_permute(
                 "recv_count_psum": out_recv_count_psum,
                 "peer_offsets": out_peer_offsets,
                 "num_unique": out_num_unique,
+                "overflow_count": out_overflow_count,
             }
 
         # Pure PyTorch static fallback (ZERO nonzero, ZERO argsort, ZERO torch.where loop)
@@ -1419,6 +1707,11 @@ def xmesh_f_unpack_permute(
         valid_pair = flat_slots >= 0
         safe_slot = flat_slots.clamp(0, max(0, E_local - 1)).to(torch.int64)
         dst_row = (within_e * one_hot).sum(dim=1) + expert_base[safe_slot]
+        overflow_mask = valid_pair & (dst_row >= M_max)
+        if out_overflow_count is not None:
+            out_overflow_count.zero_()
+            ov_cnt = overflow_mask.to(out_overflow_count.dtype).sum().view(1)
+            out_overflow_count.reshape(-1)[:1].copy_(ov_cnt)
         safe_dst = torch.where(
             valid_pair & (dst_row < M_max),
             dst_row,
@@ -1452,12 +1745,16 @@ def xmesh_f_unpack_permute(
             "recv_count_psum": out_recv_count_psum,
             "peer_offsets": out_peer_offsets,
             "num_unique": out_num_unique,
+            "overflow_count": out_overflow_count,
         }
 
     # NumPy CPU reference implementation
     pt_np = np.asarray(peer_tokens, dtype=np.int32)
     g2l_np = np.asarray(global_to_local_slot, dtype=np.int32)
     act_bytes = get_wire_act_bytes_per_token(wire_dtype, H)
+
+    if out_overflow_count is not None:
+        out_overflow_count.fill(0)
 
     if out_x_padded is None:
         out_x_padded = np.zeros((M_max, H), dtype=np.uint16)
@@ -1540,6 +1837,8 @@ def xmesh_f_unpack_permute(
                     out_row_token_map[row] = u
                     if u < U_max:
                         out_token_row_map[u, k] = row
+                elif out_overflow_count is not None:
+                    out_overflow_count.reshape(-1)[0] += 1
 
     return {
         "x_padded": out_x_padded,
@@ -1550,6 +1849,7 @@ def xmesh_f_unpack_permute(
         "recv_count_psum": out_recv_count_psum,
         "peer_offsets": out_peer_offsets,
         "num_unique": out_num_unique,
+        "overflow_count": out_overflow_count,
     }
 
 
@@ -2151,6 +2451,7 @@ def xmesh_a_combine_scatter_add(
     tok_to_peer_pos: Any,
     out_residual: Any,
     *,
+    residual: Optional[Any] = None,
     mb_id: int = 0,
     op_type: int = XMESH_OP_COMBINE,
     wire_dtype: int = XMESH_WIRE_BF16,
@@ -2160,6 +2461,10 @@ def xmesh_a_combine_scatter_add(
     """
     A-side static unpack + scatter_add reduction from recv_ring_buf[COMBINE, mb, f]
     directly into residual stream out_residual[B_max, H].
+    When `residual` is provided, initializes accumulator from `residual` and stores
+    `residual + combined` directly into `out_residual` in a single kernel.
+    When `residual is None` and `zero_init=True`, directly overwrites `out_residual`
+    without reading it or launching a prior `.zero_()` kernel.
     """
     recv_mb = _resolve_recv_view(recv_ring_buf, op_type, mb_id)
     F = int(recv_mb.shape[0])
@@ -2174,6 +2479,7 @@ def xmesh_a_combine_scatter_add(
         dev = out_residual.device
         pt_i32 = _as_contiguous_dtype(peer_tokens, torch.int32)
         t2p_i32 = _as_contiguous_dtype(tok_to_peer_pos, torch.int32)
+        has_res = 1 if residual is not None else 0
 
         if (
             prefer_triton
@@ -2181,20 +2487,25 @@ def xmesh_a_combine_scatter_add(
             and dev.type == "cuda"
             and recv_mb.is_contiguous()
             and out_residual.is_contiguous()
+            and (residual is None or residual.is_contiguous())
             and H % XMESH_FP8_BLOCK_SIZE == 0
         ):
             grid_h = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            res_arg = residual if residual is not None else out_residual
             _a_combine_scatter_add_triton_kernel[(B_max, grid_h)](
                 recv_mb,
                 pt_i32,
                 t2p_i32,
                 out_residual,
+                res_arg,
                 out_residual.stride(0),
+                res_arg.stride(0) if has_res else 0,
                 slot_bytes,
                 tok_wire_stride,
                 H,
                 WIRE_DTYPE=wire_dtype,
                 ZERO_INIT=zero_init,
+                HAS_RESIDUAL=has_res,
                 NUM_F=F,
                 BLOCK_H=XMESH_FP8_BLOCK_SIZE,
             )
@@ -2217,7 +2528,9 @@ def xmesh_a_combine_scatter_add(
         gathered = decoded_fp[f_idx, safe_pos]  # [B_max, F, H]
         gathered = torch.where(valid_bf.unsqueeze(-1), gathered, torch.zeros_like(gathered))
         summed = gathered.sum(dim=1)  # [B_max, H] fp32
-        if zero_init:
+        if residual is not None:
+            out_residual.copy_((residual.to(torch.float32) + summed).to(out_residual.dtype))
+        elif zero_init:
             out_residual.copy_(summed.to(out_residual.dtype))
         else:
             out_residual.copy_((out_residual.to(torch.float32) + summed).to(out_residual.dtype))
@@ -2228,10 +2541,15 @@ def xmesh_a_combine_scatter_add(
         return out_residual
     pt_np = np.asarray(peer_tokens, dtype=np.int32)
     t2p_np = np.asarray(tok_to_peer_pos, dtype=np.int32)
-    if out_residual.dtype == np.uint16:
-        acc = np.zeros((B_max, H), dtype=np.float32) if zero_init else _np_bf16_u16_to_f32(out_residual)
+    if residual is not None:
+        res_np = np.asarray(residual)
+        acc = _np_bf16_u16_to_f32(res_np) if res_np.dtype == np.uint16 else res_np.astype(np.float32, copy=True)
+    elif zero_init:
+        acc = np.zeros((B_max, H), dtype=np.float32)
+    elif out_residual.dtype == np.uint16:
+        acc = _np_bf16_u16_to_f32(out_residual)
     else:
-        acc = np.zeros((B_max, H), dtype=np.float32) if zero_init else out_residual.astype(np.float32, copy=True)
+        acc = out_residual.astype(np.float32, copy=True)
 
     for f in range(F):
         cnt = int(pt_np[f])
@@ -2412,10 +2730,41 @@ def xmesh_prewarm_triton_kernels(
         _, _, dummy_t2p = xmesh_a_pack_dispatch(
             dummy_x, dummy_ids, dummy_w, dummy_e2f, dummy_send, mb_id=0, wire_dtype=wire_dtype
         )
+        xmesh_a_fused_epilogue_pack_dispatch(
+            dummy_x,
+            dummy_ids,
+            dummy_w,
+            dummy_e2f,
+            dummy_send,
+            mb_id=0,
+            wire_dtype=wire_dtype,
+        )
+        xmesh_a_fused_epilogue_pack_dispatch(
+            dummy_x,
+            dummy_ids,
+            dummy_w,
+            dummy_e2f,
+            dummy_send,
+            residual=dummy_x,
+            shared_output=dummy_x,
+            out_hidden=torch.zeros_like(dummy_x),
+            mb_id=0,
+            wire_dtype=wire_dtype,
+        )
         for z_init in (True, False):
             xmesh_a_combine_scatter_add(
                 dummy_recv, dummy_pt, dummy_t2p, dummy_x, mb_id=0, wire_dtype=wire_dtype, zero_init=z_init
             )
+        xmesh_a_combine_scatter_add(
+            dummy_recv,
+            dummy_pt,
+            dummy_t2p,
+            dummy_x,
+            residual=torch.zeros_like(dummy_x),
+            mb_id=0,
+            wire_dtype=wire_dtype,
+            zero_init=True,
+        )
         for z_pt in (True, False):
             db_kernel[(1,)](
                 dummy_db_addr,
@@ -2449,6 +2798,7 @@ def xmesh_prewarm_triton_kernels(
         dummy_rt = torch.zeros((1,), dtype=torch.int32, device=dev)
         dummy_re = torch.full((1,), -1, dtype=torch.int32, device=dev)
         dummy_trm = torch.full((1, max(1, int(top_k))), -1, dtype=torch.int32, device=dev)
+        dummy_ov = torch.zeros((1,), dtype=torch.int32, device=dev)
         xmesh_f_unpack_permute(
             dummy_recv,
             dummy_pt,
@@ -2461,6 +2811,20 @@ def xmesh_prewarm_triton_kernels(
             wire_dtype=wire_dtype,
             max_unique_tokens=1,
             out_token_row_map=dummy_trm,
+        )
+        xmesh_f_unpack_permute(
+            dummy_recv,
+            dummy_pt,
+            dummy_g2l,
+            mb_id=0,
+            hidden_size=hidden_size,
+            top_k=top_k,
+            num_local_experts=max(1, num_local_experts),
+            max_expanded_rows=1,
+            wire_dtype=wire_dtype,
+            max_unique_tokens=1,
+            out_token_row_map=dummy_trm,
+            out_overflow_count=dummy_ov,
         )
         xmesh_f_unpack_direct(
             dummy_recv,
@@ -2792,6 +3156,7 @@ __all__ = [
     "get_wire_token_stride",
     "quantize_fp8_e4m3fn_blk128",
     "xmesh_a_combine_scatter_add",
+    "xmesh_a_fused_epilogue_pack_dispatch",
     "xmesh_a_pack_dispatch",
     "xmesh_f_pack_combine",
     "xmesh_f_pack_combine_direct",

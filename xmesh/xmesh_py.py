@@ -293,9 +293,27 @@ class XMeshWatchdogError(RuntimeError):
 
 
 def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
-    if lib_path is None:
-        here = os.path.dirname(os.path.abspath(__file__))
-        lib_path = os.path.join(here, "libxmesh_ibverbs.so")
+    if not lib_path:
+        env_lib = os.environ.get("XMESH_LIB_PATH", "").strip()
+        if env_lib and os.path.isfile(env_lib):
+            lib_path = env_lib
+        else:
+            for env_dir_key in ("XMESH_DIR", "XMESH_V2_DIR"):
+                env_dir = os.environ.get(env_dir_key, "").strip()
+                if env_dir:
+                    cand = os.path.join(env_dir, "libxmesh_ibverbs.so")
+                    if os.path.isfile(cand):
+                        lib_path = cand
+                        break
+        if not lib_path:
+            here = os.path.dirname(os.path.abspath(__file__))
+            cand_here = os.path.join(here, "libxmesh_ibverbs.so")
+            if os.path.isfile(cand_here):
+                lib_path = cand_here
+            elif os.path.isfile("/tmp/vllm_e2e_xmesh/libxmesh_ibverbs.so"):
+                lib_path = "/tmp/vllm_e2e_xmesh/libxmesh_ibverbs.so"
+            else:
+                lib_path = cand_here
     lib = ctypes.CDLL(lib_path)
 
     lib.xmesh_list_devices.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
@@ -562,6 +580,14 @@ def _load_lib(lib_path: Optional[str] = None) -> ctypes.CDLL:
         lib.xmesh_get_active_attn_group_mask.argtypes = [ctypes.c_void_p]
         lib.xmesh_get_active_attn_group_mask.restype = ctypes.c_uint64
 
+    if hasattr(lib, "xmesh_set_mb_attn_group_mask"):
+        lib.xmesh_set_mb_attn_group_mask.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_uint64]
+        lib.xmesh_set_mb_attn_group_mask.restype = ctypes.c_int
+
+    if hasattr(lib, "xmesh_get_mb_attn_group_mask"):
+        lib.xmesh_get_mb_attn_group_mask.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+        lib.xmesh_get_mb_attn_group_mask.restype = ctypes.c_uint64
+
     if hasattr(lib, "xmesh_set_dispatch_hold"):
         lib.xmesh_set_dispatch_hold.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         lib.xmesh_set_dispatch_hold.restype = ctypes.c_int
@@ -695,7 +721,7 @@ class MockMeshBus:
                 self._cond.wait(timeout=rem if rem is not None else 0.1)
 
 
-RAIL_AFFINITY_MODES = ("auto", "pcie_1to1", "numa_local", "all")
+RAIL_AFFINITY_MODES = ("auto", "pcie_1to1", "pcie_numa_2rail", "numa_local", "all")
 
 
 def resolve_physical_gpu_id(
@@ -788,6 +814,7 @@ def resolve_pcie_affinity_devices(
       - explicit cfg.devices (!= 'auto'): keep as-is
       - 'all': all active ib7s400p* (8 rails, for 1A<->1F single-GPU striping)
       - 'pcie_1to1': bind single PCIe-switch / NUMA-affined NIC per GPU (eliminates cross-NUMA P2P DMA)
+      - 'pcie_numa_2rail': bind 2 NICs per GPU: rail 0 = local PIX NIC + rail 1 = same-NUMA sibling NIC
       - 'numa_local': bind all NICs sharing the GPU's NUMA node
       - 'auto': 'pcie_1to1' when num_a > 1 or num_f > 1, else 'all'
     Returns (resolved_devices, effective_affinity_mode, phys_gpu_id).
@@ -858,6 +885,50 @@ def resolve_pcie_affinity_devices(
     if eff == "numa_local":
         return best_group, "numa_local", phys_gpu
 
+    if eff == "pcie_numa_2rail":
+        preferred_name = f"ib7s400p{phys_gpu}"
+        if has_any_sysfs_numa:
+            if preferred_name in best_group:
+                rail0 = preferred_name
+            else:
+                local_slot = phys_gpu if len(best_group) == len(cands) else (phys_gpu % len(best_group))
+                rail0 = best_group[local_slot % len(best_group)]
+
+            same_numa_siblings = [(pd, d) for ns, pd, d in scored if ns == 1 and d != rail0]
+            if not same_numa_siblings:
+                return [rail0], "pcie_numa_2rail", phys_gpu
+
+            max_sib_pd = max(pd for pd, _ in same_numa_siblings)
+            tied_sibs = sorted(d for pd, d in same_numa_siblings if pd == max_sib_pd)
+            sibling_pref = f"ib7s400p{phys_gpu ^ 1}"
+            if sibling_pref in tied_sibs:
+                rail1 = sibling_pref
+            else:
+                all_numa = sorted(d for ns, _, d in scored if ns == 1)
+                if len(tied_sibs) == len(same_numa_siblings) and rail0 in all_numa and len(all_numa) >= 2:
+                    i0 = all_numa.index(rail0)
+                    i1 = (i0 ^ 1) if (i0 ^ 1) < len(all_numa) else ((i0 + 1) % len(all_numa))
+                    rail1 = all_numa[i1]
+                else:
+                    rail1 = tied_sibs[phys_gpu % len(tied_sibs)]
+            return [rail0, rail1], "pcie_numa_2rail", phys_gpu
+
+        # No sysfs NUMA available: heuristic dual-socket split
+        if len(cands) >= 4:
+            half = len(cands) // 2
+            numa_pool = cands[:half] if phys_gpu < 4 else cands[half:]
+        else:
+            numa_pool = list(cands)
+        if preferred_name in numa_pool:
+            rail0 = preferred_name
+        else:
+            rail0 = numa_pool[phys_gpu % len(numa_pool)]
+        if len(numa_pool) >= 2:
+            i0 = numa_pool.index(rail0)
+            i1 = (i0 ^ 1) if (i0 ^ 1) < len(numa_pool) else ((i0 + 1) % len(numa_pool))
+            return [rail0, numa_pool[i1]], "pcie_numa_2rail", phys_gpu
+        return [rail0], "pcie_numa_2rail", phys_gpu
+
     # eff == "pcie_1to1": pick deterministic 1:1 NIC within the best PCIe/NUMA-local group
     preferred_name = f"ib7s400p{phys_gpu}"
     if preferred_name in best_group:
@@ -881,7 +952,7 @@ class XMeshConfig:
     max_microbatches: int = 3          # 1 / 2 / 3 Ping-Pong stages
     slot_bytes: int = 0                # 0 = auto from max_tokens_per_peer
     devices: Union[str, Sequence[str]] = "auto"
-    rail_affinity: str = "pcie_1to1"   # "pcie_1to1" | "numa_local" | "all" | "auto"
+    rail_affinity: str = "pcie_1to1"   # "pcie_1to1" | "pcie_numa_2rail" | "numa_local" | "all" | "auto"
     local_gpu_id: int = -1             # explicit physical GPU id (0..7), -1 = auto
     num_rails: int = 0                 # 0 = auto from resolved devices
     rail_mode: str = "auto"            # "hash" | "stripe" | "auto"
@@ -1066,6 +1137,8 @@ class XMeshCommunicator:
         self._attn_group_size: int = int(getattr(cfg, "attn_group_size", 0))
         self._active_attn_group: int = -1
         self._active_attn_group_mask: int = 0
+        self._active_attn_group_mask_per_mb: List[int] = [0] * XMESH_MAX_MB
+        self._use_per_mb_group_mask: bool = False
 
         if self.backend == "mock":
             if self._mock_bus is None:
@@ -1084,6 +1157,8 @@ class XMeshCommunicator:
         if self._num_attn_groups <= 1:
             self._active_attn_group = -1
             self._active_attn_group_mask = 0
+            self._use_per_mb_group_mask = False
+            self._active_attn_group_mask_per_mb = [0] * XMESH_MAX_MB
         if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
             if hasattr(self._lib, "xmesh_set_attn_group_topology"):
                 rc = self._lib.xmesh_set_attn_group_topology(
@@ -1099,6 +1174,7 @@ class XMeshCommunicator:
         mask = 0 if gid < 0 else (1 << gid)
         self._active_attn_group = gid
         self._active_attn_group_mask = mask
+        self._use_per_mb_group_mask = False
         if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
             if hasattr(self._lib, "xmesh_set_active_attn_group"):
                 rc = self._lib.xmesh_set_active_attn_group(self._ctx, gid)
@@ -1114,6 +1190,7 @@ class XMeshCommunicator:
                     f"group_mask=0x{mask:x} has bits outside num_attn_groups={self._num_attn_groups}"
                 )
         self._active_attn_group_mask = mask
+        self._use_per_mb_group_mask = False
         if mask == 0:
             self._active_attn_group = -1
         elif (mask & (mask - 1)) == 0:
@@ -1136,6 +1213,36 @@ class XMeshCommunicator:
                 return int(self._lib.xmesh_get_active_attn_group_mask(self._ctx))
         return int(self._active_attn_group_mask)
 
+    def set_mb_attn_group_mask(self, mb_id: int, group_mask: int) -> None:
+        mb = int(mb_id)
+        if not (0 <= mb < min(self.cfg.max_microbatches, XMESH_MAX_MB)):
+            raise ValueError(f"invalid mb_id={mb} for max_microbatches={self.cfg.max_microbatches}")
+        mask = int(group_mask) & 0xFFFFFFFFFFFFFFFF
+        if self._num_attn_groups > 1 and self._num_attn_groups < 64 and mask != 0:
+            allowed = (1 << self._num_attn_groups) - 1
+            if (mask & ~allowed) != 0:
+                raise ValueError(
+                    f"group_mask=0x{mask:x} has bits outside num_attn_groups={self._num_attn_groups}"
+                )
+        self._active_attn_group_mask_per_mb[mb] = mask
+        self._use_per_mb_group_mask = True
+        if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
+            if hasattr(self._lib, "xmesh_set_mb_attn_group_mask"):
+                rc = self._lib.xmesh_set_mb_attn_group_mask(self._ctx, mb, ctypes.c_uint64(mask))
+                if rc != 0:
+                    raise RuntimeError(f"xmesh_set_mb_attn_group_mask failed rc={rc}")
+
+    def get_mb_attn_group_mask(self, mb_id: int) -> int:
+        mb = int(mb_id)
+        if not (0 <= mb < XMESH_MAX_MB):
+            return 0
+        if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
+            if hasattr(self._lib, "xmesh_get_mb_attn_group_mask"):
+                return int(self._lib.xmesh_get_mb_attn_group_mask(self._ctx, mb))
+        if self._use_per_mb_group_mask:
+            return int(self._active_attn_group_mask_per_mb[mb])
+        return int(self._active_attn_group_mask)
+
     def set_dispatch_hold(self, hold: bool) -> None:
         if self.backend == "ibverbs" and self._lib is not None and self._ctx.value:
             if hasattr(self._lib, "xmesh_set_dispatch_hold"):
@@ -1143,13 +1250,16 @@ class XMeshCommunicator:
                 if rc != 0:
                     raise RuntimeError(f"xmesh_set_dispatch_hold failed rc={rc}")
 
-    def _active_peers_for_op(self, op_type: int) -> List[int]:
+    def _active_peers_for_op(self, op_type: int, mb_id: int = 0) -> List[int]:
         if (
             self.cfg.role == "F"
             and self._num_attn_groups > 1
             and self._attn_group_size > 0
         ):
-            mask = self._active_attn_group_mask
+            if self._use_per_mb_group_mask and 0 <= mb_id < XMESH_MAX_MB:
+                mask = self._active_attn_group_mask_per_mb[mb_id]
+            else:
+                mask = self._active_attn_group_mask
             if mask != 0:
                 return [
                     p
@@ -1611,7 +1721,7 @@ class XMeshCommunicator:
 
         if self.backend == "mock":
             assert self._mock_bus is not None
-            active_peers = self._active_peers_for_op(op_type)
+            active_peers = self._active_peers_for_op(op_type, mb_id=mb_id)
             for p in active_peers:
                 act_p = peer_activations[p]
                 meta_p = peer_metadata[p] if peer_metadata is not None else None
@@ -1703,7 +1813,7 @@ class XMeshCommunicator:
 
         if self.backend == "mock":
             assert self._mock_bus is not None
-            active_peers = self._active_peers_for_op(op_type)
+            active_peers = self._active_peers_for_op(op_type, mb_id=mb_id)
             entries, matched_layer = self._mock_bus.wait_all(
                 dst_role=self.cfg.role,
                 dst_rank=self.cfg.role_rank,
@@ -2256,6 +2366,8 @@ class GraphProxyHandle:
         self._py_reset_req = False
         self._py_arm_mask = 0
         self._py_active_attn_group_mask = 0
+        self._py_active_attn_group_mask_per_mb = [0] * XMESH_MAX_MB
+        self._py_use_per_mb_group_mask = False
         self._py_stats = {
             "proxy_doorbell_ops": 0,
             "proxy_inline_posts": 0,
@@ -2426,11 +2538,37 @@ class GraphProxyHandle:
         else:
             with self._py_lock:
                 self._py_active_attn_group_mask = mask
+                self._py_use_per_mb_group_mask = False
 
     def get_active_attn_group_mask(self) -> int:
         if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_get_active_attn_group_mask"):
             return int(self._lib.xmesh_get_active_attn_group_mask(self._ctx))
         with self._py_lock:
+            return int(self._py_active_attn_group_mask)
+
+    def set_mb_attn_group_mask(self, mb_id: int, group_mask: int) -> None:
+        mb = int(mb_id)
+        if not (0 <= mb < min(self.max_microbatches, XMESH_MAX_MB)):
+            raise ValueError(f"invalid mb_id={mb} for max_microbatches={self.max_microbatches}")
+        mask = int(group_mask) & 0xFFFFFFFFFFFFFFFF
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_set_mb_attn_group_mask"):
+            rc = self._lib.xmesh_set_mb_attn_group_mask(self._ctx, mb, ctypes.c_uint64(mask))
+            if rc != 0:
+                raise RuntimeError(f"xmesh_set_mb_attn_group_mask failed rc={rc}")
+        else:
+            with self._py_lock:
+                self._py_active_attn_group_mask_per_mb[mb] = mask
+                self._py_use_per_mb_group_mask = True
+
+    def get_mb_attn_group_mask(self, mb_id: int) -> int:
+        mb = int(mb_id)
+        if not (0 <= mb < XMESH_MAX_MB):
+            return 0
+        if self._lib is not None and self._ctx.value and hasattr(self._lib, "xmesh_get_mb_attn_group_mask"):
+            return int(self._lib.xmesh_get_mb_attn_group_mask(self._ctx, mb))
+        with self._py_lock:
+            if self._py_use_per_mb_group_mask:
+                return int(self._py_active_attn_group_mask_per_mb[mb])
             return int(self._py_active_attn_group_mask)
 
     def set_dispatch_hold(self, hold: bool) -> None:

@@ -1295,7 +1295,8 @@ class XMeshAFDConnector(AFDRoutedExpertsConnector):
 
     def close(self) -> None:
         try:
-            self.control_plane.close()
+            if self.control_plane is not None:
+                self.control_plane.close()
         finally:
             if self._comm is not None:
                 self._comm.close()

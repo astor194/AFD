@@ -191,6 +191,8 @@ struct xmesh_ctx {
     std::atomic<uint64_t>   proxy_loop_tick{0};
     std::atomic<int32_t>    active_attn_group{-1};
     std::atomic<uint64_t>   active_attn_group_mask{0ULL};
+    std::atomic<uint64_t>   active_attn_group_mask_per_mb[XMESH_MAX_MB]{};
+    std::atomic<bool>       use_per_mb_group_mask{false};
     std::atomic<bool>       dispatch_hold{false};
     int32_t                 num_attn_groups = 1;
     int32_t                 attn_group_size = 0;
@@ -520,6 +522,14 @@ static int check_async_ib_events(xmesh_ctx* ctx) {
 #endif // __linux__
 
 namespace {
+
+static inline uint64_t resolve_mb_group_mask(const xmesh_ctx* ctx, int32_t mb_id) {
+    if (ctx->use_per_mb_group_mask.load(std::memory_order_acquire) &&
+        mb_id >= 0 && mb_id < XMESH_MAX_MB) {
+        return ctx->active_attn_group_mask_per_mb[mb_id].load(std::memory_order_acquire);
+    }
+    return ctx->active_attn_group_mask.load(std::memory_order_acquire);
+}
 
 static inline bool is_peer_active_in_mask(
     int32_t peer_idx,
@@ -877,7 +887,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 const bool filter_combine =
                     (op_type == XMESH_OP_COMBINE && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
                 const uint64_t comb_mask = filter_combine
-                    ? ctx->active_attn_group_mask.load(std::memory_order_acquire)
+                    ? resolve_mb_group_mask(ctx, mb_id)
                     : 0ULL;
                 uint64_t total_bytes = 0;
                 int32_t sent_peers = 0;
@@ -935,7 +945,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 const bool filter_combine =
                     (op_type == XMESH_OP_COMBINE && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
                 const uint64_t comb_mask = filter_combine
-                    ? ctx->active_attn_group_mask.load(std::memory_order_acquire)
+                    ? resolve_mb_group_mask(ctx, mb_id)
                     : 0ULL;
                 for (int32_t p = 0; p < num_peers; ++p) {
                     if (filter_combine && comb_mask != 0ULL &&
@@ -1060,18 +1070,21 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
             // Check arrival readiness per (op_type, mb_id)
             uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
-            const uint64_t active_mask = ctx->active_attn_group_mask.load(std::memory_order_acquire);
             for (int32_t op = 0; op < 2; ++op) {
-                uint64_t op_mask = 0ULL;
-                int32_t op_gsize = 0;
-                if (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
-                    if (active_mask == 0ULL || ctx->dispatch_hold.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    op_mask = active_mask;
-                    op_gsize = ctx->attn_group_size;
+                const bool filter_disp =
+                    (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
+                if (filter_disp && ctx->dispatch_hold.load(std::memory_order_acquire)) {
+                    continue;
                 }
+                const int32_t op_gsize = filter_disp ? ctx->attn_group_size : 0;
                 for (int32_t mb = 0; mb < max_mb; ++mb) {
+                    uint64_t op_mask = 0ULL;
+                    if (filter_disp) {
+                        op_mask = resolve_mb_group_mask(ctx, mb);
+                        if (op_mask == 0ULL) {
+                            continue;
+                        }
+                    }
                     int32_t matched_layer = -1;
                     bool partial = false;
                     uint64_t partial_ns = UINT64_MAX;
@@ -1110,19 +1123,22 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 #endif
         if (ctx->is_mock && !ctx->proxy_mock_loopback.load(std::memory_order_acquire)) {
             uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
-            const uint64_t active_mask = ctx->active_attn_group_mask.load(std::memory_order_acquire);
             std::lock_guard<std::mutex> lk(ctx->mock_arrival_mu);
             for (int32_t op = 0; op < 2; ++op) {
-                uint64_t op_mask = 0ULL;
-                int32_t op_gsize = 0;
-                if (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0) {
-                    if (active_mask == 0ULL || ctx->dispatch_hold.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    op_mask = active_mask;
-                    op_gsize = ctx->attn_group_size;
+                const bool filter_disp =
+                    (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
+                if (filter_disp && ctx->dispatch_hold.load(std::memory_order_acquire)) {
+                    continue;
                 }
+                const int32_t op_gsize = filter_disp ? ctx->attn_group_size : 0;
                 for (int32_t mb = 0; mb < max_mb; ++mb) {
+                    uint64_t op_mask = 0ULL;
+                    if (filter_disp) {
+                        op_mask = resolve_mb_group_mask(ctx, mb);
+                        if (op_mask == 0ULL) {
+                            continue;
+                        }
+                    }
                     int32_t matched_layer = -1;
                     bool partial = false;
                     uint64_t partial_ns = UINT64_MAX;
@@ -1857,7 +1873,7 @@ int xmesh_post_send_all(
     const bool filter_combine =
         (op_type == XMESH_OP_COMBINE && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
     const uint64_t comb_mask = filter_combine
-        ? ctx->active_attn_group_mask.load(std::memory_order_acquire)
+        ? resolve_mb_group_mask(ctx, mb_id)
         : 0ULL;
 
     if (ctx->is_mock) {
@@ -1909,11 +1925,11 @@ int xmesh_wait_op(
     uint64_t active_mask = 0ULL;
     int32_t active_gsize = 0;
     if (filter_dispatch) {
-        active_mask = ctx->active_attn_group_mask.load(std::memory_order_acquire);
+        active_mask = resolve_mb_group_mask(ctx, mb_id);
         if (active_mask == 0ULL) {
             return set_error(ctx, XMESH_ERR_INVAL,
-                             "active_attn_group_mask=0 unset for num_attn_groups=%d",
-                             ctx->num_attn_groups);
+                             "active_attn_group_mask=0 unset for num_attn_groups=%d (mb=%d)",
+                             ctx->num_attn_groups, mb_id);
         }
         active_gsize = ctx->attn_group_size;
     }
@@ -2423,6 +2439,10 @@ int xmesh_set_attn_group_topology(
     if (num_groups <= 1) {
         ctx->active_attn_group.store(-1, std::memory_order_release);
         ctx->active_attn_group_mask.store(0ULL, std::memory_order_release);
+        ctx->use_per_mb_group_mask.store(false, std::memory_order_release);
+        for (int32_t mb = 0; mb < XMESH_MAX_MB; ++mb) {
+            ctx->active_attn_group_mask_per_mb[mb].store(0ULL, std::memory_order_release);
+        }
     }
     return XMESH_OK;
 }
@@ -2438,7 +2458,8 @@ int xmesh_set_active_attn_group_mask(
         }
     }
     uint64_t prev = ctx->active_attn_group_mask.load(std::memory_order_acquire);
-    if (prev != group_mask && ctx->proxy_running.load(std::memory_order_acquire)) {
+    bool was_per_mb = ctx->use_per_mb_group_mask.load(std::memory_order_acquire);
+    if ((prev != group_mask || was_per_mb) && ctx->proxy_running.load(std::memory_order_acquire)) {
         uint64_t t0 = ctx->proxy_loop_tick.load(std::memory_order_acquire);
         uint64_t deadline_ns = monotonic_ns() + 100000000ULL;
         while ((ctx->proxy_loop_tick.load(std::memory_order_acquire) - t0) < 2ULL) {
@@ -2451,6 +2472,7 @@ int xmesh_set_active_attn_group_mask(
         }
     }
     ctx->active_attn_group_mask.store(group_mask, std::memory_order_release);
+    ctx->use_per_mb_group_mask.store(false, std::memory_order_release);
     if (group_mask == 0ULL) {
         ctx->active_attn_group.store(-1, std::memory_order_release);
     } else if ((group_mask & (group_mask - 1ULL)) == 0ULL) {
@@ -2464,6 +2486,47 @@ int xmesh_set_active_attn_group_mask(
 uint64_t xmesh_get_active_attn_group_mask(const xmesh_ctx_t* ctx) {
     if (!ctx) return 0ULL;
     return ctx->active_attn_group_mask.load(std::memory_order_acquire);
+}
+
+int xmesh_set_mb_attn_group_mask(
+    xmesh_ctx_t* ctx,
+    int32_t mb_id,
+    uint64_t group_mask) {
+    if (!ctx || mb_id < 0 || mb_id >= ctx->cfg.max_microbatches || mb_id >= XMESH_MAX_MB) {
+        return XMESH_ERR_INVAL;
+    }
+    if (ctx->num_attn_groups > 1 && ctx->num_attn_groups < 64 && group_mask != 0ULL) {
+        uint64_t allowed = (1ULL << (uint32_t)ctx->num_attn_groups) - 1ULL;
+        if ((group_mask & ~allowed) != 0ULL) {
+            return XMESH_ERR_INVAL;
+        }
+    }
+    uint64_t prev = ctx->active_attn_group_mask_per_mb[mb_id].load(std::memory_order_acquire);
+    bool was_per_mb = ctx->use_per_mb_group_mask.load(std::memory_order_acquire);
+    if ((prev != group_mask || !was_per_mb) && ctx->proxy_running.load(std::memory_order_acquire)) {
+        uint64_t t0 = ctx->proxy_loop_tick.load(std::memory_order_acquire);
+        uint64_t deadline_ns = monotonic_ns() + 100000000ULL;
+        while ((ctx->proxy_loop_tick.load(std::memory_order_acquire) - t0) < 2ULL) {
+            if (!ctx->proxy_running.load(std::memory_order_acquire) ||
+                ctx->proxy_latched_error.load(std::memory_order_acquire) != 0 ||
+                monotonic_ns() >= deadline_ns) {
+                break;
+            }
+            XMESH_CPU_PAUSE();
+        }
+    }
+    ctx->active_attn_group_mask_per_mb[mb_id].store(group_mask, std::memory_order_release);
+    if (!was_per_mb) {
+        ctx->use_per_mb_group_mask.store(true, std::memory_order_release);
+    }
+    return XMESH_OK;
+}
+
+uint64_t xmesh_get_mb_attn_group_mask(const xmesh_ctx_t* ctx, int32_t mb_id) {
+    if (!ctx || mb_id < 0 || mb_id >= XMESH_MAX_MB) {
+        return 0ULL;
+    }
+    return resolve_mb_group_mask(ctx, mb_id);
 }
 
 int xmesh_set_dispatch_hold(xmesh_ctx_t* ctx, int32_t hold) {

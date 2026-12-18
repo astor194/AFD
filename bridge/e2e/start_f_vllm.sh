@@ -15,12 +15,13 @@ pkill -9 -f 'vllm serve|VLLM::|api_server|vllm\.entrypoints' || true
 sleep 2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-E2E_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+E2E_ROOT="${REPO_ROOT}"
 LOCAL_XMESH="/tmp/vllm_e2e_xmesh"
 mkdir -p "${LOCAL_XMESH}" /tmp/vllm_e2e_logs
 
 # Copy & build libxmesh_ibverbs.so locally on this container
-cp -f "${E2E_ROOT}/xmesh_v2/"*.py "${E2E_ROOT}/xmesh_v2/"*.h "${E2E_ROOT}/xmesh_v2/"*.cpp "${E2E_ROOT}/xmesh_v2/Makefile" "${E2E_ROOT}/xmesh_v2/build.sh" "${LOCAL_XMESH}/"
+cp -f "${REPO_ROOT}/xmesh/"*.py "${REPO_ROOT}/xmesh/"*.h "${REPO_ROOT}/xmesh/"*.cpp "${REPO_ROOT}/xmesh/Makefile" "${REPO_ROOT}/xmesh/build.sh" "${LOCAL_XMESH}/"
 if [ ! -f "${LOCAL_XMESH}/libxmesh_ibverbs.so" ] || [ "${REBUILD_XMESH:-1}" = "1" ]; then
   make -C "${LOCAL_XMESH}" libxmesh_ibverbs.so
 fi
@@ -50,14 +51,16 @@ export VLLM_SERVER_DEV_MODE=1
 export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-3600}"
 export XMESH_AFD_V2=1
 export XMESH_RAIL_AFFINITY="${XMESH_RAIL_AFFINITY:-pcie_1to1}"
-if [ "${XMESH_RAIL_AFFINITY}" != "pcie_1to1" ]; then
-  echo "ERROR: XMESH_RAIL_AFFINITY must be pcie_1to1 (got ${XMESH_RAIL_AFFINITY})" >&2
+if [ "${XMESH_RAIL_AFFINITY}" != "pcie_1to1" ] && [ "${XMESH_RAIL_AFFINITY}" != "pcie_numa_2rail" ]; then
+  echo "ERROR: XMESH_RAIL_AFFINITY must be pcie_1to1 or pcie_numa_2rail (got ${XMESH_RAIL_AFFINITY})" >&2
   exit 1
 fi
 export XMESH_V2_DIR="${LOCAL_XMESH}"
 export XMESH_DIR="${LOCAL_XMESH}"
-export XMESH_KERNELS_DIR="${E2E_ROOT}/kernels"
-export BRIDGE_DIR="${E2E_ROOT}/bridge_v2"
+export XMESH_KERNELS_DIR="${REPO_ROOT}/kernels"
+export BRIDGE_DIR="${REPO_ROOT}/bridge"
+export XMESH_F_EP_TIGHT_M_CAP="${XMESH_F_EP_TIGHT_M_CAP:-1}"
+export XMESH_F_EP_SKEW_FACTOR="${XMESH_F_EP_SKEW_FACTOR:-2.5}"
 
 export NUM_FFN_RANKS="${NUM_FFN_RANKS:-8}"
 export NUM_ATTENTION_RANKS="${NUM_ATTENTION_RANKS:-8}"
@@ -71,7 +74,7 @@ else
   export AFD_ALLOW_FFN_EPLB=0
 fi
 
-export PYTHONPATH="${BRIDGE_DIR}:${LOCAL_XMESH}:${E2E_ROOT}/kernels:${E2E_ROOT}/overlays:${VLLM32}:${FI32}:${FI_CUBIN}:${FI_JIT}:${FI_SM100}:${HUMMING}:${AFD32}:${PYTHONPATH:-}"
+export PYTHONPATH="${BRIDGE_DIR}:${LOCAL_XMESH}:${REPO_ROOT}/kernels:${REPO_ROOT}/overlay:${VLLM32}:${FI32}:${FI_CUBIN}:${FI_JIT}:${FI_SM100}:${HUMMING}:${AFD32}:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="${LOCAL_XMESH}:${LD_LIBRARY_PATH:-}"
 
 python3 -c "import sitecustomize, xmesh_afd_connector_v2, flashinfer, flashinfer.comm, flashinfer_jit_cache; assert hasattr(flashinfer_jit_cache, 'get_jit_cache_providers'); assert sitecustomize.install_xmesh_afd_plugin(); from afd_plugin.connectors.gpu.deepep_m2n.nvfp4_experts import NvFp4ExpertWeights"
@@ -110,9 +113,19 @@ case "${ENABLE_LAYER_COALESCING,,}" in
   1|true|yes|on) COALESCING_JSON=true ;;
   *) COALESCING_JSON=false ;;
 esac
+ENABLE_LOOKAHEAD_T1="${ENABLE_LOOKAHEAD_T1:-true}"
+case "${ENABLE_LOOKAHEAD_T1,,}" in
+  1|true|yes|on) LOOKAHEAD_T1_JSON=true ;;
+  *) LOOKAHEAD_T1_JSON=false ;;
+esac
+case "${XMESH_F_EP_TIGHT_M_CAP,,}" in
+  1|true|yes|on) EP_TIGHT_M_CAP_JSON=true ;;
+  *) EP_TIGHT_M_CAP_JSON=false ;;
+esac
+STRIPE_THRESHOLD="${STRIPE_THRESHOLD:-262144}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/ffn_ep${NUM_FFN_RANKS}.log}"
 
-AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT},\"enable_layer_coalescing\":${COALESCING_JSON},\"coalesce_window_us\":${COALESCE_WINDOW_US},\"active_group_ttl_ms\":${ACTIVE_GROUP_TTL_MS}}"
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"stripe_threshold\":${STRIPE_THRESHOLD},\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":${LOOKAHEAD_T1_JSON},\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"ep_tight_m_cap\":${EP_TIGHT_M_CAP_JSON},\"ep_skew_factor\":${XMESH_F_EP_SKEW_FACTOR},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT},\"enable_layer_coalescing\":${COALESCING_JSON},\"coalesce_window_us\":${COALESCE_WINDOW_US},\"active_group_ttl_ms\":${ACTIVE_GROUP_TTL_MS}}"
 AFD_CONFIG="{\"afd\":{\"role\":\"ffn\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
 COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]}'
 
@@ -148,4 +161,4 @@ nohup python3 -m vllm.entrypoints.cli.main serve "${MODEL_PATH}" \
   "${EXTRA_ARGS[@]}" \
   > "${LOG_FILE}" 2>&1 < /dev/null &
 
-echo "VLLM_E2E_FFN_STARTED PID=$! HOST=${FFN_HOST_IP}:${FFN_PORT} EP=${NUM_FFN_RANKS} NUM_A=${NUM_ATTENTION_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} MOE=${MOE_BACKEND} COALESCE=${COALESCING_JSON}(track=${COALESCE_WINDOW_US}us,acquire=${COALESCE_ACQUIRE_WINDOW_US}us) STAGES=${NUM_AFD_STAGES} LOG=${LOG_FILE}"
+echo "VLLM_E2E_FFN_STARTED PID=$! HOST=${FFN_HOST_IP}:${FFN_PORT} EP=${NUM_FFN_RANKS} NUM_A=${NUM_ATTENTION_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} MOE=${MOE_BACKEND} COALESCE=${COALESCING_JSON}(track=${COALESCE_WINDOW_US}us,acquire=${COALESCE_ACQUIRE_WINDOW_US}us) STAGES=${NUM_AFD_STAGES} TIGHT_M=${EP_TIGHT_M_CAP_JSON}(skew=${XMESH_F_EP_SKEW_FACTOR}) LOOKAHEAD=${LOOKAHEAD_T1_JSON} RAIL=${XMESH_RAIL_AFFINITY} MAX_LEN=${MAX_MODEL_LEN} LOG=${LOG_FILE}"

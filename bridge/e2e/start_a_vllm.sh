@@ -18,13 +18,14 @@ pkill -9 -f 'vllm serve|VLLM::|api_server|vllm\.entrypoints' || true
 sleep 2
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-E2E_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+E2E_ROOT="${REPO_ROOT}"
 LOCAL_XMESH="/tmp/vllm_e2e_xmesh"
 LOCAL_AFD_ROCM="/tmp/afd_rocm_034"
 mkdir -p "${LOCAL_XMESH}" "${LOCAL_AFD_ROCM}" /tmp/vllm_e2e_logs
 
 # Copy & build libxmesh_ibverbs.so locally on this container
-cp -f "${E2E_ROOT}/xmesh_v2/"*.py "${E2E_ROOT}/xmesh_v2/"*.h "${E2E_ROOT}/xmesh_v2/"*.cpp "${E2E_ROOT}/xmesh_v2/Makefile" "${E2E_ROOT}/xmesh_v2/build.sh" "${LOCAL_XMESH}/"
+cp -f "${REPO_ROOT}/xmesh/"*.py "${REPO_ROOT}/xmesh/"*.h "${REPO_ROOT}/xmesh/"*.cpp "${REPO_ROOT}/xmesh/Makefile" "${REPO_ROOT}/xmesh/build.sh" "${LOCAL_XMESH}/"
 if [ ! -f "${LOCAL_XMESH}/libxmesh_ibverbs.so" ] || [ "${REBUILD_XMESH:-1}" = "1" ]; then
   make -C "${LOCAL_XMESH}" libxmesh_ibverbs.so
 fi
@@ -51,15 +52,20 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_ENGINE_READY_TIMEOUT_S="${VLLM_ENGINE_READY_TIMEOUT_S:-3600}"
 export XMESH_AFD_V2=1
 export XMESH_RAIL_AFFINITY="${XMESH_RAIL_AFFINITY:-pcie_1to1}"
-if [ "${XMESH_RAIL_AFFINITY}" != "pcie_1to1" ]; then
-  echo "ERROR: XMESH_RAIL_AFFINITY must be pcie_1to1 (got ${XMESH_RAIL_AFFINITY})" >&2
+if [ "${XMESH_RAIL_AFFINITY}" != "pcie_1to1" ] && [ "${XMESH_RAIL_AFFINITY}" != "pcie_numa_2rail" ]; then
+  echo "ERROR: XMESH_RAIL_AFFINITY must be pcie_1to1 or pcie_numa_2rail (got ${XMESH_RAIL_AFFINITY})" >&2
   exit 1
 fi
 export XMESH_V2_DIR="${LOCAL_XMESH}"
 export XMESH_DIR="${LOCAL_XMESH}"
-export XMESH_KERNELS_DIR="${E2E_ROOT}/kernels"
-export BRIDGE_DIR="${E2E_ROOT}/bridge_v2"
+export XMESH_KERNELS_DIR="${REPO_ROOT}/kernels"
+export BRIDGE_DIR="${REPO_ROOT}/bridge"
 export ENABLE_MTP="${ENABLE_MTP:-0}"
+export MTP_TOKENS="${MTP_TOKENS:-3}"
+export ENABLE_ADAPTIVE_MTP="${ENABLE_ADAPTIVE_MTP:-0}"
+export ADAPTIVE_MTP_THRESHOLDS="${ADAPTIVE_MTP_THRESHOLDS:-48:3,128:1,9999:0}"
+export ADAPTIVE_MTP_CONF_THRESHOLD="${ADAPTIVE_MTP_CONF_THRESHOLD:-0.35}"
+export ENABLE_ASYNC_SCHEDULING="${ENABLE_ASYNC_SCHEDULING:-0}"
 export ROCM_MLA_SPARSE_INPLACE_DRAFT="${ROCM_MLA_SPARSE_INPLACE_DRAFT:-0}"
 export MOONCAKE_REVERSE_OVERLAY_V2="${MOONCAKE_REVERSE_OVERLAY_V2:-1}"
 export MOONCAKE_REVERSE_CONVERT_ON_PRODUCER="${MOONCAKE_REVERSE_CONVERT_ON_PRODUCER:-0}"
@@ -93,7 +99,7 @@ else
   export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-=lo}"
 fi
 
-export PYTHONPATH="${BRIDGE_DIR}:${LOCAL_XMESH}:${E2E_ROOT}/kernels:${E2E_ROOT}/overlays:${LOCAL_AFD_ROCM}:${PYTHONPATH:-}"
+export PYTHONPATH="${BRIDGE_DIR}:${LOCAL_XMESH}:${REPO_ROOT}/kernels:${REPO_ROOT}/overlay:${LOCAL_AFD_ROCM}:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="${LOCAL_XMESH}:/opt/rocm/lib:${LD_LIBRARY_PATH:-}"
 
 python3 -c "import sitecustomize, xmesh_afd_connector_v2; assert sitecustomize.install_xmesh_afd_plugin()"
@@ -140,13 +146,19 @@ DBO_DECODE_THRESHOLD="${DBO_DECODE_THRESHOLD:-32}"
 DBO_PREFILL_THRESHOLD="${DBO_PREFILL_THRESHOLD:-999999}"
 ENABLE_LAYER_COALESCING="${ENABLE_LAYER_COALESCING:-0}"
 COALESCE_WINDOW_US="${COALESCE_WINDOW_US:-1500}"
+ENABLE_LOOKAHEAD_T1="${ENABLE_LOOKAHEAD_T1:-true}"
+case "${ENABLE_LOOKAHEAD_T1,,}" in
+  1|true|yes|on) LOOKAHEAD_T1_JSON=true ;;
+  *) LOOKAHEAD_T1_JSON=false ;;
+esac
+STRIPE_THRESHOLD="${STRIPE_THRESHOLD:-262144}"
 WATCHDOG_TIMEOUT_MS="${WATCHDOG_TIMEOUT_MS:-60000.0}"
 HEADLESS="${HEADLESS:-0}"
 ENABLE_MOONCAKE_KV="${ENABLE_MOONCAKE_KV:-0}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/attn_${PORT}.log}"
 
 if [ "${ATTN_TP}" -eq 1 ]; then
-  if [ "${MTP_TOKENS:-3}" -ge 4 ]; then
+  if [ "${ENABLE_MTP}" = "1" ] && [ "${MTP_TOKENS}" -ge 3 ]; then
     DEFAULT_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,512,640]'
   else
     DEFAULT_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,512]'
@@ -156,7 +168,7 @@ else
 fi
 CUDAGRAPH_CAPTURE_SIZES="${CUDAGRAPH_CAPTURE_SIZES:-${DEFAULT_CAPTURE_SIZES}}"
 
-AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_host\":\"${XMESH_CTRL_HOST}\",\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":false,\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"attn_group_id\":${ATTN_GROUP_ID},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE}}"
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_host\":\"${XMESH_CTRL_HOST}\",\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"stripe_threshold\":${STRIPE_THRESHOLD},\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":${LOOKAHEAD_T1_JSON},\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"attn_group_id\":${ATTN_GROUP_ID},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE}}"
 AFD_CONFIG="{\"afd\":{\"role\":\"attention\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
 COMP_CFG="{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"cudagraph_capture_sizes\":${CUDAGRAPH_CAPTURE_SIZES}}"
 
@@ -177,8 +189,11 @@ if [ "${ATTN_DP}" -gt 1 ]; then
     EXTRA_ARGS+=(--data-parallel-start-rank "${ATTN_DP_START_RANK}" --headless)
   fi
 fi
-if [ "${ENABLE_MTP}" = "1" ]; then
-  EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS:-3}}")
+if [ "${ENABLE_MTP}" = "1" ] && [ "${MTP_TOKENS}" -gt 0 ]; then
+  EXTRA_ARGS+=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP_TOKENS}}")
+fi
+if [ "${ENABLE_ASYNC_SCHEDULING}" = "1" ]; then
+  EXTRA_ARGS+=(--async-scheduling)
 fi
 if [ "${ENABLE_MOONCAKE_KV}" = "1" ]; then
   PKG_PATH=$(python3 -c "import sysconfig; print(sysconfig.get_path('purelib'))")
@@ -213,4 +228,4 @@ nohup vllm serve "${MODEL_PATH}" \
   "${EXTRA_ARGS[@]}" \
   > "${LOG_FILE}" 2>&1 < /dev/null &
 
-echo "VLLM_E2E_ATTN_STARTED PID=$! HOST=${NODE_IP}:${PORT} DP=${ATTN_DP} TP=${ATTN_TP} NUM_A=${NUM_ATTENTION_RANKS} NUM_F=${NUM_FFN_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} STAGES=${NUM_AFD_STAGES} DBO_THRESH=${DBO_DECODE_THRESHOLD} LOG=${LOG_FILE}"
+echo "VLLM_E2E_ATTN_STARTED PID=$! HOST=${NODE_IP}:${PORT} DP=${ATTN_DP} TP=${ATTN_TP} NUM_A=${NUM_ATTENTION_RANKS} NUM_F=${NUM_FFN_RANKS} WIRE=${WIRE_DTYPE} GRAPH=${GRAPH_MODE} EAGER=${ENFORCE_EAGER} STAGES=${NUM_AFD_STAGES} DBO_THRESH=${DBO_DECODE_THRESHOLD} MTP=${ENABLE_MTP}:${MTP_TOKENS} ADAPTIVE_MTP=${ENABLE_ADAPTIVE_MTP} ASYNC=${ENABLE_ASYNC_SCHEDULING} LOOKAHEAD=${LOOKAHEAD_T1_JSON} RAIL=${XMESH_RAIL_AFFINITY} MAX_LEN=${MAX_MODEL_LEN} LOG=${LOG_FILE}"

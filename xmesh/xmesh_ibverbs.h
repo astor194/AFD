@@ -491,6 +491,15 @@ int xmesh_set_active_attn_group_mask(
 uint64_t xmesh_get_active_attn_group_mask(
     const xmesh_ctx_t* ctx);
 
+int xmesh_set_mb_attn_group_mask(
+    xmesh_ctx_t* ctx,
+    int32_t mb_id,
+    uint64_t group_mask);
+
+uint64_t xmesh_get_mb_attn_group_mask(
+    const xmesh_ctx_t* ctx,
+    int32_t mb_id);
+
 int xmesh_set_dispatch_hold(
     xmesh_ctx_t* ctx,
     int32_t hold);
