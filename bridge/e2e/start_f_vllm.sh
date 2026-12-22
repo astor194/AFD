@@ -61,6 +61,8 @@ export XMESH_KERNELS_DIR="${REPO_ROOT}/kernels"
 export BRIDGE_DIR="${REPO_ROOT}/bridge"
 export XMESH_F_EP_TIGHT_M_CAP="${XMESH_F_EP_TIGHT_M_CAP:-1}"
 export XMESH_F_EP_SKEW_FACTOR="${XMESH_F_EP_SKEW_FACTOR:-2.5}"
+export XMESH_F_DIRECT_KWAY_MOE="${XMESH_F_DIRECT_KWAY_MOE:-0}"
+export XMESH_F_DIRECT_KWAY_MAX_U="${XMESH_F_DIRECT_KWAY_MAX_U:-512}"
 
 export NUM_FFN_RANKS="${NUM_FFN_RANKS:-8}"
 export NUM_ATTENTION_RANKS="${NUM_ATTENTION_RANKS:-8}"
@@ -122,10 +124,14 @@ case "${XMESH_F_EP_TIGHT_M_CAP,,}" in
   1|true|yes|on) EP_TIGHT_M_CAP_JSON=true ;;
   *) EP_TIGHT_M_CAP_JSON=false ;;
 esac
+case "${XMESH_F_DIRECT_KWAY_MOE,,}" in
+  1|true|yes|on) DIRECT_KWAY_MOE_JSON=true ;;
+  *) DIRECT_KWAY_MOE_JSON=false ;;
+esac
 STRIPE_THRESHOLD="${STRIPE_THRESHOLD:-262144}"
 LOG_FILE="${LOG_FILE:-/tmp/vllm_e2e_logs/ffn_ep${NUM_FFN_RANKS}.log}"
 
-AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"stripe_threshold\":${STRIPE_THRESHOLD},\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":${LOOKAHEAD_T1_JSON},\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"ep_tight_m_cap\":${EP_TIGHT_M_CAP_JSON},\"ep_skew_factor\":${XMESH_F_EP_SKEW_FACTOR},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT},\"enable_layer_coalescing\":${COALESCING_JSON},\"coalesce_window_us\":${COALESCE_WINDOW_US},\"active_group_ttl_ms\":${ACTIVE_GROUP_TTL_MS}}"
+AFD_EXTRA="{\"coord_host\":\"${XMESH_COORD_HOST}\",\"coord_port\":${XMESH_COORD_PORT},\"control_port\":${XMESH_CTRL_PORT},\"devices\":\"${XMESH_DEVICES}\",\"rail_affinity\":\"${XMESH_RAIL_AFFINITY}\",\"rail_mode\":\"auto\",\"mr_mode\":\"auto\",\"stripe_threshold\":${STRIPE_THRESHOLD},\"max_tokens_per_peer\":${MAX_TOKENS_PER_PEER},\"max_padded_rows\":${MAX_PADDED_ROWS},\"max_microbatches\":3,\"num_experts\":${NUM_EXPERTS},\"num_redundant_experts\":${NUM_REDUNDANT_EXPERTS},\"top_k\":8,\"hidden_size\":6144,\"timeout_s\":900,\"watchdog_timeout_ms\":${WATCHDOG_TIMEOUT_MS},\"graph_mode\":${GRAPH_MODE},\"wire_dtype\":\"${WIRE_DTYPE}\",\"enable_lookahead_t1\":${LOOKAHEAD_T1_JSON},\"enable_dynamic_eplb\":false,\"arch_name\":\"glm53_mla_dsa\",\"ep_tight_m_cap\":${EP_TIGHT_M_CAP_JSON},\"ep_skew_factor\":${XMESH_F_EP_SKEW_FACTOR},\"direct_kway_moe\":${DIRECT_KWAY_MOE_JSON},\"direct_kway_max_u\":${XMESH_F_DIRECT_KWAY_MAX_U},\"num_attn_groups\":${NUM_ATTN_GROUPS},\"attn_group_size\":${ATTN_GROUP_SIZE},\"attn_group_endpoints\":\"${ATTN_GROUP_ENDPOINTS}\",\"ffn_arb_host\":\"${FFN_ARB_HOST}\",\"ffn_arb_port\":${FFN_ARB_PORT},\"enable_layer_coalescing\":${COALESCING_JSON},\"coalesce_window_us\":${COALESCE_WINDOW_US},\"active_group_ttl_ms\":${ACTIVE_GROUP_TTL_MS}}"
 AFD_CONFIG="{\"afd\":{\"role\":\"ffn\",\"connector\":\"XMeshAFDConnectorV2\",\"host\":\"${XMESH_COORD_HOST}\",\"port\":${XMESH_COORD_PORT},\"num_attention_ranks\":${NUM_ATTENTION_RANKS},\"num_ffn_ranks\":${NUM_FFN_RANKS},\"compute_gate_on_attention\":true,\"afd_process_group_timeout_s\":900,\"connector_extra_config\":${AFD_EXTRA}}}"
 COMP_CFG='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,12,16,20,24,28,32,40,48,56,64,80,96,112,128,160,192,224,256,320,384,448,512,640,768,896,1024]}'
 

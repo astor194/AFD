@@ -162,6 +162,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     ep_tight_m_cap: bool = True
     ep_skew_factor: float = 2.5
     enable_supergroup_pingpong: bool = False
+    direct_kway_moe: bool = False
+    direct_kway_max_u: int = 512
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
@@ -181,6 +183,10 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
         default_skew = float(env_skew) if env_skew else 2.5
         env_sg = os.environ.get("XMESH_SUPERGROUP_PINGPONG", "").strip()
         default_sg = (env_sg.lower() in ("1", "true", "yes", "on")) if env_sg else False
+        env_dk = os.environ.get("XMESH_F_DIRECT_KWAY_MOE", "").strip()
+        default_dk = (env_dk.lower() in ("1", "true", "yes", "on")) if env_dk else False
+        env_dk_max_u = os.environ.get("XMESH_F_DIRECT_KWAY_MAX_U", "").strip()
+        default_dk_max_u = int(env_dk_max_u) if env_dk_max_u else 512
 
         env_rail_aff = os.environ.get("XMESH_RAIL_AFFINITY", "").strip()
         eff_rail_affinity = str(r.get("rail_affinity", env_rail_aff or base.rail_affinity))
@@ -238,6 +244,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             ep_tight_m_cap=bool(r.get("ep_tight_m_cap", default_tight)),
             ep_skew_factor=max(0.05, float(r.get("ep_skew_factor", default_skew))),
             enable_supergroup_pingpong=bool(r.get("enable_supergroup_pingpong", default_sg)),
+            direct_kway_moe=bool(r.get("direct_kway_moe", default_dk)),
+            direct_kway_max_u=max(1, int(r.get("direct_kway_max_u", default_dk_max_u))),
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -265,6 +273,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
                 "ep_tight_m_cap": self.ep_tight_m_cap,
                 "ep_skew_factor": self.ep_skew_factor,
                 "enable_supergroup_pingpong": self.enable_supergroup_pingpong,
+                "direct_kway_moe": self.direct_kway_moe,
+                "direct_kway_max_u": self.direct_kway_max_u,
             }
         )
         return out
@@ -478,6 +488,23 @@ class XMeshAFDControlPlaneV2(XMeshAFDControlPlane):
             return
         if self._closed:
             raise AFDControlPlaneClosedError("control plane is closed")
+        # Route non-sync frames through LookaheadT1Coordinator sender thread when active
+        # so GPU step t never stalls on TCP send, while preserving strict ordering on sync frames.
+        coord = getattr(self._connector, "lookahead_coord", None)
+        is_sync_frame = bool(
+            getattr(payload, "is_graph_capturing", False)
+            or getattr(payload, "is_warmup", False)
+            or getattr(payload, "is_profile", False)
+        )
+        if coord is not None and getattr(coord, "_is_sender", False):
+            if getattr(coord, "_last_error", None) is not None:
+                raise coord._last_error
+            if is_sync_frame:
+                coord.flush_sender(timeout_s=max(1.0, float(getattr(self._connector.extra, "timeout_s", 30.0))))
+            else:
+                self._connector._tx_step_seq = int(getattr(self._connector, "_tx_step_seq", 0)) + 1
+                self._connector.schedule_lookahead_next_step(self._connector._tx_step_seq, payload)
+                return
         group_id = int(getattr(self._connector, "attn_group_id", 0))
         if group_id != 0 or int(getattr(self._connector, "num_attn_groups", 1)) > 1:
             raw_dict = json.loads(encode_control_payload(payload).decode("utf-8"))
@@ -488,6 +515,20 @@ class XMeshAFDControlPlaneV2(XMeshAFDControlPlane):
                     _sock_send_frame(sock, raw)
             return
         super().send_dp_metadata_list(payload)
+
+    def recv_dp_metadata_list(self) -> AFDControlPayload:
+        # When LookaheadT1Coordinator receiver thread is running, IT is the sole reader
+        # of self._ffn_sock; consume pre-fetched envelopes from its queue to eliminate
+        # dual-reader TCP framing corruption AND gain zero-wait Lookahead t+1 prefetch.
+        coord = getattr(self._connector, "lookahead_coord", None)
+        if coord is not None and getattr(coord, "_is_receiver", False):
+            if getattr(coord, "_last_error", None) is not None:
+                raise coord._last_error
+            timeout_s = max(1.0, float(getattr(self._connector.extra, "timeout_s", 60.0)))
+            env = coord.consume_step(step_id=None, timeout_s=timeout_s)
+            self.last_payload = env.payload
+            return env.payload
+        return super().recv_dp_metadata_list()
 
     def send_envelope(self, env: LookaheadControlEnvelope) -> None:
         if not self.is_sender:
@@ -1055,6 +1096,9 @@ class XMeshTransferStateV2(XMeshTransferState):
     max_unique_tokens: int = 0
     token_row_map: Any = None
     _deferred_out_rows: Any = None
+    is_direct_kway: bool = False
+    unique_e: Any = None
+    unique_w: Any = None
 
 
 def static_grouped_swiglu_moe(
@@ -1599,6 +1643,9 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     "scratch_expert_offsets": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "scratch_expert_cursors": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "reduce_sink": torch.zeros((u_cap + 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "direct_out_u": torch.zeros((u_cap, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "direct_ws13": None,
+                    "direct_ws2": None,
                     "token_row_map": torch.full((u_cap, self.top_k), -1, dtype=torch.int32, device=dev),
                     "overflow_count": torch.zeros((1,), dtype=torch.int32, device=dev),
                 }
@@ -1751,7 +1798,10 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 raise self.lookahead_coord._last_error
             if is_sync_frame:
                 self.lookahead_coord.flush_sender(timeout_s=max(1.0, float(self.extra.timeout_s)))
-                cp.send_dp_metadata_list(payload)  # type: ignore[attr-defined]
+                if isinstance(cp, XMeshAFDControlPlaneV2):
+                    XMeshAFDControlPlane.send_dp_metadata_list(cp, payload)
+                else:
+                    cp.send_dp_metadata_list(payload)  # type: ignore[attr-defined]
                 return
             self._tx_step_seq += 1
             self.schedule_lookahead_next_step(self._tx_step_seq, payload)
@@ -2242,6 +2292,55 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 pt_t = torch.tensor(toks, dtype=torch.int32, device=self.device)
                 toks_meta = toks
 
+            use_direct_kway = (
+                bool(self.extra_v2.direct_kway_moe)
+                and u_max <= int(self.extra_v2.direct_kway_max_u)
+                and hasattr(_xgk, "xmesh_f_unpack_direct")
+            )
+            if use_direct_kway:
+                unp_direct = _xgk.xmesh_f_unpack_direct(
+                    recv_ring,
+                    pt_t,
+                    self._gpu_global_to_local_slot,
+                    mb_id=stage_idx,
+                    op_type=0,
+                    hidden_size=self.hidden_size,
+                    top_k=self.top_k,
+                    num_local_experts=num_local_e,
+                    max_unique_tokens=u_max,
+                    wire_dtype=wire_id,
+                    out_unique_x=st_bufs["scratch_unique_x"][:u_max],
+                    out_unique_e=st_bufs["scratch_unique_e"][:u_max],
+                    out_unique_w=st_bufs["scratch_unique_w"][:u_max],
+                    out_peer_offsets=st_bufs["peer_offsets"],
+                    out_num_unique=st_bufs["num_unique"],
+                )
+                state = XMeshTransferStateV2(
+                    stage_idx=stage_idx,
+                    layer_idx=layer_idx,
+                    peer_token_counts=toks_meta,
+                    peer_local_tok_indices=[],
+                    row_token_map=None,
+                    row_topk_weights=unp_direct["unique_w"],
+                    recv_count_psum=st_bufs["recv_count_psum"],
+                    num_unique_tokens=u_max,
+                    expanded_x=unp_direct["unique_x"],
+                    row_expert_slot=None,
+                    peer_offsets=unp_direct["peer_offsets"],
+                    peer_tokens_tensor=pt_t,
+                    max_unique_tokens=u_max,
+                    token_row_map=None,
+                    is_direct_kway=True,
+                    unique_e=unp_direct["unique_e"],
+                    unique_w=unp_direct["unique_w"],
+                )
+                md = AFDTransferMetadata.create_ffn_metadata(layer_idx=layer_idx, stage_idx=stage_idx, seq_lens=toks_meta)
+                return AFDA2FTransferPayload(
+                    hidden_states=unp_direct["unique_x"],
+                    context=AFDTransferContext(metadata=md, states=state),
+                    topk_weights=unp_direct["unique_w"],
+                )
+
             unpack_kwargs: dict[str, Any] = {}
             if "out_overflow_count" in inspect.signature(_xgk.xmesh_f_unpack_permute).parameters:
                 unpack_kwargs["out_overflow_count"] = st_bufs.get("overflow_count")
@@ -2406,6 +2505,118 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         rows_x = payload.hidden_states
         m_cnt = int(rows_x.shape[0])
         u_max = max(1, int(state.max_unique_tokens))
+
+        # Round 12 FastAFD-inspired Direct K-way NVFP4 MegaMoE path:
+        # Operates directly on [U_max, H] + [U_max, K] with static pre-allocated workspaces,
+        # eliminating Stage-2 scatter, torch.searchsorted, M_max padding/overflow & scatter-reduce.
+        if getattr(state, "is_direct_kway", False):
+            st_bufs = (
+                self._static_f_scratch_per_stage[state.stage_idx % len(self._static_f_scratch_per_stage)]
+                if self._static_f_scratch_per_stage
+                else None
+            )
+            out_u = (
+                st_bufs["direct_out_u"][:u_max]
+                if (st_bufs is not None and "direct_out_u" in st_bufs)
+                else torch.zeros((u_max, self.hidden_size), dtype=rows_x.dtype, device=rows_x.device)
+            )
+            if HAS_NVFP4_EXPERTS and NvFp4ExpertWeights is not None and isinstance(weights, NvFp4ExpertWeights):
+                from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+                from vllm.model_executor.layers.fused_moe.experts.cutlass_moe import run_cutlass_moe_fp4
+                from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import NvFp4MoeBackend
+
+                num_local_e = weights.num_experts
+                inter_sz = int(weights.w2.shape[2]) * 2
+                if self._static_f_expert_map is not None and int(self._static_f_expert_map.shape[0]) == num_local_e + 1:
+                    expert_map = self._static_f_expert_map
+                else:
+                    expert_map = torch.arange(num_local_e + 1, dtype=torch.int32, device=rows_x.device)
+                    expert_map[-1] = -1
+
+                if weights.nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS:
+                    req_rows = u_max * int(self.top_k)
+                    ws13_cols = max(2 * inter_sz, self.hidden_size)
+                    is_capturing = bool(
+                        hasattr(torch, "cuda")
+                        and callable(getattr(torch.cuda, "is_current_stream_capturing", None))
+                        and torch.cuda.is_current_stream_capturing()
+                    )
+                    if st_bufs is not None:
+                        ws13_full = st_bufs.get("direct_ws13")
+                        ws2_full = st_bufs.get("direct_ws2")
+                        cap_rows = max(req_rows, int(self.extra_v2.direct_kway_max_u) * int(self.top_k))
+                        if ws13_full is None or int(ws13_full.shape[0]) < req_rows or int(ws13_full.shape[1]) < ws13_cols:
+                            if is_capturing:
+                                ws13 = torch.empty((req_rows, ws13_cols), dtype=rows_x.dtype, device=rows_x.device)
+                                ws2 = torch.empty((req_rows, inter_sz), dtype=rows_x.dtype, device=rows_x.device)
+                            else:
+                                ws13_full = torch.empty((cap_rows, ws13_cols), dtype=rows_x.dtype, device=rows_x.device)
+                                ws2_full = torch.empty((cap_rows, inter_sz), dtype=rows_x.dtype, device=rows_x.device)
+                                st_bufs["direct_ws13"] = ws13_full
+                                st_bufs["direct_ws2"] = ws2_full
+                                ws13 = ws13_full[:req_rows, :ws13_cols]
+                                ws2 = ws2_full[:req_rows, :inter_sz]
+                        else:
+                            ws13 = ws13_full[:req_rows, :ws13_cols]
+                            ws2 = ws2_full[:req_rows, :inter_sz]
+                    else:
+                        ws13 = torch.empty((req_rows, ws13_cols), dtype=rows_x.dtype, device=rows_x.device)
+                        ws2 = torch.empty((req_rows, inter_sz), dtype=rows_x.dtype, device=rows_x.device)
+                    run_cutlass_moe_fp4(
+                        output=out_u,
+                        a=rows_x,
+                        a1_gscale=weights.a1_gscale,
+                        w1_fp4=weights.w13,
+                        w1_blockscale=weights.w13_scale,
+                        w1_alphas=weights.g1_alphas,
+                        a2_gscale=weights.a2_gscale,
+                        w2_fp4=weights.w2,
+                        w2_blockscale=weights.w2_scale,
+                        w2_alphas=weights.g2_alphas,
+                        topk_weights=state.unique_w,
+                        topk_ids=state.unique_e,
+                        activation=MoEActivation.SILU,
+                        workspace13=ws13,
+                        workspace2=ws2,
+                        m=u_max,
+                        n=inter_sz,
+                        k=self.hidden_size,
+                        e=num_local_e,
+                        device=rows_x.device,
+                        apply_router_weight_on_input=False,
+                        expert_map=expert_map,
+                        activation_config=weights.activation_config,
+                    )
+                    return out_u
+                else:
+                    raise RuntimeError(
+                        f"direct_kway_moe currently supports VLLM_CUTLASS NVFP4 backend (got {weights.nvfp4_backend})"
+                    )
+            else:
+                is_nvidia_cuda = bool(rows_x.is_cuda and getattr(torch.version, "hip", None) is None)
+                if is_nvidia_cuda and os.environ.get("XMESH_ALLOW_PORTABLE_BF16_FALLBACK", "0") != "1":
+                    raise RuntimeError(
+                        f"CUDA FFN node requires native NvFp4ExpertWeights (got {type(weights).__name__}); "
+                        "silent BF16/FP32 fallback is forbidden"
+                    )
+                # Portable K-way reference for CPU/unit tests
+                out_u.zero_()
+                e_local = int(weights.w13.shape[0])
+                inter = int(weights.w2.shape[2])
+                for kk in range(int(state.unique_e.shape[1])):
+                    ek = state.unique_e[:, kk]
+                    wk = state.unique_w[:, kk]
+                    valid_k = (ek >= 0) & (ek < e_local)
+                    safe_ek = ek.clamp(0, max(0, e_local - 1)).to(torch.int64)
+                    # Batched gather weights per token for small unit tests
+                    w13_k = weights.w13[safe_ek].to(rows_x.dtype)
+                    w2_k = weights.w2[safe_ek].to(rows_x.dtype)
+                    gu = torch.bmm(rows_x.unsqueeze(1), w13_k.transpose(1, 2)).squeeze(1)
+                    act = F.silu(gu[:, :inter]) * gu[:, inter:]
+                    yk = torch.bmm(act.unsqueeze(1), w2_k.transpose(1, 2)).squeeze(1)
+                    out_u.add_(yk * (wk.to(rows_x.dtype) * valid_k.to(rows_x.dtype)).unsqueeze(-1))
+                return out_u
+
         use_fused_reduce = (
             self.graph_mode
             and HAS_GRAPH_KERNELS
@@ -2677,6 +2888,8 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "graph_mode": self.graph_mode,
             "wire_dtype": self.wire_dtype,
             "enable_lookahead_t1": self.enable_lookahead_t1,
+            "direct_kway_moe": self.extra_v2.direct_kway_moe,
+            "direct_kway_max_u": self.extra_v2.direct_kway_max_u,
             "route_epoch": self.route_epoch,
             "wire_bytes_sent": self._wire_bytes_sent,
             "wire_bytes_recv": self._wire_bytes_recv,
