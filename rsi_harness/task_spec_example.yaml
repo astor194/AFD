@@ -1,0 +1,79 @@
+# Frozen InferRSI Task Specification Example — Cross-Vendor AFD Optimization
+# All hardware and pool names are intentionally vendor-neutral.
+
+task_id: cross_vendor_afd_decode_v1
+description: Optimize cross-accelerator AttentionPool/FFNPool decode throughput while preserving quality and tail latency guardrails.
+
+topology:
+  attention_pool:
+    backend: ROCm-Accelerator
+    groups: 2
+    ranks_per_group: 8
+  ffn_pool:
+    backend: CUDA-Accelerator
+    ep_ranks: 8
+  interconnect: rdma_dual_rail
+
+primary_metric: throughput_tok_s
+direction: higher_is_better
+min_improvement_pct: 1.5
+max_regression_pct: 0.5
+max_error_rate: 0.0
+alpha: 0.05
+min_paired_trials: 8
+
+required_metrics:
+  - throughput_tok_s
+  - tpot_p50_ms
+  - tpot_p99_ms
+
+quality_oracle:
+  require_explicit_pass: true
+  accuracy_metric: gsm8k_exact_match
+  min_accuracy: 0.85
+  required_gates:
+    - smoke_decode_coherence
+    - deterministic_greedy_match
+
+guardrails:
+  tpot_p99_ms:
+    direction: lower_is_better
+    max_regression_pct: 3.0
+  ttft_p99_ms:
+    direction: lower_is_better
+    max_regression_pct: 5.0
+
+preflight_contracts:
+  pd_mode: true
+  disaggregated_kv_disabled: true
+  nvls_workaround: true
+  nvls_required_comm_flags:
+    NCCL_NVLS_ENABLE: "0"
+  required_env:
+    XMESH_WIRE_DTYPE: fp8_blk128
+  forbidden_env:
+    - XMESH_DISABLE_WATCHDOG
+
+mutable_surfaces:
+  rung_0_params:
+    - direct_kway_max_u
+    - ep_skew_factor
+    - coalesce_window_us
+    - coalesce_acquire_window_us
+    - adaptive_mtp_thresholds
+  rung_1_proxy_policy:
+    - async_ev_mask
+    - wd_interval
+    - spin_mode
+    - cpu_core_id
+  rung_2_kernel_modules:
+    - triton_kernel_module
+  rung_3_graph_buckets:
+    - graph_buckets
+
+frozen_surfaces:
+  - resident_weights
+  - kv_cache
+  - ib_qp_handles
+  - ib_mr_handles
+  - rsi_harness/runner.py

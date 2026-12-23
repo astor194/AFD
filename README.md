@@ -97,6 +97,13 @@
     - **多组汇聚 `direct_kway_max_u` 默认上限提升 (`512 -> 1536`)**：消除多 Attention 组层内汇聚在大并发下触发 `u_max > 512` 悄悄回退至 `K×` 展开路径的 5× FFN 性能悬崖，在高并发 `2:1` 跨组场景下实现显著全卡扩展收益。
     - **C++17 无锁代理 6 桶微秒级剖析器 (`xmesh/xmesh_ibverbs.cpp`)**：新增按需开关 `XMESH_PROFILE_BREAKDOWN=1`（默认关闭零开销），在代理线程内零锁采样输出 `A_attn / A_rtt / A_comb_skew / A_interstep / F_comp / F_wait / F_disp_skew / ib_post` 全链路耗时闭合数据。
 
+13. **R14 — AFD-RSI v1 Five-Track Self-Evolving Inference Stack (`autokernel/`, `routing/`, `bridge/`, `rsi_harness/`, `bench/afd_rsi_bench/`)**
+    - **Track A (`autokernel/`)**：构建 5 阶段正确性校验链（Smoke / 13 档 Shape Sweep / 极端数值稳定 / 5× 比特确定性 / CUDAGraph 零同步边际用例）与 `xmesh_f_unpack_direct_to_nvfp4` 一步融合核（跳过 BF16 中间写回与独立量化核，`U=128..1536` 全尺寸提速）。
+    - **Track B (`routing/evolving_pa_planner.py`)**：落地对称 P/A Worker 与在线规划代理 `OnlinePAPlanner`（500ms Prometheus 遥测 + `PREFILL_BURST / BALANCED / DECODE_HEAVY` 三态原地切换 + Agent 前缀亲和与负载溢出），破解固定 P/A 切分下的长输入投喂饥饿墙。
+    - **Track C (`rsi_harness/`)**：将 InferRSI 双环方法论工程化为可执行冻结 Harness（零依赖 YAML/JSON 规格、启动前强契约校验 `PreFlightContractChecker`、三态裁决 `PASS/FAIL/INCONCLUSIVE`、配对 AB/BA 精确符号检验置信区间与带 `revisit_when` 的不可变 `ledger.jsonl`）。
+    - **Track D (`bridge/hot_reload_manager.py`, `bridge/xmesh_afd_connector_v2.py`)**：借鉴 State/Logic 解耦设计实现 Rungs 0–3 纪元对齐两阶段事务热更新（常驻 HBM 权重/KV/RDMA QP 零释放，参数/代理策略/融合核模块秒级热换与故障零残留原子回滚）。
+    - **Track E (`bench/afd_rsi_bench/`)**：提供 12 任务三赛道（Day-0 架构适配 / 算子与调度优化 / 真实生产回归修复）Pier 兼容长程 RSI 评测基准与自动化记分器。
+
 ---
 
 ## 2. 仓库目录结构（Repository Layout）

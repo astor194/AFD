@@ -2944,6 +2944,7 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "ep_tight_m_overflow_events": self.get_ep_tight_m_overflow_events(),
             "rail_affinity": self.extra_v2.rail_affinity,
             "stripe_threshold": self.extra_v2.stripe_threshold,
+            "hot_reload_epoch": getattr(self, "_hot_reload_epoch", 0),
         }
         if isinstance(self.control_plane, IndependentAGroupControlMux):
             if hasattr(self.control_plane, "get_telemetry"):
@@ -2955,6 +2956,35 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     "group_dispatch_counts": dict(self.control_plane.group_dispatch_counts),
                 }
         return out
+
+    def apply_hot_reload_rung0(self, updates: Mapping[str, Any]) -> dict[str, Any]:
+        """
+        RSInfer-inspired Rung 0 zero-pause parameter hot-reload without freeing resident
+        GPU State Units (weights, KV cache, RDMA QP/MR handles).
+        """
+        from hot_reload_manager import ReloadRung, derive_minimal_rung
+
+        rung = derive_minimal_rung(set(updates.keys()))
+        if rung != ReloadRung.RUNG_0_PARAM:
+            raise ValueError(
+                f"apply_hot_reload_rung0 only accepts Rung 0 params (got rung={rung.name} for {sorted(updates)})"
+            )
+        prev = {
+            "direct_kway_max_u": self.extra_v2.direct_kway_max_u,
+            "ep_skew_factor": self.extra_v2.ep_skew_factor,
+            "coalesce_window_us": self.extra_v2.coalesce_window_us,
+            "active_group_ttl_ms": self.extra_v2.active_group_ttl_ms,
+        }
+        cur_dict = self.extra_v2.to_mapping()
+        cur_dict.update(updates)
+        self.extra_v2 = XMeshAFDExtraInfoV2.from_mapping(cur_dict)
+        self._hot_reload_epoch = int(getattr(self, "_hot_reload_epoch", 0)) + 1
+        return {
+            "epoch": self._hot_reload_epoch,
+            "rung": int(rung),
+            "previous": prev,
+            "applied": dict(updates),
+        }
 
     def synchronize_lanes(self) -> None:
         if self.graph_mode and self.graph_proxy is not None:

@@ -1,0 +1,94 @@
+{
+  "benchmark_name": "AFD-RSI-Bench",
+  "version": "1.0.0",
+  "pier_compatible": true,
+  "description": "Long-horizon real-GPU and mock-verified RSI benchmark for cross-vendor heterogeneous Attention-FFN Disaggregation (AFD) inference stacks.",
+  "scoring": {
+    "day0_model_support": "pass@1",
+    "inference_optimization": "geomean_speedup_with_1.00x_correctness_penalty",
+    "regression_repair": "speedup_restoration_and_regression_test_pass"
+  },
+  "tracks": [
+    {
+      "track_id": "track1_day0_model_support",
+      "name": "Day-0 Architecture Support",
+      "metric": "pass@1",
+      "tasks": [
+        {
+          "task_id": "day0_mla_dsa_adapter",
+          "description": "Register MLA+DSA MoE architecture spec, layer split, and FP8 KV state ledger in bridge/model_adapters.py.",
+          "verify_cmd": "python3 -m unittest tests/test_bridge_v2_unit.py -k adapter"
+        },
+        {
+          "task_id": "day0_gqa_dense_moe_adapter",
+          "description": "Add standard GQA + routed MoE adapter with zero-sync graph dispatch and verify numerical parity.",
+          "verify_cmd": "python3 -m unittest tests/test_bridge_v2_unit.py -k gqa"
+        },
+        {
+          "task_id": "day0_hybrid_linear_recurrent_adapter",
+          "description": "Add hybrid linear/SSM + full-attention MoE adapter separating paged KV cache from fixed-size recurrent state ledger.",
+          "verify_cmd": "python3 -m unittest tests/test_bridge_v2_unit.py -k hybrid"
+        }
+      ]
+    },
+    {
+      "track_id": "track2_inference_optimization",
+      "name": "Inference Kernel, Backend & Scheduler Optimization",
+      "metric": "geomean_speedup",
+      "tasks": [
+        {
+          "task_id": "opt_direct_kway_cutedsl_nvfp4",
+          "description": "Integrate Blackwell-class CuTe-DSL Direct K-way FP4 MoE backend with sentinel zero-output semantics and zero workspace allocation.",
+          "verify_cmd": "python3 -m unittest tests/test_r13_cutedsl_and_profiler.py"
+        },
+        {
+          "task_id": "opt_fused_fp8_to_nvfp4_unpack",
+          "description": "Fuse FP8 block-128 wire unpack directly into block-16 FP4 activation + scale output passing 5-stage AutoKernel harness.",
+          "verify_cmd": "python3 autokernel/bench_f_unpack_nvfp4_5stage.py"
+        },
+        {
+          "task_id": "opt_symmetric_pa_online_planner",
+          "description": "Replace static 1P+1A split with symmetric P/A workers and OnlinePAPlanner with agent-aware prefix affinity and burst spillover.",
+          "verify_cmd": "python3 -m unittest tests/test_r14_evolving_pa_planner.py"
+        },
+        {
+          "task_id": "opt_ep_tight_m_cap",
+          "description": "Replace naive worst-case K*U buffer padding with EP-aware tight m_max cap and zero-overflow runtime telemetry.",
+          "verify_cmd": "python3 -m unittest tests/test_r11_ep_tight_and_supergroup.py -k ep8_skew25"
+        },
+        {
+          "task_id": "opt_hot_reload_rungs_0_to_3",
+          "description": "Decouple resident HBM State Units from mutable Logic Units with epoch-aligned 2PC hot-reload (<5s vs >180s restart) and residue-free rollback.",
+          "verify_cmd": "python3 -m unittest tests/test_r15_hot_reload_transactions.py"
+        }
+      ]
+    },
+    {
+      "track_id": "track3_regression_repair",
+      "name": "Real-World Production Regression Repair",
+      "metric": "restoration_and_pass",
+      "tasks": [
+        {
+          "task_id": "reg_direct_kway_max_u_512_cliff",
+          "description": "Fix multi-group coalescing 5x FFN latency cliff caused by default direct_kway_max_u=512 falling back to expanded path at U=1024.",
+          "verify_cmd": "python3 -m unittest tests/test_r13_cutedsl_and_profiler.py -k max_u"
+        },
+        {
+          "task_id": "reg_dispatch_hold_ready_seq_desync",
+          "description": "Fix single-supergroup PLL mask transition (0x1<->0x3) ready_seq desync by enforcing dispatch_hold under LookaheadT1.",
+          "verify_cmd": "python3 -m unittest tests/test_r11_ep_tight_and_supergroup.py -k test_08"
+        },
+        {
+          "task_id": "reg_single_group_lookahead_dual_reader",
+          "description": "Fix single-group LookaheadT1 dual socket reader framing corruption on warmup/capture sync frames.",
+          "verify_cmd": "python3 -m unittest tests/test_r12_fastafd_direct_kway.py -k test_03"
+        },
+        {
+          "task_id": "reg_preflight_missing_kv_connector_contract",
+          "description": "Detect missing KV connector launch contract in PD mode before wasting GPU hours via InferRSI PreFlightContractChecker.",
+          "verify_cmd": "python3 -m unittest tests/test_r15_rsi_harness.py"
+        }
+      ]
+    }
+  ]
+}
