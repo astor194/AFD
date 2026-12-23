@@ -89,8 +89,13 @@
     - **A 侧融合尾核、连接池加固与 `128K` 编排 (`kernels/xmesh_graph_kernels.py`, `bridge/e2e/pd_proxy.py`, `bridge/e2e/run_r11_e2e.sh`)**：新增 A 侧 `shared_experts` + FP8 量化打包与 Combine 融合核、`pd_proxy` keepalive 自动重试与 `128K` 长上下文启动模板。
 
 11. **R12 — FastAFD-Inspired Direct K-way NVFP4 MegaMoE & Single-Group Lookahead `t+1` Fix (`bridge/`, `bridge/e2e/`, `tests/`)**
-    - **Direct K-way NVFP4 MegaMoE (`bridge/xmesh_afd_connector_v2.py`, `bridge/e2e/start_f_vllm.sh`)**：通过 `XMESH_F_DIRECT_KWAY_MOE=1` + `XMESH_F_DIRECT_KWAY_MAX_U=512` 阈值守卫，在 F 侧直接以 `xmesh_f_unpack_direct` 输出 `[U_max, H]` + `[U_max, K]` 喂入 `VLLM_CUTLASS` `K`-way 融合分组矩阵乘，配合 CUDA Graph 捕获安全静态工作区与 `xmesh_f_pack_combine_direct` 彻底省去 Stage-2 展开、排序与归约开销（`U ≤ 512` 区间单步显著提速，`U > 512` 自动回退规避大 `U` 悬崖）。
+    - **Direct K-way NVFP4 MegaMoE (`bridge/xmesh_afd_connector_v2.py`, `bridge/e2e/start_f_vllm.sh`)**：通过 `XMESH_F_DIRECT_KWAY_MOE=1` + `XMESH_F_DIRECT_KWAY_MAX_U` 阈值守卫，在 F 侧直接以 `xmesh_f_unpack_direct` 输出 `[U_max, H]` + `[U_max, K]` 喂入融合分组矩阵乘，配合 CUDA Graph 捕获安全静态工作区与 `xmesh_f_pack_combine_direct` 彻底省去 Stage-2 展开、排序与归约开销。
     - **单组 Lookahead `t+1` 控制面双读竞态修复 (`bridge/xmesh_afd_connector_v2.py`, `tests/test_r12_fastafd_direct_kway.py`)**：覆写 `XMeshAFDControlPlaneV2.send_dp_metadata_list()` / `recv_dp_metadata_list()`，在单 Attention 组启用 `LookaheadT1Coordinator` 时确保收发线程为唯一套接字读写者，并在 Warmup / 图捕获同步帧上严格 Flush 保序，消除双读 Framing 破坏。
+
+12. **R13 — `FLASHINFER_CUTEDSL` Direct K-way FP4 Backend, Multi-Group `max_u=1536` Unlock & Zero-Overhead 6-Bucket Profiler (`xmesh/`, `bridge/`, `tests/`)**
+    - **Direct K-way `FLASHINFER_CUTEDSL` 融合后端 (`bridge/xmesh_afd_connector_v2.py`)**：在 Direct K-way 路径原生接入 `flashinfer_cute_dsl_fused_moe_nvfp4`（配合 `is_sf_swizzled_layout=False` 与 `num_experts = E_local + 1` 哨兵零输出语义，零额外 workspace 显存分配），显著压缩 F 侧 MoE 算子延迟并将单步总 ITL 与 P95 TPOT 大幅下压。
+    - **多组汇聚 `direct_kway_max_u` 默认上限提升 (`512 -> 1536`)**：消除多 Attention 组层内汇聚在大并发下触发 `u_max > 512` 悄悄回退至 `K×` 展开路径的 5× FFN 性能悬崖，在高并发 `2:1` 跨组场景下实现显著全卡扩展收益。
+    - **C++17 无锁代理 6 桶微秒级剖析器 (`xmesh/xmesh_ibverbs.cpp`)**：新增按需开关 `XMESH_PROFILE_BREAKDOWN=1`（默认关闭零开销），在代理线程内零锁采样输出 `A_attn / A_rtt / A_comb_skew / A_interstep / F_comp / F_wait / F_disp_skew / ib_post` 全链路耗时闭合数据。
 
 ---
 

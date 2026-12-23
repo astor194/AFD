@@ -163,7 +163,7 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     ep_skew_factor: float = 2.5
     enable_supergroup_pingpong: bool = False
     direct_kway_moe: bool = False
-    direct_kway_max_u: int = 512
+    direct_kway_max_u: int = 1536
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
@@ -186,7 +186,7 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
         env_dk = os.environ.get("XMESH_F_DIRECT_KWAY_MOE", "").strip()
         default_dk = (env_dk.lower() in ("1", "true", "yes", "on")) if env_dk else False
         env_dk_max_u = os.environ.get("XMESH_F_DIRECT_KWAY_MAX_U", "").strip()
-        default_dk_max_u = int(env_dk_max_u) if env_dk_max_u else 512
+        default_dk_max_u = int(env_dk_max_u) if env_dk_max_u else 1536
 
         env_rail_aff = os.environ.get("XMESH_RAIL_AFFINITY", "").strip()
         eff_rail_affinity = str(r.get("rail_affinity", env_rail_aff or base.rail_affinity))
@@ -2588,9 +2588,42 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         activation_config=weights.activation_config,
                     )
                     return out_u
+                elif weights.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
+                    from vllm import _custom_ops as ops
+                    from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+                        activation_to_flashinfer_int,
+                    )
+                    from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
+
+                    x_fp4, x_sf = ops.scaled_fp4_quant(
+                        rows_x,
+                        weights.a1_gscale[:1],
+                        is_sf_swizzled_layout=False,
+                    )
+                    flashinfer_cute_dsl_fused_moe_nvfp4(
+                        x=x_fp4,
+                        x_sf=x_sf.view(torch.float8_e4m3fn).unsqueeze(-1),
+                        token_selected_experts=state.unique_e,
+                        token_final_scales=state.unique_w,
+                        w1_weight=weights.w13,
+                        w1_weight_sf=weights.w13_scale,
+                        w1_alpha=weights.g1_alphas,
+                        fc2_input_scale=weights.a2_gscale,
+                        w2_weight=weights.w2,
+                        w2_weight_sf=weights.w2_scale,
+                        w2_alpha=weights.g2_alphas,
+                        num_experts=num_local_e + 1,
+                        top_k=int(self.top_k),
+                        num_local_experts=num_local_e,
+                        local_expert_offset=0,
+                        moe_output=out_u,
+                        activation_type=activation_to_flashinfer_int(MoEActivation.SILU),
+                    )
+                    return out_u
                 else:
                     raise RuntimeError(
-                        f"direct_kway_moe currently supports VLLM_CUTLASS NVFP4 backend (got {weights.nvfp4_backend})"
+                        "direct_kway_moe supports VLLM_CUTLASS and FLASHINFER_CUTEDSL "
+                        f"NVFP4 backends (got {weights.nvfp4_backend})"
                     )
             else:
                 is_nvidia_cuda = bool(rows_x.is_cuda and getattr(torch.version, "hip", None) is None)

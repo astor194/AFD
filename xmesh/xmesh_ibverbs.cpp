@@ -785,6 +785,66 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
     }
     ctx->proxy_ready.store(true, std::memory_order_release);
 
+    const char* prof_env = std::getenv("XMESH_PROFILE_BREAKDOWN");
+    const bool prof_on = (prof_env != nullptr && std::atoi(prof_env) != 0);
+    const char* fp_env = std::getenv("XMESH_PROXY_FAST_POLL");
+    const bool fast_poll = (fp_env != nullptr && std::atoi(fp_env) != 0);
+    std::fprintf(
+        stderr,
+        "[XMESH_PROXY_INIT] rank=%d peers=%d rails=%d mr_mode=%d slots=%d slots_per_mb=%d core=%d prof=%d fast_poll=%d\n",
+        ctx->cfg.local_global_rank, ctx->cfg.num_peers, ctx->cfg.num_rails,
+        ctx->mr_mode, num_slots, slots_per_mb, ctx->proxy_cpu_core_id,
+        prof_on ? 1 : 0, fast_poll ? 1 : 0);
+    std::fflush(stderr);
+
+    // Lightweight per-thread breakdown accumulators (zero-lock, active only when prof_on)
+    uint64_t prof_last_disp_db_ns = 0, prof_last_comb_db_ns = 0;
+    uint64_t prof_last_disp_ready_ns = 0, prof_last_comb_ready_ns = 0;
+    int32_t  prof_last_disp_layer = -1, prof_last_comb_layer = -1;
+    uint64_t prof_a_attn_ns = 0, prof_a_rtt_ns = 0, prof_a_interstep_ns = 0, prof_a_comb_skew_ns = 0;
+    uint64_t prof_f_comp_ns = 0, prof_f_wait_ns = 0, prof_f_interstep_ns = 0, prof_f_disp_skew_ns = 0;
+    uint64_t prof_cnt_a_attn = 0, prof_cnt_a_rtt = 0, prof_cnt_a_inter = 0;
+    uint64_t prof_cnt_f_comp = 0, prof_cnt_f_wait = 0, prof_cnt_f_inter = 0;
+    uint64_t prof_post_ns = 0, prof_cnt_post = 0;
+    int32_t  prof_active_op = -1; // learned on first doorbell for fast_poll
+    int32_t  prof_scan_cursor = 0;
+    uint64_t prof_last_dump_ns = monotonic_ns();
+    auto maybe_dump_prof = [&](uint64_t now_ns) {
+        if (!prof_on) return;
+        uint64_t total_ev = prof_cnt_a_rtt + prof_cnt_f_comp;
+        if (total_ev < 1500 && (now_ns - prof_last_dump_ns) < 5000000000ULL) return;
+        if (total_ev == 0) { prof_last_dump_ns = now_ns; return; }
+        double a_attn_us = prof_cnt_a_attn ? (double)prof_a_attn_ns / (1000.0 * prof_cnt_a_attn) : 0.0;
+        double a_rtt_us  = prof_cnt_a_rtt  ? (double)prof_a_rtt_ns  / (1000.0 * prof_cnt_a_rtt)  : 0.0;
+        double a_cskew_us = prof_cnt_a_rtt ? (double)prof_a_comb_skew_ns / (1000.0 * prof_cnt_a_rtt) : 0.0;
+        double a_inter_ms = prof_cnt_a_inter ? (double)prof_a_interstep_ns / (1e6 * prof_cnt_a_inter) : 0.0;
+        double f_comp_us = prof_cnt_f_comp ? (double)prof_f_comp_ns / (1000.0 * prof_cnt_f_comp) : 0.0;
+        double f_wait_us = prof_cnt_f_wait ? (double)prof_f_wait_ns / (1000.0 * prof_cnt_f_wait) : 0.0;
+        double f_dskew_us = prof_cnt_f_comp ? (double)prof_f_disp_skew_ns / (1000.0 * prof_cnt_f_comp) : 0.0;
+        double f_inter_ms = prof_cnt_f_inter ? (double)prof_f_interstep_ns / (1e6 * prof_cnt_f_inter) : 0.0;
+        double post_us = prof_cnt_post ? (double)prof_post_ns / (1000.0 * prof_cnt_post) : 0.0;
+        std::fprintf(
+            stderr,
+            "[XMESH_PROF] rank=%d n_a=%llu n_f=%llu | "
+            "A_attn=%.1fus(75L=%.2fms) A_rtt=%.1fus(75L=%.2fms) A_comb_skew=%.1fus(75L=%.2fms) A_interstep=%.2fms(n=%llu) | "
+            "F_comp=%.1fus(75L=%.2fms) F_wait=%.1fus(75L=%.2fms) F_disp_skew=%.1fus(75L=%.2fms) F_interstep=%.2fms(n=%llu) | "
+            "ib_post=%.1fus\n",
+            ctx->cfg.local_global_rank,
+            (unsigned long long)prof_cnt_a_rtt, (unsigned long long)prof_cnt_f_comp,
+            a_attn_us, a_attn_us * 0.075, a_rtt_us, a_rtt_us * 0.075,
+            a_cskew_us, a_cskew_us * 0.075, a_inter_ms, (unsigned long long)prof_cnt_a_inter,
+            f_comp_us, f_comp_us * 0.075, f_wait_us, f_wait_us * 0.075,
+            f_dskew_us, f_dskew_us * 0.075, f_inter_ms, (unsigned long long)prof_cnt_f_inter,
+            post_us);
+        std::fflush(stderr);
+        prof_a_attn_ns = prof_a_rtt_ns = prof_a_interstep_ns = prof_a_comb_skew_ns = 0;
+        prof_f_comp_ns = prof_f_wait_ns = prof_f_interstep_ns = prof_f_disp_skew_ns = 0;
+        prof_cnt_a_attn = prof_cnt_a_rtt = prof_cnt_a_inter = 0;
+        prof_cnt_f_comp = prof_cnt_f_wait = prof_cnt_f_inter = 0;
+        prof_post_ns = prof_cnt_post = 0;
+        prof_last_dump_ns = now_ns;
+    };
+
 #ifdef __linux__
     std::vector<std::vector<PendingWrDesc>> qp_wr_batches;
     if (!ctx->is_mock) {
@@ -857,7 +917,14 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
         // 3. Scan send_doorbells[0 .. 2*max_mb*slots_per_mb - 1]
         bool any_new_doorbell = false;
-        for (int32_t s = 0; s < num_slots; ++s) {
+        int32_t scan_begin = 0;
+        int32_t scan_end = num_slots;
+        if (fast_poll && prof_active_op >= 0 && (loop_tick & 255u) != 0) {
+            int32_t op_span = max_mb * slots_per_mb;
+            scan_begin = prof_active_op * op_span;
+            scan_end = scan_begin + op_span;
+        }
+        for (int32_t s = scan_begin; s < scan_end; ++s) {
             xmesh_doorbell_slot_t& db = ctx->proxy_send_doorbells[s];
             uint32_t cur_go = __atomic_load_n(&db.go_seq, __ATOMIC_ACQUIRE);
             if (cur_go == last_go_seq[(size_t)s]) continue;
@@ -882,6 +949,35 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 : 0;
 
             const int32_t num_peers = std::min(ctx->cfg.num_peers, (int32_t)XMESH_MAX_DOORBELL_PEERS);
+            if (prof_active_op < 0) prof_active_op = op_type;
+            prof_scan_cursor = s;
+            if (prof_on) {
+                uint64_t db_now = monotonic_ns();
+                if (op_type == XMESH_OP_DISPATCH) {
+                    if (prof_last_comb_ready_ns > 0 && db_now > prof_last_comb_ready_ns) {
+                        uint64_t dt = db_now - prof_last_comb_ready_ns;
+                        if (layer_id > prof_last_comb_layer && dt < 200000000ULL) {
+                            prof_a_attn_ns += dt;
+                            prof_cnt_a_attn++;
+                        } else if (layer_id <= prof_last_comb_layer && dt < 500000000ULL) {
+                            prof_a_interstep_ns += dt;
+                            prof_cnt_a_inter++;
+                        }
+                    }
+                    prof_last_disp_db_ns = db_now;
+                    prof_last_disp_layer = layer_id;
+                } else {
+                    if (prof_last_disp_ready_ns > 0 && layer_id == prof_last_disp_layer && db_now > prof_last_disp_ready_ns) {
+                        uint64_t dt = db_now - prof_last_disp_ready_ns;
+                        if (dt < 200000000ULL) {
+                            prof_f_comp_ns += dt;
+                            prof_cnt_f_comp++;
+                        }
+                    }
+                    prof_last_comb_db_ns = db_now;
+                    prof_last_comb_layer = layer_id;
+                }
+            }
 
             if (ctx->is_mock) {
                 const bool filter_combine =
@@ -1027,7 +1123,9 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 for (int32_t r = 0; r < R; ++r) {
                     auto& batch = qp_wr_batches[(size_t)p * (size_t)R + (size_t)r];
                     if (!batch.empty()) {
+                        uint64_t _tp0 = prof_on ? monotonic_ns() : 0ULL;
                         int rc = post_chained_rdma_writes(ctx, p, r, batch.data(), (int)batch.size());
+                        if (prof_on) { prof_post_ns += (monotonic_ns() - _tp0); prof_cnt_post++; }
                         batch.clear();
                         if (rc != XMESH_OK) {
                             ctx->v2_stats.proxy_async_faults++;
@@ -1041,7 +1139,13 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
         // 4. Real IB CQ polling + async event monitoring
         if (!ctx->is_mock) {
-            if ((loop_tick & 63u) == 0) {
+            if (prof_on && any_new_doorbell) {
+                uint64_t t_post1 = monotonic_ns();
+                // t_post0 was scoped above; approximate via post call below if needed
+                (void)t_post1;
+            }
+            const uint64_t async_ev_mask = fast_poll ? 4095u : 63u;
+            if ((loop_tick & async_ev_mask) == 0) {
                 int ev_rc = check_async_ib_events(ctx);
                 if (ev_rc != XMESH_OK) {
                     ctx->v2_stats.proxy_async_faults++;
@@ -1105,6 +1209,40 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                         clear_wd(s);
                         if (op == XMESH_OP_COMBINE) {
                             clear_wd((XMESH_OP_DISPATCH * max_mb + mb) * slots_per_mb + layer_slot);
+                        }
+                        if (prof_on) {
+                            uint64_t wk_now = monotonic_ns();
+                            if (op == XMESH_OP_COMBINE) {
+                                if (prof_last_disp_db_ns > 0 && matched_layer == prof_last_disp_layer && wk_now > prof_last_disp_db_ns) {
+                                    uint64_t dt = wk_now - prof_last_disp_db_ns;
+                                    if (dt < 200000000ULL) {
+                                        prof_a_rtt_ns += dt;
+                                        prof_cnt_a_rtt++;
+                                        if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
+                                            prof_a_comb_skew_ns += (wk_now - partial_ns);
+                                        }
+                                    }
+                                }
+                                prof_last_comb_ready_ns = wk_now;
+                                prof_last_comb_layer = matched_layer;
+                            } else {
+                                if (prof_last_comb_db_ns > 0 && wk_now > prof_last_comb_db_ns) {
+                                    uint64_t dt = wk_now - prof_last_comb_db_ns;
+                                    if (matched_layer > prof_last_comb_layer && dt < 200000000ULL) {
+                                        prof_f_wait_ns += dt;
+                                        prof_cnt_f_wait++;
+                                    } else if (matched_layer <= prof_last_comb_layer && dt < 500000000ULL) {
+                                        prof_f_interstep_ns += dt;
+                                        prof_cnt_f_inter++;
+                                    }
+                                }
+                                if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
+                                    prof_f_disp_skew_ns += (wk_now - partial_ns);
+                                }
+                                prof_last_disp_ready_ns = wk_now;
+                                prof_last_disp_layer = matched_layer;
+                            }
+                            maybe_dump_prof(wk_now);
                         }
                         did_work = true;
                     } else if (partial) {
