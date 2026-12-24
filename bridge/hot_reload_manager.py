@@ -100,6 +100,8 @@ RUNG_2_KERNEL_MODULE_KEYS: frozenset[str] = frozenset(
         "triton_kernel_module",
         "epilogue_kernel_module",
         "pack_unpack_kernel_module",
+        "fused_unpack_nvfp4",
+        "pack_combine_v2",
     }
 )
 

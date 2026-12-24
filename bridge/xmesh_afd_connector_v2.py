@@ -164,6 +164,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
     enable_supergroup_pingpong: bool = False
     direct_kway_moe: bool = False
     direct_kway_max_u: int = 1536
+    fused_unpack_nvfp4: bool = False
+    pack_combine_v2: bool = False
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any] | None) -> "XMeshAFDExtraInfoV2":
@@ -187,6 +189,10 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
         default_dk = (env_dk.lower() in ("1", "true", "yes", "on")) if env_dk else False
         env_dk_max_u = os.environ.get("XMESH_F_DIRECT_KWAY_MAX_U", "").strip()
         default_dk_max_u = int(env_dk_max_u) if env_dk_max_u else 1536
+        env_fused_nvfp4 = os.environ.get("XMESH_F_FUSED_UNPACK_NVFP4", "").strip()
+        default_fused_nvfp4 = (env_fused_nvfp4.lower() in ("1", "true", "yes", "on")) if env_fused_nvfp4 else False
+        env_pack_v2 = os.environ.get("XMESH_F_PACK_COMBINE_V2", "").strip()
+        default_pack_v2 = (env_pack_v2.lower() in ("1", "true", "yes", "on")) if env_pack_v2 else False
 
         env_rail_aff = os.environ.get("XMESH_RAIL_AFFINITY", "").strip()
         eff_rail_affinity = str(r.get("rail_affinity", env_rail_aff or base.rail_affinity))
@@ -246,6 +252,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
             enable_supergroup_pingpong=bool(r.get("enable_supergroup_pingpong", default_sg)),
             direct_kway_moe=bool(r.get("direct_kway_moe", default_dk)),
             direct_kway_max_u=max(1, int(r.get("direct_kway_max_u", default_dk_max_u))),
+            fused_unpack_nvfp4=bool(r.get("fused_unpack_nvfp4", default_fused_nvfp4)),
+            pack_combine_v2=bool(r.get("pack_combine_v2", default_pack_v2)),
         )
 
     def to_mapping(self) -> dict[str, Any]:
@@ -275,6 +283,8 @@ class XMeshAFDExtraInfoV2(XMeshAFDExtraInfo):
                 "enable_supergroup_pingpong": self.enable_supergroup_pingpong,
                 "direct_kway_moe": self.direct_kway_moe,
                 "direct_kway_max_u": self.direct_kway_max_u,
+                "fused_unpack_nvfp4": self.fused_unpack_nvfp4,
+                "pack_combine_v2": self.pack_combine_v2,
             }
         )
         return out
@@ -1099,6 +1109,9 @@ class XMeshTransferStateV2(XMeshTransferState):
     is_direct_kway: bool = False
     unique_e: Any = None
     unique_w: Any = None
+    deferred_recv_ring: Any = None
+    deferred_wire_id: int = 0
+    deferred_num_local_e: int = 0
 
 
 def static_grouped_swiglu_moe(
@@ -1371,6 +1384,17 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             {"ready_seq": 0, "matched_layer_id": 0, "error_code": 0}
             for _ in range(max(1, self.extra_v2.max_microbatches) * 2)
         ]
+        self._hot_reload_epoch: int = 0
+        self._hot_reload_tx_snapshots: dict[str, dict[str, Any]] = {}
+        self._hot_reload_server: Any = None
+        self._hot_reload_thread: Any = None
+        self._hot_reload_applied_count: int = 0
+        self._hot_reload_fused_calls: int = 0
+        self._hot_reload_pack_v2_calls: int = 0
+        if self.is_ffn:
+            hr_base = int(os.environ.get("XMESH_HOT_RELOAD_PORT_BASE", "0") or "0")
+            if hr_base > 0:
+                self._start_hot_reload_agent(hr_base + int(self.role_rank))
 
     @property
     def route_epoch(self) -> int:
@@ -1644,6 +1668,8 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     "scratch_expert_cursors": torch.zeros((num_local_e,), dtype=torch.int32, device=dev),
                     "reduce_sink": torch.zeros((u_cap + 1, self.hidden_size), dtype=torch.bfloat16, device=dev),
                     "direct_out_u": torch.zeros((u_cap, self.hidden_size), dtype=torch.bfloat16, device=dev),
+                    "direct_x_fp4": torch.zeros((u_cap, self.hidden_size // 2), dtype=torch.uint8, device=dev),
+                    "direct_x_sf": torch.zeros((u_cap, self.hidden_size // 16), dtype=torch.uint8, device=dev),
                     "direct_ws13": None,
                     "direct_ws2": None,
                     "token_row_map": torch.full((u_cap, self.top_k), -1, dtype=torch.int32, device=dev),
@@ -2298,6 +2324,41 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 and hasattr(_xgk, "xmesh_f_unpack_direct")
             )
             if use_direct_kway:
+                use_fused_nvfp4 = (
+                    bool(self.extra_v2.fused_unpack_nvfp4)
+                    and wire_id == WIRE_FP8_BLK128
+                    and self.hidden_size % 128 == 0
+                    and hasattr(_xgk, "xmesh_f_unpack_direct_to_nvfp4")
+                )
+                if use_fused_nvfp4:
+                    state = XMeshTransferStateV2(
+                        stage_idx=stage_idx,
+                        layer_idx=layer_idx,
+                        peer_token_counts=toks_meta,
+                        peer_local_tok_indices=[],
+                        row_token_map=None,
+                        row_topk_weights=st_bufs["scratch_unique_w"][:u_max],
+                        recv_count_psum=st_bufs["recv_count_psum"],
+                        num_unique_tokens=u_max,
+                        expanded_x=st_bufs["scratch_unique_x"][:u_max],
+                        row_expert_slot=None,
+                        peer_offsets=st_bufs["peer_offsets"],
+                        peer_tokens_tensor=pt_t,
+                        max_unique_tokens=u_max,
+                        token_row_map=None,
+                        is_direct_kway=True,
+                        unique_e=st_bufs["scratch_unique_e"][:u_max],
+                        unique_w=st_bufs["scratch_unique_w"][:u_max],
+                        deferred_recv_ring=recv_ring,
+                        deferred_wire_id=wire_id,
+                        deferred_num_local_e=num_local_e,
+                    )
+                    md = AFDTransferMetadata.create_ffn_metadata(layer_idx=layer_idx, stage_idx=stage_idx, seq_lens=toks_meta)
+                    return AFDA2FTransferPayload(
+                        hidden_states=st_bufs["scratch_unique_x"][:u_max],
+                        context=AFDTransferContext(metadata=md, states=state),
+                        topk_weights=st_bufs["scratch_unique_w"][:u_max],
+                    )
                 unp_direct = _xgk.xmesh_f_unpack_direct(
                     recv_ring,
                     pt_t,
@@ -2534,6 +2595,28 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     expert_map[-1] = -1
 
                 if weights.nvfp4_backend == NvFp4MoeBackend.VLLM_CUTLASS:
+                    if state.deferred_recv_ring is not None:
+                        unp_fb = _xgk.xmesh_f_unpack_direct(
+                            state.deferred_recv_ring,
+                            state.peer_tokens_tensor,
+                            self._gpu_global_to_local_slot,
+                            mb_id=state.stage_idx,
+                            op_type=0,
+                            hidden_size=self.hidden_size,
+                            top_k=self.top_k,
+                            num_local_experts=state.deferred_num_local_e or num_local_e,
+                            max_unique_tokens=u_max,
+                            wire_dtype=state.deferred_wire_id,
+                            out_unique_x=st_bufs["scratch_unique_x"][:u_max] if st_bufs is not None else None,
+                            out_unique_e=st_bufs["scratch_unique_e"][:u_max] if st_bufs is not None else None,
+                            out_unique_w=st_bufs["scratch_unique_w"][:u_max] if st_bufs is not None else None,
+                            out_peer_offsets=st_bufs["peer_offsets"] if st_bufs is not None else None,
+                            out_num_unique=st_bufs["num_unique"] if st_bufs is not None else None,
+                        )
+                        rows_x = unp_fb["unique_x"]
+                        state.unique_e = unp_fb["unique_e"]
+                        state.unique_w = unp_fb["unique_w"]
+                        state.deferred_recv_ring = None
                     req_rows = u_max * int(self.top_k)
                     ws13_cols = max(2 * inter_sz, self.hidden_size)
                     is_capturing = bool(
@@ -2589,17 +2672,44 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     )
                     return out_u
                 elif weights.nvfp4_backend == NvFp4MoeBackend.FLASHINFER_CUTEDSL:
-                    from vllm import _custom_ops as ops
                     from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
                         activation_to_flashinfer_int,
                     )
                     from vllm.utils.flashinfer import flashinfer_cute_dsl_fused_moe_nvfp4
 
-                    x_fp4, x_sf = ops.scaled_fp4_quant(
-                        rows_x,
-                        weights.a1_gscale[:1],
-                        is_sf_swizzled_layout=False,
-                    )
+                    if state.deferred_recv_ring is not None and hasattr(_xgk, "xmesh_f_unpack_direct_to_nvfp4"):
+                        unp_fp4 = _xgk.xmesh_f_unpack_direct_to_nvfp4(
+                            state.deferred_recv_ring,
+                            state.peer_tokens_tensor,
+                            self._gpu_global_to_local_slot,
+                            weights.a1_gscale[:1],
+                            mb_id=state.stage_idx,
+                            op_type=0,
+                            hidden_size=self.hidden_size,
+                            top_k=self.top_k,
+                            num_local_experts=state.deferred_num_local_e or num_local_e,
+                            max_unique_tokens=u_max,
+                            out_x_fp4=st_bufs["direct_x_fp4"][:u_max] if st_bufs is not None else None,
+                            out_x_sf=st_bufs["direct_x_sf"][:u_max] if st_bufs is not None else None,
+                            out_unique_e=st_bufs["scratch_unique_e"][:u_max] if st_bufs is not None else None,
+                            out_unique_w=st_bufs["scratch_unique_w"][:u_max] if st_bufs is not None else None,
+                            out_peer_offsets=st_bufs["peer_offsets"] if st_bufs is not None else None,
+                            out_num_unique=st_bufs["num_unique"] if st_bufs is not None else None,
+                        )
+                        x_fp4 = unp_fp4["x_fp4"]
+                        x_sf = unp_fp4["x_sf"]
+                        state.unique_e = unp_fp4["unique_e"]
+                        state.unique_w = unp_fp4["unique_w"]
+                        state.deferred_recv_ring = None
+                        self._hot_reload_fused_calls += 1
+                    else:
+                        from vllm import _custom_ops as ops
+
+                        x_fp4, x_sf = ops.scaled_fp4_quant(
+                            rows_x,
+                            weights.a1_gscale[:1],
+                            is_sf_swizzled_layout=False,
+                        )
                     flashinfer_cute_dsl_fused_moe_nvfp4(
                         x=x_fp4,
                         x_sf=x_sf.view(torch.float8_e4m3fn).unsqueeze(-1),
@@ -2813,16 +2923,29 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 if not self._static_f_pnb_send:
                     self._init_static_graph_buffers()
                 comb_stride = _xgk.get_wire_token_stride(wire_id, self.hidden_size, 0)
-                pt, pnb = _xgk.xmesh_f_pack_combine_direct(
-                    ffn_output if ffn_output.is_contiguous() else ffn_output.contiguous(),
-                    state.peer_tokens_tensor,
-                    state.peer_offsets,
-                    send_ring,
-                    mb_id=state.stage_idx,
-                    wire_dtype=wire_id,
-                    out_peer_nbytes=self._static_f_pnb_send[state.stage_idx],
-                    skip_nbytes_compute=True,
-                )
+                if bool(self.extra_v2.pack_combine_v2) and hasattr(_xgk, "xmesh_f_pack_combine_direct_v2"):
+                    pt, pnb = _xgk.xmesh_f_pack_combine_direct_v2(
+                        ffn_output if ffn_output.is_contiguous() else ffn_output.contiguous(),
+                        state.peer_tokens_tensor,
+                        state.peer_offsets,
+                        send_ring,
+                        mb_id=state.stage_idx,
+                        wire_dtype=wire_id,
+                        out_peer_nbytes=self._static_f_pnb_send[state.stage_idx],
+                        skip_nbytes_compute=True,
+                    )
+                    self._hot_reload_pack_v2_calls += 1
+                else:
+                    pt, pnb = _xgk.xmesh_f_pack_combine_direct(
+                        ffn_output if ffn_output.is_contiguous() else ffn_output.contiguous(),
+                        state.peer_tokens_tensor,
+                        state.peer_offsets,
+                        send_ring,
+                        mb_id=state.stage_idx,
+                        wire_dtype=wire_id,
+                        out_peer_nbytes=self._static_f_pnb_send[state.stage_idx],
+                        skip_nbytes_compute=True,
+                    )
                 _xgk.xmesh_gpu_ring_doorbell(
                     self.graph_proxy,
                     1,
@@ -2923,6 +3046,8 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
             "enable_lookahead_t1": self.enable_lookahead_t1,
             "direct_kway_moe": self.extra_v2.direct_kway_moe,
             "direct_kway_max_u": self.extra_v2.direct_kway_max_u,
+            "fused_unpack_nvfp4": self.extra_v2.fused_unpack_nvfp4,
+            "pack_combine_v2": self.extra_v2.pack_combine_v2,
             "route_epoch": self.route_epoch,
             "wire_bytes_sent": self._wire_bytes_sent,
             "wire_bytes_recv": self._wire_bytes_recv,
@@ -2957,6 +3082,24 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 }
         return out
 
+    def _get_resident_state_pointers(self) -> dict[str, int]:
+        """Return raw GPU memory addresses of long-lived State Units to prove zero reallocation."""
+        ptrs: dict[str, int] = {}
+        if self._gpu_global_to_local_slot is not None and hasattr(self._gpu_global_to_local_slot, "data_ptr"):
+            ptrs["g2l_table_ptr"] = int(self._gpu_global_to_local_slot.data_ptr())
+        if self._static_f_scratch_per_stage:
+            s0 = self._static_f_scratch_per_stage[0]
+            for k in ("direct_out_u", "direct_x_fp4", "direct_x_sf"):
+                t = s0.get(k)
+                if t is not None and hasattr(t, "data_ptr"):
+                    ptrs[f"scratch_{k}_ptr"] = int(t.data_ptr())
+        if self._comm is not None:
+            for attr in ("_recv_gpu_buf", "_send_gpu_buf"):
+                t = getattr(self._comm, attr, None)
+                if t is not None and hasattr(t, "data_ptr"):
+                    ptrs[f"rdma_mr{attr}_ptr"] = int(t.data_ptr())
+        return ptrs
+
     def apply_hot_reload_rung0(self, updates: Mapping[str, Any]) -> dict[str, Any]:
         """
         RSInfer-inspired Rung 0 zero-pause parameter hot-reload without freeing resident
@@ -2979,12 +3122,147 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         cur_dict.update(updates)
         self.extra_v2 = XMeshAFDExtraInfoV2.from_mapping(cur_dict)
         self._hot_reload_epoch = int(getattr(self, "_hot_reload_epoch", 0)) + 1
+        self._hot_reload_applied_count += 1
         return {
             "epoch": self._hot_reload_epoch,
             "rung": int(rung),
             "previous": prev,
             "applied": dict(updates),
+            "state_unit_ptrs": self._get_resident_state_pointers(),
         }
+
+    def apply_hot_reload_updates(self, updates: Mapping[str, Any]) -> dict[str, Any]:
+        """Apply Rung 0 (params) or Rung 2 (Triton kernel switch / module reload) without freeing State Units."""
+        import importlib
+        from hot_reload_manager import ReloadRung, derive_minimal_rung
+
+        rung = derive_minimal_rung(set(updates.keys()))
+        if rung > ReloadRung.RUNG_2_KERNEL_MODULE:
+            raise ValueError(f"Live connector hot-reload supports Rungs 0-2 (got {rung.name})")
+        prev_map = self.extra_v2.to_mapping()
+        cur_dict = dict(prev_map)
+        reload_mod = False
+        for k, v in updates.items():
+            if k in ("triton_kernel_module", "kernel_module", "pack_unpack_kernel_module"):
+                reload_mod = bool(v)
+            elif k in cur_dict:
+                cur_dict[k] = v
+        if reload_mod and _xgk is not None:
+            importlib.reload(_xgk)
+        self.extra_v2 = XMeshAFDExtraInfoV2.from_mapping(cur_dict)
+        self._hot_reload_epoch = int(getattr(self, "_hot_reload_epoch", 0)) + 1
+        self._hot_reload_applied_count += 1
+        return {
+            "epoch": self._hot_reload_epoch,
+            "rung": int(rung),
+            "applied": dict(updates),
+            "reloaded_kernel_module": reload_mod,
+            "state_unit_ptrs": self._get_resident_state_pointers(),
+        }
+
+    def _start_hot_reload_agent(self, port: int) -> None:
+        """Start lightweight localhost HTTP 2PC control agent for live multi-rank hot-reload."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        conn = self
+
+        class _HRHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def _send(self, code: int, obj: dict[str, Any]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path == "/status":
+                    self._send(
+                        200,
+                        {
+                            "ok": True,
+                            "rank": conn.role_rank,
+                            "epoch": conn._hot_reload_epoch,
+                            "direct_kway_max_u": conn.extra_v2.direct_kway_max_u,
+                            "fused_unpack_nvfp4": conn.extra_v2.fused_unpack_nvfp4,
+                            "pack_combine_v2": conn.extra_v2.pack_combine_v2,
+                            "fused_calls": conn._hot_reload_fused_calls,
+                            "pack_v2_calls": conn._hot_reload_pack_v2_calls,
+                            "applied_count": conn._hot_reload_applied_count,
+                            "state_unit_ptrs": conn._get_resident_state_pointers(),
+                        },
+                    )
+                    return
+                self._send(404, {"ok": False, "error": "not_found"})
+
+            def do_POST(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0") or "0")
+                body = json.loads(self.rfile.read(clen).decode("utf-8")) if clen > 0 else {}
+                tx_id = str(body.get("tx_id", "default"))
+                updates = dict(body.get("updates") or {})
+                inject_fail = str(body.get("inject_fail_phase", ""))
+                try:
+                    if self.path == "/tx/prepare":
+                        if inject_fail == "prepare":
+                            raise RuntimeError("injected_prepare_failure")
+                        from hot_reload_manager import derive_minimal_rung
+
+                        rung = derive_minimal_rung(set(updates.keys()))
+                        conn._hot_reload_tx_snapshots[tx_id] = {
+                            "epoch": conn._hot_reload_epoch,
+                            "extra_map": conn.extra_v2.to_mapping(),
+                            "ptrs": conn._get_resident_state_pointers(),
+                            "updates": updates,
+                        }
+                        self._send(200, {"ok": True, "rank": conn.role_rank, "rung": int(rung), "ptrs": conn._hot_reload_tx_snapshots[tx_id]["ptrs"]})
+                    elif self.path == "/tx/drain":
+                        if inject_fail == "drain":
+                            raise RuntimeError("injected_drain_failure")
+                        self._send(200, {"ok": True, "rank": conn.role_rank, "drained": True})
+                    elif self.path == "/tx/apply":
+                        if inject_fail == "apply":
+                            raise RuntimeError("injected_apply_failure")
+                        snap = conn._hot_reload_tx_snapshots.get(tx_id)
+                        eff_updates = updates if updates else (snap["updates"] if snap else {})
+                        res = conn.apply_hot_reload_updates(eff_updates)
+                        self._send(200, {"ok": True, "rank": conn.role_rank, **res})
+                    elif self.path == "/tx/verify":
+                        if inject_fail == "verify":
+                            raise RuntimeError("injected_verify_failure")
+                        snap = conn._hot_reload_tx_snapshots.get(tx_id) or {}
+                        cur_ptrs = conn._get_resident_state_pointers()
+                        prev_ptrs = snap.get("ptrs") or {}
+                        ptrs_intact = all(cur_ptrs.get(k) == v for k, v in prev_ptrs.items())
+                        if not ptrs_intact:
+                            raise RuntimeError(f"state_unit_pointer_changed: prev={prev_ptrs} cur={cur_ptrs}")
+                        self._send(200, {"ok": True, "rank": conn.role_rank, "ptrs_intact": True, "ptrs": cur_ptrs})
+                    elif self.path == "/tx/commit":
+                        conn._hot_reload_tx_snapshots.pop(tx_id, None)
+                        self._send(200, {"ok": True, "rank": conn.role_rank, "epoch": conn._hot_reload_epoch})
+                    elif self.path == "/tx/rollback":
+                        snap = conn._hot_reload_tx_snapshots.pop(tx_id, None)
+                        if snap is not None:
+                            conn.extra_v2 = XMeshAFDExtraInfoV2.from_mapping(snap["extra_map"])
+                            conn._hot_reload_epoch = int(snap["epoch"])
+                        self._send(200, {"ok": True, "rank": conn.role_rank, "epoch": conn._hot_reload_epoch, "rolled_back": snap is not None})
+                    else:
+                        self._send(404, {"ok": False, "error": "unknown_path"})
+                except Exception as exc:
+                    self._send(500, {"ok": False, "rank": conn.role_rank, "error": str(exc)})
+
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", int(port)), _HRHandler)
+            t = threading.Thread(target=srv.serve_forever, name=f"xmesh-hr-r{self.role_rank}", daemon=True)
+            t.start()
+            self._hot_reload_server = srv
+            self._hot_reload_thread = t
+            print(f"[XMeshAFDConnectorV2] HotReload 2PC HTTP agent listening on 127.0.0.1:{port} (rank={self.role_rank})", flush=True)
+        except Exception as exc:
+            print(f"[XMeshAFDConnectorV2] WARN: failed to start HotReload agent on port {port}: {exc}", flush=True)
 
     def synchronize_lanes(self) -> None:
         if self.graph_mode and self.graph_proxy is not None:

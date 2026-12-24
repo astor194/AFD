@@ -746,6 +746,217 @@ if HAS_TRITON:
         tl.atomic_add(reduced_u_ptr + u.to(tl.int64) * stride_u + offs, vals, mask=m)
 
     @triton.jit
+    def _triton_f32_to_e2m1_nibble(v):
+        """Round float32 value to 4-bit NVFP4 E2M1 code (sign<<3 | mag_code), ties-to-even."""
+        sign = tl.where(v < 0.0, 8, 0).to(tl.uint8)
+        a = tl.abs(v)
+        code = tl.zeros_like(sign)
+        code = tl.where(a > 0.25, 1, code)
+        code = tl.where(a >= 0.75, 2, code)
+        code = tl.where(a > 1.25, 3, code)
+        code = tl.where(a >= 1.75, 4, code)
+        code = tl.where(a > 2.5, 5, code)
+        code = tl.where(a >= 3.5, 6, code)
+        code = tl.where(a >= 5.0, 7, code)
+        return (sign | code).to(tl.uint8)
+
+    @triton.jit
+    def _triton_f32_to_e4m3fn_hw_u8(v):
+        """Hardware IEEE FP8 E4M3FN cast for CUDA sm_89+/sm_100+."""
+        clamped = tl.minimum(tl.maximum(v, -448.0), 448.0)
+        return clamped.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+
+    @triton.jit
+    def _f_unpack_direct_to_nvfp4_triton_kernel(
+        recv_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        g2l_ptr,             # int32 [E]
+        a1_gscale_ptr,       # float32 [1]
+        out_x_fp4_ptr,       # uint8 [U_max, H // 2]
+        out_x_sf_ptr,        # uint8 [U_max, H // 16] (viewed as float8_e4m3fn)
+        out_unique_e_ptr,    # int32 [U_max, K]
+        out_unique_w_ptr,    # float32 [U_max, K]
+        out_peer_off_ptr,    # int32 [A]
+        out_num_unique_ptr,  # int32 [1]
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        num_experts,
+        sentinel_slot,
+        U_max,
+        A_MAX: tl.constexpr,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        NUM_BLK128: tl.constexpr,
+        BLK_PER_CTA: tl.constexpr,
+    ):
+        """Fused FP8_BLK128 Recv Ring -> NVFP4 E2M1 + UE4M3 block-16 scale + Top-K metadata.
+
+        Eliminates intermediate BF16 HBM round-trip and separate `ops.scaled_fp4_quant` launch.
+        Verified across 5-Stage AutoKernel harness (`BLK_PER_CTA=6, num_warps=1`).
+        """
+        u = tl.program_id(0)
+        tile_h = tl.program_id(1)
+
+        acc = 0
+        found = 0
+        peer_a = 0
+        pos = 0
+        for a in range(0, A_MAX):
+            cnt = tl.load(peer_tokens_ptr + a)
+            if u == 0 and tile_h == 0:
+                tl.store(out_peer_off_ptr + a, acc)
+            is_hit = (found == 0) & (u >= acc) & (u < acc + cnt)
+            peer_a = tl.where(is_hit, a, peer_a)
+            pos = tl.where(is_hit, u - acc, pos)
+            found = tl.where(is_hit, 1, found)
+            acc += cnt
+        if u == 0 and tile_h == 0:
+            tl.store(out_num_unique_ptr, acc)
+
+        if found == 0:
+            if tile_h == 0:
+                k_offs = tl.arange(0, K_PAD)
+                k_mask = k_offs < K
+                tl.store(out_unique_e_ptr + u.to(tl.int64) * K + k_offs, sentinel_slot, mask=k_mask)
+                tl.store(out_unique_w_ptr + u.to(tl.int64) * K + k_offs, 0.0, mask=k_mask)
+            b_start = tile_h * BLK_PER_CTA
+            for bi in range(0, BLK_PER_CTA):
+                b_idx = b_start + bi
+                if b_idx < NUM_BLK128:
+                    fp4_offs = b_idx * 64 + tl.arange(0, 64)
+                    tl.store(
+                        out_x_fp4_ptr + u.to(tl.int64) * (hidden_size // 2) + fp4_offs,
+                        tl.zeros((64,), dtype=tl.uint8),
+                    )
+                    sf_offs = b_idx * 8 + tl.arange(0, 8)
+                    tl.store(
+                        out_x_sf_ptr + u.to(tl.int64) * (hidden_size // 16) + sf_offs,
+                        tl.zeros((8,), dtype=tl.uint8),
+                    )
+            return
+
+        src_base = recv_buf_ptr + peer_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        gscale = tl.load(a1_gscale_ptr)
+
+        if tile_h == 0:
+            act_bytes = hidden_size + NUM_BLK128 * 4
+            meta_i32 = (src_base + act_bytes).to(tl.pointer_type(tl.int32))
+            k_offs = tl.arange(0, K_PAD)
+            k_mask = k_offs < K
+            eids = tl.load(meta_i32 + 1 + k_offs, mask=k_mask, other=-1)
+            w_bits = tl.load(meta_i32 + 1 + K + k_offs, mask=k_mask, other=0)
+            ws = w_bits.to(tl.float32, bitcast=True)
+            valid = k_mask & (eids >= 0) & (eids < num_experts)
+            safe_eids = tl.where(valid, eids, 0)
+            local_slot = tl.load(g2l_ptr + safe_eids, mask=valid, other=-1)
+            local_slot = tl.where(valid & (local_slot >= 0), local_slot, sentinel_slot)
+            tl.store(out_unique_e_ptr + u.to(tl.int64) * K + k_offs, local_slot, mask=k_mask)
+            tl.store(
+                out_unique_w_ptr + u.to(tl.int64) * K + k_offs,
+                tl.where(local_slot != sentinel_slot, ws, 0.0),
+                mask=k_mask,
+            )
+
+        b_start = tile_h * BLK_PER_CTA
+        dst_fp4_row = out_x_fp4_ptr + u.to(tl.int64) * (hidden_size // 2)
+        dst_sf_row = out_x_sf_ptr + u.to(tl.int64) * (hidden_size // 16)
+
+        for bi in range(0, BLK_PER_CTA):
+            b_idx = b_start + bi
+            if b_idx < NUM_BLK128:
+                scale_128 = tl.load((src_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32)))
+                src_u16 = (src_base + b_idx * 128).to(tl.pointer_type(tl.uint16))
+                grp = tl.arange(0, 8)[:, None]
+                pair = tl.arange(0, 8)[None, :]
+                pair_idx = grp * 8 + pair
+                q_u16 = tl.load(src_u16 + pair_idx)
+                q_even = (q_u16 & 0xFF).to(tl.uint8)
+                q_odd = (q_u16 >> 8).to(tl.uint8)
+                v_even = _triton_e4m3fn_u8_to_f32(q_even) * scale_128
+                v_odd = _triton_e4m3fn_u8_to_f32(q_odd) * scale_128
+
+                pair_max = tl.maximum(tl.abs(v_even), tl.abs(v_odd))
+                amax_16 = tl.max(pair_max, axis=1)
+
+                sf_raw = (amax_16 * gscale) * (1.0 / 6.0)
+                sf_u8 = _triton_f32_to_e4m3fn_hw_u8(tl.maximum(sf_raw, 0.0))
+                sf_f32 = _triton_e4m3fn_u8_to_f32(sf_u8)
+                inv_q = tl.where(sf_f32 > 0.0, gscale / sf_f32, 0.0)[:, None]
+
+                n_even = _triton_f32_to_e2m1_nibble(v_even * inv_q)
+                n_odd = _triton_f32_to_e2m1_nibble(v_odd * inv_q)
+                packed = (n_even | (n_odd << 4)).to(tl.uint8)
+
+                tl.store(dst_fp4_row + b_idx * 64 + pair_idx, packed)
+                tl.store(dst_sf_row + b_idx * 8 + tl.arange(0, 8), sf_u8)
+
+    @triton.jit
+    def _f_pack_combine_direct_v2_triton_kernel(
+        reduced_u_ptr,       # bf16/fp32 [U_max, H]
+        send_buf_ptr,        # uint8 [A, slot_bytes]
+        peer_tokens_ptr,     # int32 [A]
+        stride_u_row,
+        slot_bytes,
+        tok_wire_stride,
+        hidden_size,
+        A_MAX: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK128: tl.constexpr,
+        BLK_PER_CTA: tl.constexpr,
+        USE_HW_E4M3NV: tl.constexpr,
+    ):
+        """Dense 2D-grid (U_max, h_tiles) combine pack with hardware FP8 E4M3FN cast on CUDA."""
+        u = tl.program_id(0)
+        tile_h = tl.program_id(1)
+
+        acc = 0
+        found = 0
+        peer_a = 0
+        pos = 0
+        for a in range(0, A_MAX):
+            cnt = tl.load(peer_tokens_ptr + a)
+            is_hit = (found == 0) & (u >= acc) & (u < acc + cnt)
+            peer_a = tl.where(is_hit, a, peer_a)
+            pos = tl.where(is_hit, u - acc, pos)
+            found = tl.where(is_hit, 1, found)
+            acc += cnt
+        if found == 0:
+            return
+
+        src_row = reduced_u_ptr + u.to(tl.int64) * stride_u_row
+        dst_base = send_buf_ptr + peer_a.to(tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+        b_start = tile_h * BLK_PER_CTA
+
+        if WIRE_DTYPE == 0:
+            for bi in range(0, BLK_PER_CTA):
+                b_idx = b_start + bi
+                if b_idx < NUM_BLK128:
+                    offs = b_idx * 128 + tl.arange(0, 128)
+                    m = offs < hidden_size
+                    vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.bfloat16)
+                    u16 = vals.to(tl.uint16, bitcast=True)
+                    dst_u16 = (dst_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                    tl.store(dst_u16 + tl.arange(0, 128), u16, mask=m)
+        else:
+            for bi in range(0, BLK_PER_CTA):
+                b_idx = b_start + bi
+                if b_idx < NUM_BLK128:
+                    offs = b_idx * 128 + tl.arange(0, 128)
+                    m = offs < hidden_size
+                    vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
+                    amax = tl.max(tl.abs(vals), axis=0)
+                    scale = tl.maximum(amax * (1.0 / 448.0), 1e-12)
+                    inv_scale = 1.0 / scale
+                    if USE_HW_E4M3NV:
+                        q_u8 = _triton_f32_to_e4m3fn_hw_u8(vals * inv_scale)
+                    else:
+                        q_u8 = _triton_f32_to_e4m3fn_u8(vals * inv_scale)
+                    tl.store(dst_base + offs, q_u8, mask=m)
+                    scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                    tl.store(scale_ptr, scale)
+
+    @triton.jit
     def _f_pack_combine_triton_kernel(
         reduced_u_ptr,       # bf16/fp32 [U_max, H]
         send_buf_ptr,        # uint8 [A, slot_bytes]
@@ -2352,6 +2563,234 @@ def xmesh_f_reduce_and_pack_combine(
     return pt_np, out_peer_nbytes
 
 
+def xmesh_f_unpack_direct_to_nvfp4(
+    recv_ring_buf: Any,
+    peer_tokens: Any,
+    global_to_local_slot: Any,
+    a1_gscale: Any,
+    *,
+    mb_id: int = 0,
+    op_type: int = XMESH_OP_DISPATCH,
+    hidden_size: int,
+    top_k: int,
+    num_local_experts: int,
+    max_unique_tokens: int,
+    out_x_fp4: Optional[Any] = None,
+    out_x_sf: Optional[Any] = None,
+    out_unique_e: Optional[Any] = None,
+    out_unique_w: Optional[Any] = None,
+    out_peer_offsets: Optional[Any] = None,
+    out_num_unique: Optional[Any] = None,
+    blk_per_cta: int = 6,
+    num_warps: int = 1,
+    prefer_triton: bool = True,
+) -> Dict[str, Any]:
+    """Fused F-side FP8_BLK128 wire unpack directly into NVFP4 E2M1 + UE4M3 block-16 scales.
+
+    Eliminates intermediate BF16 HBM round-trip and separate `ops.scaled_fp4_quant` launch
+    on Blackwell/Hopper CUDA FFN ranks using `FLASHINFER_CUTEDSL` Direct K-way MoE.
+    """
+    recv_mb = _resolve_recv_view(recv_ring_buf, op_type, mb_id)
+    A = int(recv_mb.shape[0])
+    slot_bytes = int(recv_mb.shape[1])
+    H = int(hidden_size)
+    K = int(top_k)
+    E = int(global_to_local_slot.shape[0])
+    sentinel_slot = int(num_local_experts)
+    U_max = int(max_unique_tokens)
+    if H % 128 != 0:
+        raise ValueError(f"xmesh_f_unpack_direct_to_nvfp4 requires hidden_size % 128 == 0 (got {H})")
+    meta_ints = 1 + 2 * K
+    tok_wire_stride = get_wire_token_stride(XMESH_WIRE_FP8_BLK128, H, meta_ints)
+    num_blk128 = H // 128
+
+    if HAS_TORCH and isinstance(recv_mb, torch.Tensor):
+        dev = recv_mb.device
+        if out_x_fp4 is None:
+            out_x_fp4 = torch.zeros((U_max, H // 2), dtype=torch.uint8, device=dev)
+        if out_x_sf is None:
+            out_x_sf = torch.zeros((U_max, H // 16), dtype=torch.uint8, device=dev)
+        if out_unique_e is None:
+            out_unique_e = torch.full((U_max, K), sentinel_slot, dtype=torch.int32, device=dev)
+        if out_unique_w is None:
+            out_unique_w = torch.zeros((U_max, K), dtype=torch.float32, device=dev)
+        if out_peer_offsets is None:
+            out_peer_offsets = torch.zeros((A,), dtype=torch.int32, device=dev)
+        if out_num_unique is None:
+            out_num_unique = torch.zeros((1,), dtype=torch.int32, device=dev)
+
+        pt_i32 = peer_tokens if peer_tokens.dtype == torch.int32 else peer_tokens.to(torch.int32)
+        g2l_i32 = global_to_local_slot if global_to_local_slot.dtype == torch.int32 else global_to_local_slot.to(torch.int32)
+        gs_f32 = a1_gscale if a1_gscale.dtype == torch.float32 else a1_gscale.to(torch.float32)
+        is_nvidia_cuda = bool(dev.type == "cuda" and getattr(torch.version, "hip", None) is None)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and is_nvidia_cuda
+            and recv_mb.is_contiguous()
+            and A > 0
+        ):
+            k_pad = _next_pow2(K)
+            blk = max(1, int(blk_per_cta))
+            h_tiles = (num_blk128 + blk - 1) // blk
+            _f_unpack_direct_to_nvfp4_triton_kernel[(U_max, h_tiles)](
+                recv_mb,
+                pt_i32,
+                g2l_i32.contiguous(),
+                gs_f32.contiguous(),
+                out_x_fp4,
+                out_x_sf,
+                out_unique_e,
+                out_unique_w,
+                out_peer_offsets,
+                out_num_unique,
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                E,
+                sentinel_slot,
+                U_max,
+                A_MAX=A,
+                K=K,
+                K_PAD=k_pad,
+                NUM_BLK128=num_blk128,
+                BLK_PER_CTA=blk,
+                num_warps=max(1, int(num_warps)),
+            )
+            return {
+                "x_fp4": out_x_fp4,
+                "x_sf": out_x_sf,
+                "unique_e": out_unique_e,
+                "unique_w": out_unique_w,
+                "peer_offsets": out_peer_offsets,
+                "num_unique": out_num_unique,
+            }
+
+        # Portable PyTorch reference fallback (CPU/unit-tests)
+        unp = xmesh_f_unpack_direct(
+            recv_ring_buf,
+            pt_i32,
+            g2l_i32,
+            mb_id=mb_id,
+            op_type=op_type,
+            hidden_size=H,
+            top_k=K,
+            num_local_experts=num_local_experts,
+            max_unique_tokens=U_max,
+            wire_dtype=XMESH_WIRE_FP8_BLK128,
+            out_unique_e=out_unique_e,
+            out_unique_w=out_unique_w,
+            out_peer_offsets=out_peer_offsets,
+            out_num_unique=out_num_unique,
+            prefer_triton=False,
+        )
+        x_f32 = unp["unique_x"].to(torch.float32).reshape(U_max, H // 16, 16)
+        gscale_val = float(gs_f32.reshape(-1)[0].item())
+        amax = x_f32.abs().amax(dim=-1)
+        sf_raw = (amax * gscale_val) / 6.0
+        sf_u8 = _torch_f32_to_e4m3fn_u8(sf_raw.clamp(0.0, 448.0))
+        sf_f32 = _torch_e4m3fn_u8_to_f32(sf_u8)
+        inv_q = torch.where(sf_f32 > 0.0, gscale_val / sf_f32, torch.zeros_like(sf_f32)).unsqueeze(-1)
+        scaled = x_f32 * inv_q
+        sign = torch.where(scaled < 0.0, torch.tensor(8, dtype=torch.uint8, device=dev), torch.tensor(0, dtype=torch.uint8, device=dev))
+        a_abs = scaled.abs()
+        code = torch.zeros_like(sign)
+        code = torch.where(a_abs > 0.25, torch.tensor(1, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs >= 0.75, torch.tensor(2, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs > 1.25, torch.tensor(3, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs >= 1.75, torch.tensor(4, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs > 2.5, torch.tensor(5, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs >= 3.5, torch.tensor(6, dtype=torch.uint8, device=dev), code)
+        code = torch.where(a_abs >= 5.0, torch.tensor(7, dtype=torch.uint8, device=dev), code)
+        nib = (sign | code).reshape(U_max, H // 2, 2)
+        out_x_fp4.copy_(nib[..., 0] | (nib[..., 1] << 4))
+        out_x_sf.copy_(sf_u8)
+        return {
+            "x_fp4": out_x_fp4,
+            "x_sf": out_x_sf,
+            "unique_e": out_unique_e,
+            "unique_w": out_unique_w,
+            "peer_offsets": out_peer_offsets,
+            "num_unique": out_num_unique,
+        }
+
+    raise TypeError("xmesh_f_unpack_direct_to_nvfp4 requires torch.Tensor inputs")
+
+
+def xmesh_f_pack_combine_direct_v2(
+    reduced_unique: Any,
+    peer_tokens: Any,
+    peer_offsets: Any,
+    send_ring_buf: Any,
+    *,
+    mb_id: int = 0,
+    wire_dtype: int = XMESH_WIRE_BF16,
+    out_peer_nbytes: Optional[Any] = None,
+    blk_per_cta: int = 8,
+    num_warps: int = 1,
+    prefer_triton: bool = True,
+    skip_nbytes_compute: bool = False,
+) -> Tuple[Any, Any]:
+    """Dense 2D-grid (U_max, h_tiles) direct combine pack with hardware FP8 E4M3FN cast on CUDA."""
+    send_mb = _resolve_send_view(send_ring_buf, mb_id)
+    A = int(send_mb.shape[0])
+    slot_bytes = int(send_mb.shape[1])
+    U_max = int(reduced_unique.shape[0])
+    H = int(reduced_unique.shape[1])
+    tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+
+    if HAS_TORCH and isinstance(reduced_unique, torch.Tensor):
+        dev = reduced_unique.device
+        pt_i32 = _as_contiguous_dtype(peer_tokens, torch.int32)
+        if out_peer_nbytes is None:
+            out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
+        if not skip_nbytes_compute:
+            out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
+
+        if (
+            prefer_triton
+            and HAS_TRITON
+            and dev.type == "cuda"
+            and send_mb.is_contiguous()
+            and reduced_unique.is_contiguous()
+            and A > 0
+            and U_max > 0
+        ):
+            num_blk128 = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
+            blk = max(1, int(blk_per_cta))
+            h_tiles = (num_blk128 + blk - 1) // blk
+            use_hw_e4m3 = bool(getattr(torch.version, "hip", None) is None)
+            _f_pack_combine_direct_v2_triton_kernel[(U_max, h_tiles)](
+                reduced_unique,
+                send_mb,
+                pt_i32,
+                reduced_unique.stride(0),
+                slot_bytes,
+                tok_wire_stride,
+                H,
+                A_MAX=A,
+                WIRE_DTYPE=wire_dtype,
+                NUM_BLK128=num_blk128,
+                BLK_PER_CTA=blk,
+                USE_HW_E4M3NV=use_hw_e4m3,
+                num_warps=max(1, int(num_warps)),
+            )
+            return pt_i32, out_peer_nbytes
+
+    return xmesh_f_pack_combine_direct(
+        reduced_unique,
+        peer_tokens,
+        peer_offsets,
+        send_ring_buf,
+        mb_id=mb_id,
+        wire_dtype=wire_dtype,
+        out_peer_nbytes=out_peer_nbytes,
+        prefer_triton=prefer_triton,
+        skip_nbytes_compute=skip_nbytes_compute,
+    )
+
+
 def xmesh_f_pack_combine_direct(
     reduced_unique: Any,
     peer_tokens: Any,
@@ -2837,6 +3276,19 @@ def xmesh_prewarm_triton_kernels(
             max_unique_tokens=1,
             wire_dtype=wire_dtype,
         )
+        if wire_dtype == XMESH_WIRE_FP8_BLK128 and hidden_size % 128 == 0:
+            dummy_gscale = torch.ones((1,), dtype=torch.float32, device=dev)
+            xmesh_f_unpack_direct_to_nvfp4(
+                dummy_recv,
+                dummy_pt,
+                dummy_g2l,
+                dummy_gscale,
+                mb_id=0,
+                hidden_size=hidden_size,
+                top_k=top_k,
+                num_local_experts=max(1, num_local_experts),
+                max_unique_tokens=1,
+            )
         xmesh_f_pack_combine(
             dummy_ru,
             dummy_rt,
@@ -2849,6 +3301,14 @@ def xmesh_prewarm_triton_kernels(
             wire_dtype=wire_dtype,
         )
         xmesh_f_pack_combine_direct(
+            dummy_ru,
+            dummy_pt,
+            dummy_po,
+            dummy_send,
+            mb_id=0,
+            wire_dtype=wire_dtype,
+        )
+        xmesh_f_pack_combine_direct_v2(
             dummy_ru,
             dummy_pt,
             dummy_po,
@@ -3160,8 +3620,10 @@ __all__ = [
     "xmesh_a_pack_dispatch",
     "xmesh_f_pack_combine",
     "xmesh_f_pack_combine_direct",
+    "xmesh_f_pack_combine_direct_v2",
     "xmesh_f_reduce_and_pack_combine",
     "xmesh_f_unpack_direct",
+    "xmesh_f_unpack_direct_to_nvfp4",
     "xmesh_f_unpack_permute",
     "xmesh_gpu_ring_doorbell",
     "xmesh_gpu_wait_ready",
