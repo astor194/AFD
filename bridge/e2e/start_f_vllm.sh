@@ -40,6 +40,8 @@ export PYTHONHASHSEED=0
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS=1
+# Use 8B doorbell writes instead of 64B BlueFlame WC to reduce HCA post_send latency
+export MLX5_SHUT_UP_BF="${MLX5_SHUT_UP_BF:-1}"
 export HF_HUB_OFFLINE=1
 export TRANSFORMERS_OFFLINE=1
 export FLASHINFER_DISABLE_VERSION_CHECK=1

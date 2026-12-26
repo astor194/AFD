@@ -67,6 +67,10 @@ struct RailState {
 };
 
 struct QpState {
+    struct SigBatch {
+        uint16_t total_wrs = 0;
+        uint16_t mb_counts[XMESH_MAX_MB]{};
+    };
     ibv_qp*  qp = nullptr;
     uint32_t local_psn = 0;
     uint32_t remote_recv_rkey = 0;
@@ -77,6 +81,14 @@ struct QpState {
     uint32_t max_inline_data = 0;
     int32_t  inflight_sends = 0;
     int32_t  rx_deficit = 0;
+    int32_t  unsignaled_sends = 0;
+    uint16_t unsignaled_mb_counts[XMESH_MAX_MB]{};
+    std::vector<SigBatch> sig_ring;
+    uint32_t sig_head = 0;
+    uint32_t sig_tail = 0;
+    uint32_t sig_cap = 0;
+    ibv_sge  fast_sge{};
+    ibv_send_wr fast_wr{};
 };
 #else
 struct RailState {
@@ -94,6 +106,83 @@ static inline uint64_t monotonic_ns() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
+
+// Lock-free SPSC async profiler logger: spawned ONLY when XMESH_PROFILE_BREAKDOWN=1
+// so shared-fs stderr writes/flushes NEVER stall the real-time IB proxy thread.
+struct AsyncProfLogger {
+    static constexpr uint32_t kCap = 64;
+    static constexpr size_t kLineBytes = 512;
+    char slots[kCap][kLineBytes]{};
+    uint16_t lens[kCap]{};
+    std::atomic<uint32_t> head{0};
+    std::atomic<uint32_t> tail{0};
+    std::atomic<bool> stop{false};
+    FILE* extra_fp = nullptr;
+    std::thread worker;
+    bool active = false;
+
+    void start(const char* log_dir, int32_t rank) {
+        if (log_dir && log_dir[0]) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/xmesh_prof_rank%d.log", log_dir, (int)rank);
+            extra_fp = fopen(path, "a");
+        }
+        stop.store(false, std::memory_order_release);
+        active = true;
+        worker = std::thread([this]() {
+            while (true) {
+                uint32_t h = head.load(std::memory_order_relaxed);
+                uint32_t t = tail.load(std::memory_order_acquire);
+                if (h != t) {
+                    while (h != t) {
+                        uint16_t len = lens[h];
+                        if (len > 0) {
+                            // Single write(2) <= PIPE_BUF guarantees atomic non-interleaved lines
+                            ssize_t wr = ::write(STDERR_FILENO, slots[h], (size_t)len);
+                            (void)wr;
+                            if (extra_fp) {
+                                (void)fwrite(slots[h], 1, (size_t)len, extra_fp);
+                            }
+                        }
+                        h = (h + 1u) & (kCap - 1u);
+                        head.store(h, std::memory_order_release);
+                    }
+                    if (extra_fp) fflush(extra_fp);
+                } else {
+                    if (stop.load(std::memory_order_acquire)) break;
+                    usleep(10000); // 10ms background flush cadence
+                }
+            }
+        });
+    }
+
+    void enqueue(const char* line, size_t len) {
+        if (!active || len == 0) return;
+        uint32_t t = tail.load(std::memory_order_relaxed);
+        uint32_t next = (t + 1u) & (kCap - 1u);
+        if (next == head.load(std::memory_order_acquire)) {
+            return; // drop rather than stall hot path
+        }
+        size_t clen = std::min(len, kLineBytes - 1);
+        memcpy(slots[t], line, clen);
+        slots[t][clen] = '\0';
+        lens[t] = (uint16_t)clen;
+        tail.store(next, std::memory_order_release);
+    }
+
+    void shutdown() {
+        if (!active) return;
+        stop.store(true, std::memory_order_release);
+        if (worker.joinable()) worker.join();
+        if (extra_fp) {
+            fclose(extra_fp);
+            extra_fp = nullptr;
+        }
+        active = false;
+    }
+
+    ~AsyncProfLogger() { shutdown(); }
+};
 
 #ifdef __linux__
 static inline uint64_t pack_send_wr_id(int32_t mb_id, int32_t peer_idx, int32_t rail_idx, uint16_t seq) {
@@ -175,6 +264,10 @@ struct xmesh_ctx {
 
     uint16_t         send_seq = 0;
     uint64_t         arrival_seq_counter = 0;
+    int32_t          selective_signal_k = 1;
+    int32_t          total_inflight_sends = 0;
+    bool             rx_repost_pending = false;
+    std::atomic<uint64_t> arrival_filter_epoch{0};
     xmesh_stats_t    stats{};
     xmesh_v2_stats_t v2_stats{};
     std::string      last_error;
@@ -282,10 +375,25 @@ static int drain_send_cq_rail(xmesh_ctx* ctx, int32_t rail_idx) {
         if (mb_id >= 0 && mb_id < ctx->cfg.max_microbatches &&
             peer_idx >= 0 && peer_idx < ctx->cfg.num_peers &&
             wr_rail >= 0 && wr_rail < ctx->cfg.num_rails) {
-            int32_t& slot_cnt = ctx->slot_inflight[(size_t)mb_id * (size_t)ctx->cfg.num_peers + (size_t)peer_idx];
-            if (slot_cnt > 0) slot_cnt--;
             QpState& qs = ctx->qp_at(peer_idx, wr_rail);
-            if (qs.inflight_sends > 0) qs.inflight_sends--;
+            if (qs.sig_cap > 0 && qs.sig_head != qs.sig_tail) {
+                const QpState::SigBatch& sb = qs.sig_ring[qs.sig_head];
+                qs.sig_head = (qs.sig_head + 1u) % qs.sig_cap;
+                int32_t wcnt = (int32_t)sb.total_wrs;
+                qs.inflight_sends = std::max(0, qs.inflight_sends - wcnt);
+                ctx->total_inflight_sends = std::max(0, ctx->total_inflight_sends - wcnt);
+                for (int32_t m = 0; m < ctx->cfg.max_microbatches && m < XMESH_MAX_MB; ++m) {
+                    if (sb.mb_counts[m] > 0) {
+                        int32_t& slot_cnt = ctx->slot_inflight[(size_t)m * (size_t)ctx->cfg.num_peers + (size_t)peer_idx];
+                        slot_cnt = std::max(0, slot_cnt - (int32_t)sb.mb_counts[m]);
+                    }
+                }
+            } else {
+                int32_t& slot_cnt = ctx->slot_inflight[(size_t)mb_id * (size_t)ctx->cfg.num_peers + (size_t)peer_idx];
+                if (slot_cnt > 0) slot_cnt--;
+                if (qs.inflight_sends > 0) qs.inflight_sends--;
+                if (ctx->total_inflight_sends > 0) ctx->total_inflight_sends--;
+            }
         }
     }
     return n;
@@ -299,7 +407,59 @@ static int drain_all_send_cqs(xmesh_ctx* ctx) {
     return XMESH_OK;
 }
 
-static int poll_recv_cqs_once(xmesh_ctx* ctx) {
+static int flush_qp_unsignaled(xmesh_ctx* ctx, int32_t peer_idx, int32_t rail_idx) {
+    QpState& qs = ctx->qp_at(peer_idx, rail_idx);
+    if (!qs.qp || qs.unsignaled_sends <= 0) return XMESH_OK;
+
+    ibv_send_wr wr{};
+    wr.wr_id = pack_send_wr_id(0, peer_idx, rail_idx, ctx->send_seq++);
+    wr.sg_list = nullptr;
+    wr.num_sge = 0;
+    wr.opcode = IBV_WR_RDMA_WRITE;
+    wr.send_flags = IBV_SEND_SIGNALED;
+    wr.wr.rdma.remote_addr = qs.remote_recv_addr;
+    wr.wr.rdma.rkey = qs.remote_recv_rkey;
+    wr.next = nullptr;
+
+    ibv_send_wr* bad_wr = nullptr;
+    int rc = ibv_post_send(qs.qp, &wr, &bad_wr);
+    if (rc != 0) {
+        return set_error(ctx, XMESH_ERR_IO,
+                         "ibv_post_send(flush) failed peer=%d rail=%d rc=%d (%s)",
+                         peer_idx, rail_idx, rc, strerror(rc));
+    }
+    qs.inflight_sends += 1;
+    ctx->total_inflight_sends += 1;
+    qs.unsignaled_sends += 1;
+    if (qs.sig_cap > 0) {
+        QpState::SigBatch& sb = qs.sig_ring[qs.sig_tail];
+        sb.total_wrs = (uint16_t)qs.unsignaled_sends;
+        memcpy(sb.mb_counts, qs.unsignaled_mb_counts, sizeof(sb.mb_counts));
+        qs.sig_tail = (qs.sig_tail + 1u) % qs.sig_cap;
+    }
+    qs.unsignaled_sends = 0;
+    memset(qs.unsignaled_mb_counts, 0, sizeof(qs.unsignaled_mb_counts));
+    return XMESH_OK;
+}
+
+static int flush_deferred_rx_reposts(xmesh_ctx* ctx) {
+    if (!ctx->rx_repost_pending) return XMESH_OK;
+    const int repost_batch = std::max(1, std::min(16, ctx->cfg.rx_depth / 4));
+    ctx->rx_repost_pending = false;
+    for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+        for (int32_t r = 0; r < ctx->cfg.num_rails; ++r) {
+            QpState& qs = ctx->qp_at(p, r);
+            if (qs.rx_deficit >= repost_batch) {
+                int rc = post_recv_batch(ctx, p, r, qs.rx_deficit);
+                if (rc != XMESH_OK) return rc;
+                qs.rx_deficit = 0;
+            }
+        }
+    }
+    return XMESH_OK;
+}
+
+static int poll_recv_cqs_once(xmesh_ctx* ctx, uint32_t* out_dirty_om_mask = nullptr, bool defer_repost = false) {
     ibv_wc wcs[kMaxCqPollBatch];
     int total_cqe = 0;
     const int repost_batch = std::max(1, std::min(16, ctx->cfg.rx_depth / 4));
@@ -336,9 +496,13 @@ static int poll_recv_cqs_once(xmesh_ctx* ctx) {
             QpState& qs = ctx->qp_at(peer_idx, wr_rail);
             qs.rx_deficit++;
             if (qs.rx_deficit >= repost_batch) {
-                int rc = post_recv_batch(ctx, peer_idx, wr_rail, qs.rx_deficit);
-                if (rc != XMESH_OK) return rc;
-                qs.rx_deficit = 0;
+                if (defer_repost) {
+                    ctx->rx_repost_pending = true;
+                } else {
+                    int rc = post_recv_batch(ctx, peer_idx, wr_rail, qs.rx_deficit);
+                    if (rc != XMESH_OK) return rc;
+                    qs.rx_deficit = 0;
+                }
             }
 
             uint32_t imm = ntohl(wc.imm_data);
@@ -348,6 +512,10 @@ static int poll_recv_cqs_once(xmesh_ctx* ctx) {
                 return set_error(ctx, XMESH_ERR_IO,
                                  "received mb_id=%u >= max_microbatches=%d",
                                  mb_id, ctx->cfg.max_microbatches);
+            }
+            if (out_dirty_om_mask) {
+                uint32_t bit = op_type * (uint32_t)ctx->cfg.max_microbatches + mb_id;
+                if (bit < 32u) *out_dirty_om_mask |= (1u << bit);
             }
 
             ArrivalEntry* bucket = ctx->arrival_bucket((int32_t)op_type, (int32_t)mb_id, peer_idx);
@@ -399,17 +567,26 @@ static int post_chained_rdma_writes(
     int32_t peer_idx,
     int32_t rail_idx,
     const PendingWrDesc* descs,
-    int count) {
+    int count,
+    bool allow_selective_signal = false) {
     if (count <= 0) return XMESH_OK;
     RailState& rs = ctx->rails[(size_t)rail_idx];
     QpState& qs = ctx->qp_at(peer_idx, rail_idx);
 
     if (qs.inflight_sends + count >= ctx->cfg.sq_depth - 2) {
+        if (qs.sig_head == qs.sig_tail && qs.unsignaled_sends > 0) {
+            int frc = flush_qp_unsignaled(ctx, peer_idx, rail_idx);
+            if (frc != XMESH_OK) return frc;
+        }
         uint64_t start_ns = monotonic_ns();
         while (qs.inflight_sends + count >= ctx->cfg.sq_depth - 2) {
             int rc = drain_send_cq_rail(ctx, rail_idx);
             if (rc < 0) return rc;
             if (qs.inflight_sends + count < ctx->cfg.sq_depth - 2) break;
+            if (qs.sig_head == qs.sig_tail && qs.unsignaled_sends > 0) {
+                int frc = flush_qp_unsignaled(ctx, peer_idx, rail_idx);
+                if (frc != XMESH_OK) return frc;
+            }
             if ((monotonic_ns() - start_ns) > 30000000000ULL) {
                 return set_error(ctx, XMESH_ERR_TIMEOUT,
                                  "timeout draining send_cq peer=%d rail=%d", peer_idx, rail_idx);
@@ -418,12 +595,76 @@ static int post_chained_rdma_writes(
         }
     }
 
+    const int32_t sig_k = (allow_selective_signal && ctx->selective_signal_k > 1 && qs.sig_cap > 0)
+        ? ctx->selective_signal_k
+        : 1;
+    const int32_t half_sq = std::max(16, ctx->cfg.sq_depth / 2);
+
+    // Zero-memset single-WR fast path (100% of pcie_1to1 S=1 layers)
+    if (count == 1) {
+        const PendingWrDesc& d = descs[0];
+        if (d.len > 0x40000000ULL) {
+            return set_error(ctx, XMESH_ERR_INVAL,
+                             "RDMA chunk len=%llu exceeds 1GiB IB max_msg_sz",
+                             (unsigned long long)d.len);
+        }
+        bool do_sig = (sig_k <= 1) ||
+                      (qs.unsignaled_sends + 1 >= sig_k) ||
+                      (qs.inflight_sends + 1 >= half_sq);
+        if (d.len > 0) {
+            qs.fast_sge.addr = (uint64_t)(uintptr_t)ctx->send_buf + d.local_off;
+            qs.fast_sge.length = (uint32_t)d.len;
+            qs.fast_wr.sg_list = &qs.fast_sge;
+            qs.fast_wr.num_sge = 1;
+        } else {
+            qs.fast_wr.sg_list = nullptr;
+            qs.fast_wr.num_sge = 0;
+        }
+        qs.fast_wr.wr_id = pack_send_wr_id(d.mb_id, peer_idx, rail_idx, ctx->send_seq++);
+        qs.fast_wr.send_flags = do_sig ? IBV_SEND_SIGNALED : 0;
+        if (d.len > 0 && d.len <= qs.max_inline_data && d.len <= XMESH_INLINE_THRESHOLD &&
+            ctx->mr_mode != XMESH_MR_GPUDIRECT) {
+            qs.fast_wr.send_flags |= IBV_SEND_INLINE;
+            ctx->v2_stats.proxy_inline_posts++;
+        }
+        qs.fast_wr.imm_data = htonl(d.imm_host_order);
+        qs.fast_wr.wr.rdma.remote_addr = qs.remote_recv_addr + d.remote_off;
+
+        ibv_send_wr* bad_wr = nullptr;
+        int rc = ibv_post_send(qs.qp, &qs.fast_wr, &bad_wr);
+        if (rc != 0) {
+            return set_error(ctx, XMESH_ERR_IO,
+                             "ibv_post_send(fast1) failed peer=%d rail=%d rc=%d (%s)",
+                             peer_idx, rail_idx, rc, strerror(rc));
+        }
+        qs.inflight_sends += 1;
+        ctx->total_inflight_sends += 1;
+        ctx->slot_inflight[(size_t)d.mb_id * (size_t)ctx->cfg.num_peers + (size_t)peer_idx]++;
+        if (qs.sig_cap > 0) {
+            qs.unsignaled_sends++;
+            if (d.mb_id >= 0 && d.mb_id < XMESH_MAX_MB) {
+                qs.unsignaled_mb_counts[d.mb_id]++;
+            }
+            if (do_sig) {
+                QpState::SigBatch& sb = qs.sig_ring[qs.sig_tail];
+                sb.total_wrs = (uint16_t)qs.unsignaled_sends;
+                memcpy(sb.mb_counts, qs.unsignaled_mb_counts, sizeof(sb.mb_counts));
+                qs.sig_tail = (qs.sig_tail + 1u) % qs.sig_cap;
+                qs.unsignaled_sends = 0;
+                memset(qs.unsignaled_mb_counts, 0, sizeof(qs.unsignaled_mb_counts));
+            }
+        }
+        return XMESH_OK;
+    }
+
     constexpr int kMaxChain = 16;
     int offset = 0;
     while (offset < count) {
         int batch = std::min(count - offset, kMaxChain);
-        ibv_sge sges[kMaxChain]{};
-        ibv_send_wr wrs[kMaxChain]{};
+        ibv_sge sges[kMaxChain];
+        ibv_send_wr wrs[kMaxChain];
+        bool wr_sig[kMaxChain];
+        int32_t sim_unsig = qs.unsignaled_sends;
 
         for (int i = 0; i < batch; ++i) {
             const PendingWrDesc& d = descs[offset + i];
@@ -432,16 +673,24 @@ static int post_chained_rdma_writes(
                                  "RDMA chunk len=%llu exceeds 1GiB IB max_msg_sz",
                                  (unsigned long long)d.len);
             }
+            memset(&wrs[i], 0, sizeof(ibv_send_wr));
             if (d.len > 0) {
                 sges[i].addr = (uint64_t)(uintptr_t)ctx->send_buf + d.local_off;
                 sges[i].length = (uint32_t)d.len;
                 sges[i].lkey = rs.send_mr->lkey;
             }
+            sim_unsig++;
+            bool do_sig = (sig_k <= 1) ||
+                          (sim_unsig >= sig_k) ||
+                          (qs.inflight_sends + i + 1 >= half_sq);
+            wr_sig[i] = do_sig;
+            if (do_sig) sim_unsig = 0;
+
             wrs[i].wr_id = pack_send_wr_id(d.mb_id, peer_idx, rail_idx, ctx->send_seq++);
             wrs[i].sg_list = (d.len > 0) ? &sges[i] : nullptr;
             wrs[i].num_sge = (d.len > 0) ? 1 : 0;
             wrs[i].opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
-            wrs[i].send_flags = IBV_SEND_SIGNALED;
+            wrs[i].send_flags = do_sig ? IBV_SEND_SIGNALED : 0;
             if (d.len > 0 && d.len <= qs.max_inline_data && d.len <= XMESH_INLINE_THRESHOLD &&
                 ctx->mr_mode != XMESH_MR_GPUDIRECT) {
                 wrs[i].send_flags |= IBV_SEND_INLINE;
@@ -464,9 +713,24 @@ static int post_chained_rdma_writes(
             ctx->v2_stats.proxy_chained_batches++;
         }
         qs.inflight_sends += batch;
+        ctx->total_inflight_sends += batch;
         for (int i = 0; i < batch; ++i) {
             int32_t mb = descs[offset + i].mb_id;
             ctx->slot_inflight[(size_t)mb * (size_t)ctx->cfg.num_peers + (size_t)peer_idx]++;
+            if (qs.sig_cap > 0) {
+                qs.unsignaled_sends++;
+                if (mb >= 0 && mb < XMESH_MAX_MB) {
+                    qs.unsignaled_mb_counts[mb]++;
+                }
+                if (wr_sig[i]) {
+                    QpState::SigBatch& sb = qs.sig_ring[qs.sig_tail];
+                    sb.total_wrs = (uint16_t)qs.unsignaled_sends;
+                    memcpy(sb.mb_counts, qs.unsignaled_mb_counts, sizeof(sb.mb_counts));
+                    qs.sig_tail = (qs.sig_tail + 1u) % qs.sig_cap;
+                    qs.unsignaled_sends = 0;
+                    memset(qs.unsignaled_mb_counts, 0, sizeof(qs.unsignaled_mb_counts));
+                }
+            }
         }
         offset += batch;
     }
@@ -483,7 +747,7 @@ static int post_single_rdma_write(
     uint64_t len,
     uint32_t imm_host_order) {
     PendingWrDesc desc{mb_id, peer_idx, rail_idx, local_off, remote_off, len, imm_host_order};
-    return post_chained_rdma_writes(ctx, peer_idx, rail_idx, &desc, 1);
+    return post_chained_rdma_writes(ctx, peer_idx, rail_idx, &desc, 1, /*allow_selective_signal=*/false);
 }
 
 static int check_async_ib_events(xmesh_ctx* ctx) {
@@ -738,14 +1002,113 @@ static void wakeup_all_slots_fault(
     }
 }
 
-static void graph_proxy_loop(xmesh_ctx* ctx) {
 #ifdef __linux__
-    if (ctx->proxy_cpu_core_id >= 0) {
+static void parse_cpulist_ranges(const char* buf, const cpu_set_t* allowed, bool first_range_only, std::vector<int>& out) {
+    if (!buf) return;
+    const char* p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
+        if (!*p) break;
+        char* end1 = nullptr;
+        long lo = strtol(p, &end1, 10);
+        if (end1 == p) break;
+        long hi = lo;
+        p = end1;
+        if (*p == '-') {
+            char* end2 = nullptr;
+            hi = strtol(p + 1, &end2, 10);
+            if (end2 == p + 1) break;
+            p = end2;
+        }
+        for (long c = lo; c <= hi && c < CPU_SETSIZE; ++c) {
+            if (c >= 0 && CPU_ISSET((int)c, allowed)) {
+                out.push_back((int)c);
+            }
+        }
+        if (first_range_only) break;
+        while (*p && *p != ',') ++p;
+    }
+}
+
+static int resolve_numa_local_core(const xmesh_ctx* ctx) {
+    if (!ctx || ctx->is_mock) return -1;
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) return -1;
+
+    std::vector<int> candidates;
+    if (!ctx->rails.empty() && !ctx->rails[0].dev_name.empty()) {
+        char path[256];
+        snprintf(path, sizeof(path), "/sys/class/infiniband/%s/device/local_cpulist",
+                 ctx->rails[0].dev_name.c_str());
+        FILE* fp = fopen(path, "r");
+        if (fp) {
+            char line[512]{};
+            if (fgets(line, sizeof(line), fp)) {
+                // First range holds physical (non-SMT-sibling) cores on x86_64/EPYC/Xeon
+                parse_cpulist_ranges(line, &allowed, /*first_range_only=*/true, candidates);
+                if (candidates.size() < 8) {
+                    candidates.clear();
+                    parse_cpulist_ranges(line, &allowed, /*first_range_only=*/false, candidates);
+                }
+            }
+            fclose(fp);
+        }
+    }
+    if (candidates.size() < 8) {
+        candidates.clear();
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &allowed)) candidates.push_back(c);
+        }
+    }
+    if (candidates.empty()) return -1;
+
+    int local_idx = (ctx->cfg.local_global_rank >= 0) ? (ctx->cfg.local_global_rank % 8) : 0;
+    size_t n = candidates.size();
+    size_t want_from_top = (size_t)(2 + 2 * local_idx);
+    if (n > want_from_top) {
+        return candidates[n - want_from_top];
+    }
+    return candidates[n - 1 - ((size_t)local_idx % n)];
+}
+#endif
+
+static void graph_proxy_loop(xmesh_ctx* ctx) {
+    const char* prof_env = std::getenv("XMESH_PROFILE_BREAKDOWN");
+    const bool prof_on = (prof_env != nullptr && std::atoi(prof_env) != 0);
+    const char* fp_env = std::getenv("XMESH_PROXY_FAST_POLL");
+    const bool fast_poll = (fp_env != nullptr && std::atoi(fp_env) != 0);
+    const char* opt_env = std::getenv("XMESH_PROXY_OPT");
+    const bool opt_on = (opt_env == nullptr) ? true : (std::atoi(opt_env) != 0);
+    const char* pin_env = std::getenv("XMESH_PROXY_AUTO_PIN");
+    const bool auto_pin = (pin_env == nullptr) ? opt_on : (std::atoi(pin_env) != 0);
+    const char* rot_env = std::getenv("XMESH_PROXY_RING_ROTATE");
+    const bool ring_rotate = (rot_env == nullptr) ? opt_on : (std::atoi(rot_env) != 0);
+    const char* csync_env = std::getenv("XMESH_PROXY_COMBINE_SYNC");
+    const bool combine_sync = (csync_env == nullptr) ? opt_on : (std::atoi(csync_env) != 0);
+    const char* spin_env = std::getenv("XMESH_PROXY_SPIN_MS");
+    const uint64_t spin_budget_ns = (uint64_t)std::max(0, (spin_env != nullptr) ? std::atoi(spin_env) : (opt_on ? 200 : 0)) * 1000000ULL;
+    const char* sigk_env = std::getenv("XMESH_SELECTIVE_SIGNAL_K");
+    int32_t sig_k = (sigk_env != nullptr) ? std::atoi(sigk_env) : (opt_on ? 8 : 1);
+    const int32_t max_sig_k = std::max(1, ctx->cfg.sq_depth / 8);
+    sig_k = std::max(1, std::min(sig_k, max_sig_k));
+    ctx->selective_signal_k = sig_k;
+
+    int32_t pinned_core = ctx->proxy_cpu_core_id;
+#ifdef __linux__
+    if (pinned_core < 0 && auto_pin && !ctx->is_mock) {
+        pinned_core = resolve_numa_local_core(ctx);
+    }
+    if (pinned_core >= 0 && pinned_core < CPU_SETSIZE) {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
-        CPU_SET(ctx->proxy_cpu_core_id, &cpuset);
+        CPU_SET(pinned_core, &cpuset);
         (void)pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
+#else
+    (void)auto_pin;
+    (void)ring_rotate;
+    (void)combine_sync;
 #endif
 
     const int32_t max_mb = ctx->cfg.max_microbatches;
@@ -785,17 +1148,19 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
     }
     ctx->proxy_ready.store(true, std::memory_order_release);
 
-    const char* prof_env = std::getenv("XMESH_PROFILE_BREAKDOWN");
-    const bool prof_on = (prof_env != nullptr && std::atoi(prof_env) != 0);
-    const char* fp_env = std::getenv("XMESH_PROXY_FAST_POLL");
-    const bool fast_poll = (fp_env != nullptr && std::atoi(fp_env) != 0);
     std::fprintf(
         stderr,
-        "[XMESH_PROXY_INIT] rank=%d peers=%d rails=%d mr_mode=%d slots=%d slots_per_mb=%d core=%d prof=%d fast_poll=%d\n",
+        "[XMESH_PROXY_INIT] rank=%d peers=%d rails=%d mr_mode=%d slots=%d slots_per_mb=%d core=%d pinned=%d prof=%d fast_poll=%d opt=%d sig_k=%d rotate=%d csync=%d spin_ms=%llu\n",
         ctx->cfg.local_global_rank, ctx->cfg.num_peers, ctx->cfg.num_rails,
-        ctx->mr_mode, num_slots, slots_per_mb, ctx->proxy_cpu_core_id,
-        prof_on ? 1 : 0, fast_poll ? 1 : 0);
+        ctx->mr_mode, num_slots, slots_per_mb, ctx->proxy_cpu_core_id, pinned_core,
+        prof_on ? 1 : 0, fast_poll ? 1 : 0, opt_on ? 1 : 0, sig_k, ring_rotate ? 1 : 0,
+        combine_sync ? 1 : 0, (unsigned long long)(spin_budget_ns / 1000000ULL));
     std::fflush(stderr);
+
+    AsyncProfLogger prof_logger;
+    if (prof_on) {
+        prof_logger.start(std::getenv("XMESH_PROF_LOG_DIR"), ctx->cfg.local_global_rank);
+    }
 
     // Lightweight per-thread breakdown accumulators (zero-lock, active only when prof_on)
     uint64_t prof_last_disp_db_ns = 0, prof_last_comb_db_ns = 0;
@@ -806,8 +1171,7 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
     uint64_t prof_cnt_a_attn = 0, prof_cnt_a_rtt = 0, prof_cnt_a_inter = 0;
     uint64_t prof_cnt_f_comp = 0, prof_cnt_f_wait = 0, prof_cnt_f_inter = 0;
     uint64_t prof_post_ns = 0, prof_cnt_post = 0;
-    int32_t  prof_active_op = -1; // learned on first doorbell for fast_poll
-    int32_t  prof_scan_cursor = 0;
+    int32_t  prof_active_op = -1;
     uint64_t prof_last_dump_ns = monotonic_ns();
     auto maybe_dump_prof = [&](uint64_t now_ns) {
         if (!prof_on) return;
@@ -823,8 +1187,9 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         double f_dskew_us = prof_cnt_f_comp ? (double)prof_f_disp_skew_ns / (1000.0 * prof_cnt_f_comp) : 0.0;
         double f_inter_ms = prof_cnt_f_inter ? (double)prof_f_interstep_ns / (1e6 * prof_cnt_f_inter) : 0.0;
         double post_us = prof_cnt_post ? (double)prof_post_ns / (1000.0 * prof_cnt_post) : 0.0;
-        std::fprintf(
-            stderr,
+        char line[AsyncProfLogger::kLineBytes];
+        int nlen = std::snprintf(
+            line, sizeof(line),
             "[XMESH_PROF] rank=%d n_a=%llu n_f=%llu | "
             "A_attn=%.1fus(75L=%.2fms) A_rtt=%.1fus(75L=%.2fms) A_comb_skew=%.1fus(75L=%.2fms) A_interstep=%.2fms(n=%llu) | "
             "F_comp=%.1fus(75L=%.2fms) F_wait=%.1fus(75L=%.2fms) F_disp_skew=%.1fus(75L=%.2fms) F_interstep=%.2fms(n=%llu) | "
@@ -836,7 +1201,10 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             f_comp_us, f_comp_us * 0.075, f_wait_us, f_wait_us * 0.075,
             f_dskew_us, f_dskew_us * 0.075, f_inter_ms, (unsigned long long)prof_cnt_f_inter,
             post_us);
-        std::fflush(stderr);
+        if (nlen > 0) {
+            size_t ulen = std::min((size_t)nlen, sizeof(line) - 1);
+            prof_logger.enqueue(line, ulen);
+        }
         prof_a_attn_ns = prof_a_rtt_ns = prof_a_interstep_ns = prof_a_comb_skew_ns = 0;
         prof_f_comp_ns = prof_f_wait_ns = prof_f_interstep_ns = prof_f_disp_skew_ns = 0;
         prof_cnt_a_attn = prof_cnt_a_rtt = prof_cnt_a_inter = 0;
@@ -851,9 +1219,60 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         qp_wr_batches.resize((size_t)ctx->cfg.num_peers * (size_t)ctx->cfg.num_rails);
         for (auto& v : qp_wr_batches) v.reserve(16);
     }
+    const int32_t num_peers_cfg = ctx->cfg.num_peers;
+    int32_t peer_rot_start = 0;
+    if (ring_rotate && num_peers_cfg > 1) {
+        int32_t gr = std::max(0, ctx->cfg.local_global_rank);
+        int32_t local_r = gr % 8;
+        int32_t node_r = gr / 8;
+        int32_t stride = std::max(1, num_peers_cfg / 8);
+        int32_t node_shift = (num_peers_cfg <= 8 && (node_r & 1)) ? (num_peers_cfg / 2) : 0;
+        peer_rot_start = (local_r * stride + node_shift) % num_peers_cfg;
+    }
+    // Pre-built synchronized interleaved order for F->A Combine (0,8,1,9,...,7,15):
+    // All F ranks hit the SAME A peer simultaneously (minimizing A_comb_skew),
+    // balancing A-group 0 vs A-group 1, and reversing on odd layers to cancel wavefront skew.
+    std::vector<int32_t> combine_peer_order((size_t)num_peers_cfg);
+    if (ctx->num_attn_groups > 1 && ctx->attn_group_size > 0 &&
+        ctx->num_attn_groups * ctx->attn_group_size == num_peers_cfg) {
+        int32_t out_i = 0;
+        for (int32_t r_in_g = 0; r_in_g < ctx->attn_group_size; ++r_in_g) {
+            for (int32_t g = 0; g < ctx->num_attn_groups; ++g) {
+                combine_peer_order[(size_t)out_i++] = g * ctx->attn_group_size + r_in_g;
+            }
+        }
+    } else {
+        for (int32_t p = 0; p < num_peers_cfg; ++p) combine_peer_order[(size_t)p] = p;
+    }
+    uint32_t pending_arrival_mask = 0u;
+    uint64_t last_filter_epoch = ctx->arrival_filter_epoch.load(std::memory_order_acquire);
+    uint64_t last_async_ev_ns = monotonic_ns();
 #endif
 
+    // O(1) learned per-(op, mb) next-slot & wrap-slot predictor for large doorbell rings
+    constexpr int32_t kMaxOm = 2 * XMESH_MAX_MB;
+    bool    om_seen[kMaxOm]{};
+    int32_t om_pred_next[kMaxOm];
+    int32_t om_last_slot[kMaxOm];
+    int32_t om_wrap_slot[kMaxOm];
+    int32_t active_oms[kMaxOm]{};
+    int32_t om_count = 0;
+    int32_t bg_sweep_cursor = 0;
+    auto reset_db_predictor = [&]() {
+        om_count = 0;
+        bg_sweep_cursor = 0;
+        for (int32_t i = 0; i < kMaxOm; ++i) {
+            om_seen[i] = false;
+            om_pred_next[i] = -1;
+            om_last_slot[i] = -1;
+            om_wrap_slot[i] = -1;
+        }
+    };
+    reset_db_predictor();
+
     uint32_t idle_spins = 0;
+    uint64_t idle_since_ns = 0;
+    bool     proxy_sleeping = false;
     uint64_t loop_tick = 0;
 
     while (!ctx->proxy_stop.load(std::memory_order_acquire)) {
@@ -864,6 +1283,10 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
         if (ctx->proxy_reset_req.load(std::memory_order_acquire)) {
             ctx->proxy_latched_error.store(0, std::memory_order_release);
             clear_all_wd();
+            reset_db_predictor();
+#ifdef __linux__
+            pending_arrival_mask = 0u;
+#endif
             for (int32_t s = 0; s < num_slots; ++s) {
                 last_go_seq[(size_t)s] = __atomic_load_n(&ctx->proxy_send_doorbells[s].go_seq, __ATOMIC_ACQUIRE);
                 next_ready_seq[(size_t)s] = 0u;
@@ -917,17 +1340,12 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
         // 3. Scan send_doorbells[0 .. 2*max_mb*slots_per_mb - 1]
         bool any_new_doorbell = false;
-        int32_t scan_begin = 0;
-        int32_t scan_end = num_slots;
-        if (fast_poll && prof_active_op >= 0 && (loop_tick & 255u) != 0) {
-            int32_t op_span = max_mb * slots_per_mb;
-            scan_begin = prof_active_op * op_span;
-            scan_end = scan_begin + op_span;
-        }
-        for (int32_t s = scan_begin; s < scan_end; ++s) {
+        int32_t last_fired_op = -1;
+        int32_t last_fired_layer = 0;
+        auto process_doorbell_slot = [&](int32_t s) -> bool {
             xmesh_doorbell_slot_t& db = ctx->proxy_send_doorbells[s];
             uint32_t cur_go = __atomic_load_n(&db.go_seq, __ATOMIC_ACQUIRE);
-            if (cur_go == last_go_seq[(size_t)s]) continue;
+            if (cur_go == last_go_seq[(size_t)s]) return false;
 
             last_go_seq[(size_t)s] = cur_go;
             any_new_doorbell = true;
@@ -935,6 +1353,20 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             ctx->v2_stats.proxy_doorbell_ops++;
 
             int32_t op_mb = s / slots_per_mb;
+            if (op_mb >= 0 && op_mb < kMaxOm) {
+                if (!om_seen[op_mb]) {
+                    om_seen[op_mb] = true;
+                    active_oms[om_count++] = op_mb;
+                    om_wrap_slot[op_mb] = s;
+                } else if (s < om_last_slot[op_mb]) {
+                    om_wrap_slot[op_mb] = s;
+                }
+                om_last_slot[op_mb] = s;
+                int32_t ls = s % slots_per_mb;
+                int32_t next_ls = (ls + 1 < slots_per_mb) ? (ls + 1) : 0;
+                om_pred_next[op_mb] = op_mb * slots_per_mb + next_ls;
+            }
+
             int32_t op_type = (int32_t)db.op_type;
             int32_t mb_id = (int32_t)db.mb_id;
             int32_t layer_id = (int32_t)db.layer_id;
@@ -950,7 +1382,8 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
             const int32_t num_peers = std::min(ctx->cfg.num_peers, (int32_t)XMESH_MAX_DOORBELL_PEERS);
             if (prof_active_op < 0) prof_active_op = op_type;
-            prof_scan_cursor = s;
+            last_fired_op = op_type;
+            last_fired_layer = layer_id;
             if (prof_on) {
                 uint64_t db_now = monotonic_ns();
                 if (op_type == XMESH_OP_DISPATCH) {
@@ -1014,7 +1447,6 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 }
 
                 if (ctx->proxy_mock_loopback.load(std::memory_order_acquire)) {
-                    // Loopback fast completion: deliver directly to recv_flags[s]
                     wakeup_recv_slot(
                         &ctx->proxy_recv_flags[s],
                         next_ready_seq[(size_t)s],
@@ -1028,7 +1460,6 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                         clear_wd((XMESH_OP_COMBINE * max_mb + mb_id) * slots_per_mb + layer_slot);
                     }
                 } else if (op_type == XMESH_OP_DISPATCH) {
-                    // Arm roundtrip watchdog on partner COMBINE slot and self slot
                     uint64_t now = monotonic_ns();
                     int32_t partner = (XMESH_OP_COMBINE * max_mb + mb_id) * slots_per_mb + layer_slot;
                     set_wd(partner, now);
@@ -1114,17 +1545,90 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 }
             }
 #endif
+            return true;
+        };
+
+        if (opt_on && num_slots > 16) {
+            if (om_count == 0) {
+                // Cold-start scan until the first doorbell is observed
+                for (int32_t s = 0; s < num_slots; ++s) {
+                    (void)process_doorbell_slot(s);
+                }
+            } else {
+                // O(1) hot-path: check predicted next-layer and step-wrap slots for each active (op, mb)
+                for (int32_t i = 0; i < om_count; ++i) {
+                    int32_t om = active_oms[i];
+                    int32_t s_next = om_pred_next[om];
+                    if (s_next >= 0 && process_doorbell_slot(s_next)) {
+                        for (int burst = 0; burst < 15; ++burst) {
+                            int32_t sn = om_pred_next[om];
+                            if (sn < 0 || !process_doorbell_slot(sn)) break;
+                        }
+                    }
+                    int32_t s_first = om_wrap_slot[om];
+                    if (s_first >= 0 && s_first != s_next && process_doorbell_slot(s_first)) {
+                        for (int burst = 0; burst < 15; ++burst) {
+                            int32_t sn = om_pred_next[om];
+                            if (sn < 0 || !process_doorbell_slot(sn)) break;
+                        }
+                    }
+                }
+                // Low-cost incremental background sweep (4 slots/tick -> catches any new mb/op within ~25us)
+                if (!any_new_doorbell) {
+                    constexpr int32_t kBgSweepStride = 4;
+                    for (int32_t k = 0; k < kBgSweepStride; ++k) {
+                        int32_t s = bg_sweep_cursor;
+                        bg_sweep_cursor = (bg_sweep_cursor + 1 < num_slots) ? (bg_sweep_cursor + 1) : 0;
+                        if (process_doorbell_slot(s)) {
+                            int32_t fired_om = s / slots_per_mb;
+                            if (fired_om >= 0 && fired_om < kMaxOm) {
+                                for (int burst = 0; burst < 15; ++burst) {
+                                    int32_t sn = om_pred_next[fired_om];
+                                    if (sn < 0 || !process_doorbell_slot(sn)) break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            int32_t scan_begin = 0;
+            int32_t scan_end = num_slots;
+            if (fast_poll && prof_active_op >= 0 && (loop_tick & 255u) != 0) {
+                int32_t op_span = max_mb * slots_per_mb;
+                scan_begin = prof_active_op * op_span;
+                scan_end = scan_begin + op_span;
+            }
+            for (int32_t s = scan_begin; s < scan_end; ++s) {
+                (void)process_doorbell_slot(s);
+            }
         }
 
 #ifdef __linux__
         if (!ctx->is_mock && any_new_doorbell) {
             const int32_t R = ctx->cfg.num_rails;
-            for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+            const int32_t P = ctx->cfg.num_peers;
+            const bool allow_sel_sig = (opt_on && sig_k > 1);
+            // A->F Dispatch: ring-rotated to eliminate 16-to-1 Incast.
+            // F->A Combine: synchronized interleaved order across all F ranks (alternating dir
+            // on odd layers) so every A rank gets all 8 F packets in a tight burst with balanced A0/A1!
+            const bool use_combine_sync = (combine_sync && last_fired_op == XMESH_OP_COMBINE);
+            const bool reverse_comb = use_combine_sync && ((last_fired_layer & 1) != 0);
+            for (int32_t pi = 0; pi < P; ++pi) {
+                int32_t p;
+                if (use_combine_sync) {
+                    int32_t idx = reverse_comb ? (P - 1 - pi) : pi;
+                    p = combine_peer_order[(size_t)idx];
+                } else {
+                    p = peer_rot_start + pi;
+                    if (p >= P) p -= P;
+                }
                 for (int32_t r = 0; r < R; ++r) {
                     auto& batch = qp_wr_batches[(size_t)p * (size_t)R + (size_t)r];
                     if (!batch.empty()) {
                         uint64_t _tp0 = prof_on ? monotonic_ns() : 0ULL;
-                        int rc = post_chained_rdma_writes(ctx, p, r, batch.data(), (int)batch.size());
+                        int rc = post_chained_rdma_writes(
+                            ctx, p, r, batch.data(), (int)batch.size(), allow_sel_sig);
                         if (prof_on) { prof_post_ns += (monotonic_ns() - _tp0); prof_cnt_post++; }
                         batch.clear();
                         if (rc != XMESH_OK) {
@@ -1137,33 +1641,136 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             }
         }
 
-        // 4. Real IB CQ polling + async event monitoring
+        // 4. Real IB CQ polling (critical-path-first: poll RX -> wake GPU -> housekeeping!)
         if (!ctx->is_mock) {
-            if (prof_on && any_new_doorbell) {
-                uint64_t t_post1 = monotonic_ns();
-                // t_post0 was scoped above; approximate via post call below if needed
-                (void)t_post1;
-            }
-            const uint64_t async_ev_mask = fast_poll ? 4095u : 63u;
-            if ((loop_tick & async_ev_mask) == 0) {
-                int ev_rc = check_async_ib_events(ctx);
-                if (ev_rc != XMESH_OK) {
-                    ctx->v2_stats.proxy_async_faults++;
-                    wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, ev_rc);
-                    clear_all_wd();
-                }
-            }
-
-            int r_cqe = poll_recv_cqs_once(ctx);
+            uint32_t dirty_om = 0u;
+            int r_cqe = poll_recv_cqs_once(ctx, opt_on ? &dirty_om : nullptr, /*defer_repost=*/opt_on);
             if (r_cqe < 0) {
                 ctx->v2_stats.proxy_async_faults++;
                 wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, r_cqe);
                 clear_all_wd();
             } else if (r_cqe > 0) {
                 did_work = true;
+                pending_arrival_mask |= dirty_om;
             }
 
-            if ((loop_tick & 31u) == 0 || r_cqe > 0) {
+            if (opt_on) {
+                uint64_t cur_epoch = ctx->arrival_filter_epoch.load(std::memory_order_acquire);
+                if (cur_epoch != last_filter_epoch) {
+                    last_filter_epoch = cur_epoch;
+                    int32_t n_om = std::min(31, 2 * max_mb);
+                    pending_arrival_mask |= ((1u << (uint32_t)n_om) - 1u);
+                }
+            }
+
+            // Check arrival readiness per (op_type, mb_id) -- skip completely when idle!
+            bool did_wakeup = false;
+            if (!opt_on || pending_arrival_mask != 0u) {
+                uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
+                for (int32_t op = 0; op < 2; ++op) {
+                    const bool filter_disp =
+                        (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
+                    if (filter_disp && ctx->dispatch_hold.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+                    const int32_t op_gsize = filter_disp ? ctx->attn_group_size : 0;
+                    for (int32_t mb = 0; mb < max_mb; ++mb) {
+                        uint32_t om_bit = 1u << (uint32_t)(op * max_mb + mb);
+                        if (opt_on && (pending_arrival_mask & om_bit) == 0u) {
+                            continue;
+                        }
+                        uint64_t op_mask = 0ULL;
+                        if (filter_disp) {
+                            op_mask = resolve_mb_group_mask(ctx, mb);
+                            if (op_mask == 0ULL) {
+                                continue;
+                            }
+                        }
+                        int32_t matched_layer = -1;
+                        bool partial = false;
+                        uint64_t partial_ns = UINT64_MAX;
+                        uint32_t partial_layer = 0;
+                        if (try_pop_ready_layer(
+                                ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns, &partial_layer,
+                                op_mask, op_gsize)) {
+                            int32_t layer_slot = (slots_per_mb > 1) ? (matched_layer % slots_per_mb) : 0;
+                            int32_t s = (op * max_mb + mb) * slots_per_mb + layer_slot;
+                            wakeup_recv_slot(
+                                &ctx->proxy_recv_flags[s],
+                                next_ready_seq[(size_t)s],
+                                (uint32_t)matched_layer,
+                                ctx->cfg.num_peers,
+                                out_toks,
+                                XMESH_OK,
+                                ctx->v2_stats);
+                            clear_wd(s);
+                            if (op == XMESH_OP_COMBINE) {
+                                clear_wd((XMESH_OP_DISPATCH * max_mb + mb) * slots_per_mb + layer_slot);
+                            }
+                            if (prof_on) {
+                                uint64_t wk_now = monotonic_ns();
+                                if (op == XMESH_OP_COMBINE) {
+                                    if (prof_last_disp_db_ns > 0 && matched_layer == prof_last_disp_layer && wk_now > prof_last_disp_db_ns) {
+                                        uint64_t dt = wk_now - prof_last_disp_db_ns;
+                                        if (dt < 200000000ULL) {
+                                            prof_a_rtt_ns += dt;
+                                            prof_cnt_a_rtt++;
+                                            if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
+                                                prof_a_comb_skew_ns += (wk_now - partial_ns);
+                                            }
+                                        }
+                                    }
+                                    prof_last_comb_ready_ns = wk_now;
+                                    prof_last_comb_layer = matched_layer;
+                                } else {
+                                    if (prof_last_comb_db_ns > 0 && wk_now > prof_last_comb_db_ns) {
+                                        uint64_t dt = wk_now - prof_last_comb_db_ns;
+                                        if (matched_layer > prof_last_comb_layer && dt < 200000000ULL) {
+                                            prof_f_wait_ns += dt;
+                                            prof_cnt_f_wait++;
+                                        } else if (matched_layer <= prof_last_comb_layer && dt < 500000000ULL) {
+                                            prof_f_interstep_ns += dt;
+                                            prof_cnt_f_inter++;
+                                        }
+                                    }
+                                    if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
+                                        prof_f_disp_skew_ns += (wk_now - partial_ns);
+                                    }
+                                    prof_last_disp_ready_ns = wk_now;
+                                    prof_last_disp_layer = matched_layer;
+                                }
+                                maybe_dump_prof(wk_now);
+                            }
+                            did_work = true;
+                            did_wakeup = true;
+                        } else {
+                            if (opt_on) {
+                                pending_arrival_mask &= ~om_bit;
+                            }
+                            if (partial) {
+                                int32_t p_slot = (slots_per_mb > 1) ? (int32_t)(partial_layer % (uint32_t)slots_per_mb) : 0;
+                                int32_t s_wd = (op * max_mb + mb) * slots_per_mb + p_slot;
+                                if (!wd_active[(size_t)s_wd]) {
+                                    set_wd(s_wd, partial_ns);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Post-wakeup housekeeping (off critical path while GPU computes!)
+            if (opt_on && ctx->rx_repost_pending) {
+                int rp_rc = flush_deferred_rx_reposts(ctx);
+                if (rp_rc != XMESH_OK) {
+                    ctx->v2_stats.proxy_async_faults++;
+                    wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, rp_rc);
+                    clear_all_wd();
+                }
+            }
+
+            if ((!opt_on && ((loop_tick & 31u) == 0 || r_cqe > 0)) ||
+                (opt_on && ctx->total_inflight_sends > 0 && (did_wakeup || (loop_tick & 63u) == 0))) {
                 int s_rc = drain_all_send_cqs(ctx);
                 if (s_rc < 0) {
                     ctx->v2_stats.proxy_async_faults++;
@@ -1172,92 +1779,37 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
                 }
             }
 
-            // Check arrival readiness per (op_type, mb_id)
-            uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
-            for (int32_t op = 0; op < 2; ++op) {
-                const bool filter_disp =
-                    (op == XMESH_OP_DISPATCH && ctx->num_attn_groups > 1 && ctx->attn_group_size > 0);
-                if (filter_disp && ctx->dispatch_hold.load(std::memory_order_acquire)) {
-                    continue;
-                }
-                const int32_t op_gsize = filter_disp ? ctx->attn_group_size : 0;
-                for (int32_t mb = 0; mb < max_mb; ++mb) {
-                    uint64_t op_mask = 0ULL;
-                    if (filter_disp) {
-                        op_mask = resolve_mb_group_mask(ctx, mb);
-                        if (op_mask == 0ULL) {
-                            continue;
+            if (opt_on) {
+                if ((loop_tick & 4095u) == 0 || (proxy_sleeping && (loop_tick & 63u) == 0)) {
+                    uint64_t ev_now = monotonic_ns();
+                    if ((ev_now - last_async_ev_ns) >= 5000000ULL) {
+                        last_async_ev_ns = ev_now;
+                        int ev_rc = check_async_ib_events(ctx);
+                        if (ev_rc != XMESH_OK) {
+                            ctx->v2_stats.proxy_async_faults++;
+                            wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, ev_rc);
+                            clear_all_wd();
                         }
                     }
-                    int32_t matched_layer = -1;
-                    bool partial = false;
-                    uint64_t partial_ns = UINT64_MAX;
-                    uint32_t partial_layer = 0;
-                    if (try_pop_ready_layer(
-                            ctx, op, mb, -1, out_toks, &matched_layer, &partial, &partial_ns, &partial_layer,
-                            op_mask, op_gsize)) {
-                        int32_t layer_slot = (slots_per_mb > 1) ? (matched_layer % slots_per_mb) : 0;
-                        int32_t s = (op * max_mb + mb) * slots_per_mb + layer_slot;
-                        wakeup_recv_slot(
-                            &ctx->proxy_recv_flags[s],
-                            next_ready_seq[(size_t)s],
-                            (uint32_t)matched_layer,
-                            ctx->cfg.num_peers,
-                            out_toks,
-                            XMESH_OK,
-                            ctx->v2_stats);
-                        clear_wd(s);
-                        if (op == XMESH_OP_COMBINE) {
-                            clear_wd((XMESH_OP_DISPATCH * max_mb + mb) * slots_per_mb + layer_slot);
-                        }
-                        if (prof_on) {
-                            uint64_t wk_now = monotonic_ns();
-                            if (op == XMESH_OP_COMBINE) {
-                                if (prof_last_disp_db_ns > 0 && matched_layer == prof_last_disp_layer && wk_now > prof_last_disp_db_ns) {
-                                    uint64_t dt = wk_now - prof_last_disp_db_ns;
-                                    if (dt < 200000000ULL) {
-                                        prof_a_rtt_ns += dt;
-                                        prof_cnt_a_rtt++;
-                                        if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
-                                            prof_a_comb_skew_ns += (wk_now - partial_ns);
-                                        }
-                                    }
-                                }
-                                prof_last_comb_ready_ns = wk_now;
-                                prof_last_comb_layer = matched_layer;
-                            } else {
-                                if (prof_last_comb_db_ns > 0 && wk_now > prof_last_comb_db_ns) {
-                                    uint64_t dt = wk_now - prof_last_comb_db_ns;
-                                    if (matched_layer > prof_last_comb_layer && dt < 200000000ULL) {
-                                        prof_f_wait_ns += dt;
-                                        prof_cnt_f_wait++;
-                                    } else if (matched_layer <= prof_last_comb_layer && dt < 500000000ULL) {
-                                        prof_f_interstep_ns += dt;
-                                        prof_cnt_f_inter++;
-                                    }
-                                }
-                                if (partial_ns < wk_now && (wk_now - partial_ns) < 200000000ULL) {
-                                    prof_f_disp_skew_ns += (wk_now - partial_ns);
-                                }
-                                prof_last_disp_ready_ns = wk_now;
-                                prof_last_disp_layer = matched_layer;
-                            }
-                            maybe_dump_prof(wk_now);
-                        }
-                        did_work = true;
-                    } else if (partial) {
-                        int32_t p_slot = (slots_per_mb > 1) ? (int32_t)(partial_layer % (uint32_t)slots_per_mb) : 0;
-                        int32_t s_wd = (op * max_mb + mb) * slots_per_mb + p_slot;
-                        if (!wd_active[(size_t)s_wd]) {
-                            set_wd(s_wd, partial_ns);
-                        }
+                }
+            } else {
+                const uint64_t async_ev_mask = fast_poll ? 4095u : 63u;
+                if ((loop_tick & async_ev_mask) == 0) {
+                    int ev_rc = check_async_ib_events(ctx);
+                    if (ev_rc != XMESH_OK) {
+                        ctx->v2_stats.proxy_async_faults++;
+                        wakeup_all_slots_fault(ctx, num_slots, next_ready_seq, ev_rc);
+                        clear_all_wd();
                     }
                 }
             }
         }
 #else
         (void)any_new_doorbell;
+        (void)last_fired_op;
+        (void)last_fired_layer;
         (void)loop_tick;
+        (void)maybe_dump_prof;
 #endif
         if (ctx->is_mock && !ctx->proxy_mock_loopback.load(std::memory_order_acquire)) {
             uint32_t out_toks[XMESH_MAX_DOORBELL_PEERS]{};
@@ -1310,8 +1862,8 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
             }
         }
 
-        // 5. Watchdog timeout check (O(1) skip if wd_active_count == 0!)
-        if (wd_active_count > 0) {
+        // 5. Watchdog timeout check (O(1) skip if wd_active_count == 0; gated during active spin, immediate on sleep)
+        if (wd_active_count > 0 && (!opt_on || (loop_tick & 1023u) == 0 || proxy_sleeping)) {
             uint64_t now = monotonic_ns();
             for (int32_t s = 0; s < num_slots; ++s) {
                 if (wd_active[(size_t)s] && (now - wd_start_ns[(size_t)s]) >= watchdog_ns) {
@@ -1327,18 +1879,39 @@ static void graph_proxy_loop(xmesh_ctx* ctx) {
 
         if (did_work) {
             idle_spins = 0;
+            idle_since_ns = 0;
+            proxy_sleeping = false;
         } else {
             idle_spins++;
-            if (idle_spins < 65536u) {
-                XMESH_CPU_PAUSE();
-            } else if (idle_spins < 131072u) {
-                std::this_thread::yield();
+            if (opt_on && spin_budget_ns > 0) {
+                if (!proxy_sleeping) {
+                    // Time-based spin budget: NEVER sleep during 8ms A_interstep or 430us F_wait!
+                    if (idle_spins == 4096u) {
+                        idle_since_ns = monotonic_ns();
+                    } else if (idle_spins > 4096u && (idle_spins & 4095u) == 0u) {
+                        if ((monotonic_ns() - idle_since_ns) >= spin_budget_ns) {
+                            proxy_sleeping = true;
+                        }
+                    }
+                    XMESH_CPU_PAUSE();
+                } else {
+                    usleep((wd_active_count > 0) ? 50 : 100);
+                }
             } else {
-                usleep((wd_active_count > 0) ? 50 : 100);
+                if (idle_spins < 65536u) {
+                    XMESH_CPU_PAUSE();
+                } else if (idle_spins < 131072u) {
+                    std::this_thread::yield();
+                } else {
+                    proxy_sleeping = true;
+                    usleep((wd_active_count > 0) ? 50 : 100);
+                }
             }
         }
         ctx->proxy_loop_tick.fetch_add(1, std::memory_order_release);
     }
+
+    prof_logger.shutdown();
 }
 
 } // namespace
@@ -1759,6 +2332,12 @@ int xmesh_init_endpoints(
             qs.local_psn = (pid_mix + (uint32_t)p * 7919u + (uint32_t)r * 1013u) & 0xFFFFFFu;
             qs.inflight_sends = 0;
             qs.rx_deficit = 0;
+            qs.unsignaled_sends = 0;
+            memset(qs.unsignaled_mb_counts, 0, sizeof(qs.unsignaled_mb_counts));
+            qs.sig_cap = (uint32_t)std::max(64, ctx->cfg.sq_depth + 16);
+            qs.sig_ring.assign(qs.sig_cap, QpState::SigBatch{});
+            qs.sig_head = 0;
+            qs.sig_tail = 0;
 
             xmesh_rail_endpoint_t& ep = local_eps[(size_t)p * (size_t)ctx->cfg.num_rails + (size_t)r];
             memset(&ep, 0, sizeof(ep));
@@ -1777,6 +2356,8 @@ int xmesh_init_endpoints(
             ep.active_mtu = rs.active_mtu;
         }
     }
+    ctx->total_inflight_sends = 0;
+    ctx->rx_repost_pending = false;
     return XMESH_OK;
 #else
     (void)ctx;
@@ -1812,6 +2393,14 @@ int xmesh_connect_endpoints(
             qs.remote_slot_bytes = rep.slot_bytes;
             qs.remote_num_peers = rep.num_peers;
             qs.remote_max_microbatches = rep.max_microbatches;
+
+            // Pre-initialize single-WR fast template for zero-memset hot posts
+            memset(&qs.fast_sge, 0, sizeof(qs.fast_sge));
+            memset(&qs.fast_wr, 0, sizeof(qs.fast_wr));
+            qs.fast_sge.lkey = rs.send_mr ? rs.send_mr->lkey : 0u;
+            qs.fast_wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+            qs.fast_wr.wr.rdma.rkey = qs.remote_recv_rkey;
+            qs.fast_wr.next = nullptr;
 
             ibv_qp_attr rtr_attr{};
             rtr_attr.qp_state = IBV_QPS_RTR;
@@ -2163,6 +2752,17 @@ int xmesh_flush_sends(xmesh_ctx_t* ctx, int32_t mb_id, int32_t timeout_ms) {
     if (ctx->is_mock) return XMESH_OK;
 
 #ifdef __linux__
+    // Flush any trailing unsignaled sends on any QP so every inflight WR yields a CQE
+    for (int32_t p = 0; p < ctx->cfg.num_peers; ++p) {
+        for (int32_t r = 0; r < ctx->cfg.num_rails; ++r) {
+            QpState& qs = ctx->qp_at(p, r);
+            if (qs.qp && qs.unsignaled_sends > 0) {
+                int frc = flush_qp_unsignaled(ctx, p, r);
+                if (frc != XMESH_OK) return frc;
+            }
+        }
+    }
+
     uint64_t start_ns = monotonic_ns();
     uint64_t deadline_ns = (timeout_ms > 0) ? (start_ns + (uint64_t)timeout_ms * 1000000ULL) : 0ULL;
 
@@ -2582,6 +3182,7 @@ int xmesh_set_attn_group_topology(
             ctx->active_attn_group_mask_per_mb[mb].store(0ULL, std::memory_order_release);
         }
     }
+    ctx->arrival_filter_epoch.fetch_add(1, std::memory_order_release);
     return XMESH_OK;
 }
 
@@ -2611,6 +3212,7 @@ int xmesh_set_active_attn_group_mask(
     }
     ctx->active_attn_group_mask.store(group_mask, std::memory_order_release);
     ctx->use_per_mb_group_mask.store(false, std::memory_order_release);
+    ctx->arrival_filter_epoch.fetch_add(1, std::memory_order_release);
     if (group_mask == 0ULL) {
         ctx->active_attn_group.store(-1, std::memory_order_release);
     } else if ((group_mask & (group_mask - 1ULL)) == 0ULL) {
@@ -2657,6 +3259,7 @@ int xmesh_set_mb_attn_group_mask(
     if (!was_per_mb) {
         ctx->use_per_mb_group_mask.store(true, std::memory_order_release);
     }
+    ctx->arrival_filter_epoch.fetch_add(1, std::memory_order_release);
     return XMESH_OK;
 }
 
@@ -2672,6 +3275,7 @@ int xmesh_set_dispatch_hold(xmesh_ctx_t* ctx, int32_t hold) {
     bool new_val = (hold != 0);
     bool prev = ctx->dispatch_hold.load(std::memory_order_acquire);
     ctx->dispatch_hold.store(new_val, std::memory_order_release);
+    ctx->arrival_filter_epoch.fetch_add(1, std::memory_order_release);
     if (!prev && new_val && ctx->proxy_running.load(std::memory_order_acquire)) {
         uint64_t t0 = ctx->proxy_loop_tick.load(std::memory_order_acquire);
         uint64_t deadline_ns = monotonic_ns() + 100000000ULL;
