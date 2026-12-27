@@ -727,9 +727,201 @@ def install_xmesh_afd_plugin() -> bool:
         fail_fast=_is_truthy_env("XMESH_BLOCK_UNSAFE_ROCM_DBO")
     )
 
+    # 6b. R19 Step 1A: fuse post-combine (*routed_scaling_factor + shared_output) into
+    #     xmesh_a_combine_scatter_add (saves 2 BF16 elementwise launches per MoE layer)
+    install_r19_combine_epilogue_fusion()
+
+    # NOTE: R19 Step 1B/2 gfx942 DSA & Attention HIP ops hooks are installed inside worker
+    # processes (XMeshAFDConnectorV2.__init__) via r19_dsa_ops / r19_attn_ops to avoid
+    # initializing a HIP context in the parent process before multiprocessing fork/spawn.
+
     # 7. Cross-version / cross-vendor Mooncake hooks are installed by install_mooncake_compat()
     #    at entry so P0 (`ffn-0`, without afd_plugin) and A (`attn-0/attn-1`, with afd_plugin) both activate.
 
+    return True
+
+
+def install_r19_combine_epilogue_fusion() -> bool:
+    """Fuse (*routed_scaling_factor + shared_output) into XMeshAFDConnectorV2.recv_ffn_output.
+
+    Controlled by XMESH_R19_FUSE_COMBINE (default "1" when enabled; set "0" to disable).
+    Active only on AFDRoutedExpertsMoERunner instances where:
+      - shared_experts is present
+      - routed_output_transform is None
+      - _fused_output_is_reduced is False
+      - hidden_states dtype != float16 and og_hidden_dim_pre_xform is None
+    Preserves exact semantics of MoERunner.forward (including _maybe_reduce_final_output
+    and _maybe_add_zero_expert_output) while eliminating two BF16 kernels per MoE layer.
+    """
+    if not _is_truthy_env("XMESH_R19_FUSE_COMBINE", default="1"):
+        return False
+    try:
+        remote_mod = importlib.import_module("afd_plugin.model_executor.ffn.remote")
+        moe_runner_mod = importlib.import_module(
+            "vllm.model_executor.layers.fused_moe.runner.moe_runner"
+        )
+    except Exception:
+        return False
+
+    method_cls = getattr(remote_mod, "AFDRemoteMoEMethod", None)
+    runner_cls = getattr(remote_mod, "AFDRoutedExpertsMoERunner", None)
+    unpack_fn = getattr(moe_runner_mod, "_unpack", None)
+    if method_cls is None or runner_cls is None or not callable(unpack_fn):
+        return False
+
+    if getattr(runner_cls, "_xmesh_r19_combine_fused", False):
+        return True
+
+    orig_runner_init = runner_cls.__init__
+    orig_runner_fwd = runner_cls.forward
+    orig_method_apply = method_cls.apply
+    get_afd_meta = getattr(remote_mod, "_current_afd_metadata", None)
+    get_stage_idx = getattr(remote_mod, "_current_stage_idx", None)
+    stage_ntok = getattr(remote_mod, "_stage_num_tokens", None)
+    unroute_tp = getattr(remote_mod, "_unroute_tp_padding", None)
+    send_attn = getattr(remote_mod, "_send_attention_output", None)
+    dbo_yield = getattr(remote_mod, "maybe_apply_dbo_yield", None)
+    se_order = getattr(remote_mod, "SharedExpertsOrder", None)
+    if any(x is None for x in (get_afd_meta, send_attn, dbo_yield, se_order)):
+        return False
+
+    import torch  # type: ignore[import-not-found]
+
+    def _patched_runner_init(self, *args, **kwargs):
+        orig_runner_init(self, *args, **kwargs)
+        qm = getattr(self, "_quant_method", None)
+        in_dtype = getattr(getattr(self, "moe_config", None), "in_dtype", None)
+        can_fuse = (
+            isinstance(qm, method_cls)
+            and getattr(self, "_shared_experts", None) is not None
+            and getattr(self, "shared_expert_gate", None) is None
+            and getattr(self, "routed_output_transform", None) is None
+            and not getattr(self, "_fused_output_is_reduced", False)
+            and in_dtype != torch.float16
+        )
+        self._xmesh_r19_fuse_ok = bool(can_fuse)
+        if can_fuse:
+            apply_scale = getattr(self, "apply_routed_scale_to_output", True)
+            qm._xmesh_r19_fuse_scale = (
+                float(getattr(self, "routed_scaling_factor", 1.0)) if apply_scale else 1.0
+            )
+            qm._xmesh_r19_fuse_enabled = True
+            qm._xmesh_r19_fused_last = False
+        elif qm is not None:
+            qm._xmesh_r19_fuse_enabled = False
+            qm._xmesh_r19_fused_last = False
+
+    def _patched_method_apply(
+        self,
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        shared_experts,
+        shared_experts_input,
+    ):
+        self._xmesh_r19_fused_last = False
+        if not getattr(self, "_xmesh_r19_fuse_enabled", False) or shared_experts is None or x.dtype == torch.float16:
+            return orig_method_apply(
+                self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            )
+        afd_metadata = get_afd_meta()
+        conn = getattr(afd_metadata, "connector", None)
+        # Only fuse if connector accepts residual/combine_scale (XMeshAFDConnectorV2)
+        if conn is None or not hasattr(conn, "_static_t2p_pending"):
+            return orig_method_apply(
+                self, layer, x, topk_weights, topk_ids, shared_experts, shared_experts_input
+            )
+        if self.tp_size > 1 and callable(stage_ntok) and callable(get_stage_idx) and callable(unroute_tp):
+            num_tokens = stage_ntok(afd_metadata, get_stage_idx(afd_metadata))
+            topk_ids = unroute_tp(topk_ids, num_tokens)
+        stage_idx = send_attn(
+            afd_metadata,
+            x,
+            layer_idx=self.layer_idx,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+        )
+        assert shared_experts_input is not None
+        shared_experts(shared_experts_input, se_order.MK_INTERNAL_OVERLAPPED)
+        x = dbo_yield(x, role="attention")
+        # Peek _output[_output_idx] WITHOUT calling shared_experts.output (which
+        # pops the slot to None and would break MoERunner._apply_quant_method's
+        # subsequent read of self._shared_experts.output).
+        sh_buf = getattr(shared_experts, "_output", None)
+        sh_idx = getattr(shared_experts, "_output_idx", 0)
+        sh_out = sh_buf[sh_idx] if (sh_buf is not None and sh_idx < len(sh_buf)) else None
+        if sh_out is not None and sh_out.shape == x.shape and sh_out.dtype == x.dtype:
+            fuse_scale = float(getattr(self, "_xmesh_r19_fuse_scale", 1.0))
+            self._xmesh_r19_fused_last = True
+            return conn.recv_ffn_output(
+                ref_tensor=torch.empty_like(x),
+                ubatch_idx=stage_idx,
+                residual=sh_out,
+                combine_scale=fuse_scale,
+            )
+        return conn.recv_ffn_output(
+            ref_tensor=torch.empty_like(x),
+            ubatch_idx=stage_idx,
+        )
+
+    def _patched_runner_forward(
+        self,
+        hidden_states,
+        router_logits,
+        input_ids=None,
+        shared_experts_input=None,
+    ):
+        if not getattr(self, "_xmesh_r19_fuse_ok", False) or hidden_states.dtype == torch.float16:
+            return orig_runner_fwd(
+                self,
+                hidden_states,
+                router_logits,
+                input_ids=input_ids,
+                shared_experts_input=shared_experts_input,
+            )
+        orig_hs, orig_sh = hidden_states, shared_experts_input
+        if shared_experts_input is None:
+            hidden_states, shared_experts_input = self.apply_routed_input_transform(hidden_states)
+        hidden_states, og_hidden_dim_pre_xform, og_hidden_dim_post_xform = (
+            self._maybe_pad_hidden_states(shared_experts_input, hidden_states)
+        )
+        if og_hidden_dim_pre_xform is not None:
+            # Padding active: disable fused path cleanly and fall back
+            self._quant_method._xmesh_r19_fuse_enabled = False
+            return orig_runner_fwd(
+                self,
+                orig_hs,
+                router_logits,
+                input_ids=input_ids,
+                shared_experts_input=orig_sh,
+            )
+        result = self._forward_entry(
+            hidden_states,
+            router_logits,
+            shared_experts_input,
+            input_ids,
+            self._encode_layer_name(),
+            self.moe_config.hidden_dim_unpadded
+            if self._quant_method.has_unpadded_output
+            else 0,
+        )
+        # fused_output already contains (shared_output + routed_scaling_factor * routed_output)
+        _shared_output, fused_output = unpack_fn(result)
+        if not getattr(self._quant_method, "_xmesh_r19_fused_last", False):
+            if getattr(self, "apply_routed_scale_to_output", True) and self.routed_scaling_factor != 1.0:
+                fused_output = fused_output * self.routed_scaling_factor
+            if _shared_output is not None:
+                fused_output = fused_output + _shared_output
+        fused_output = self._maybe_reduce_final_output(
+            fused_output, og_hidden_dim_post_xform, self._fused_output_is_reduced
+        )
+        return self._maybe_add_zero_expert_output(fused_output)
+
+    runner_cls.__init__ = _patched_runner_init
+    runner_cls.forward = _patched_runner_forward
+    method_cls.apply = _patched_method_apply
+    runner_cls._xmesh_r19_combine_fused = True
     return True
 
 

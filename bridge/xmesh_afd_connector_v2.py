@@ -1373,6 +1373,25 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
         self._static_f_err: list[torch.Tensor] = []
         self._static_f_ml: list[torch.Tensor] = []
         self._static_f_scratch_per_stage: list[dict[str, Any]] = []
+        if self.is_attn and HAS_TORCH and str(self.device) != "cpu":
+            try:
+                import r19_dsa_ops  # type: ignore[import-not-found]
+
+                r19_dsa_ops.install_runtime_hooks(device=self.device)
+            except Exception as exc:
+                print(
+                    f"[XMeshAFDConnectorV2] WARNING: r19_dsa_ops hook install skipped: {exc}",
+                    file=sys.stderr,
+                )
+            try:
+                import r19_attn_ops  # type: ignore[import-not-found]
+
+                r19_attn_ops.install_runtime_hooks(device=self.device)
+            except Exception as exc:
+                print(
+                    f"[XMeshAFDConnectorV2] WARNING: r19_attn_ops hook install skipped: {exc}",
+                    file=sys.stderr,
+                )
         self._static_f_expert_map: torch.Tensor | None = None
         self._static_f_u_cap: int = 0
         self._static_f_m_cap: int = 0
@@ -2177,11 +2196,15 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                         self._wire_bytes_recv += nbytes
                 pt_t = pt
 
+            residual_t = kwargs.get("residual", None)
+            combine_scale = float(kwargs.get("combine_scale", 1.0))
             return _xgk.xmesh_a_combine_scatter_add(
                 recv_ring,
                 pt_t,
                 t2p,
                 ref_tensor,
+                residual=residual_t,
+                combine_scale=combine_scale,
                 mb_id=stage_idx,
                 wire_dtype=wire_id,
                 zero_init=True,
@@ -2214,6 +2237,12 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                 deq_f = act_f.to(dtype=out.dtype, device=out.device)
             idx = saved.peer_indices[f].to(out.device, dtype=torch.long)
             out.index_add_(0, idx, deq_f.to(device=out.device, dtype=out.dtype))
+        combine_scale = float(kwargs.get("combine_scale", 1.0))
+        if combine_scale != 1.0:
+            out.mul_(combine_scale)
+        residual_t = kwargs.get("residual", None)
+        if residual_t is not None:
+            out.add_(residual_t)
         return out
 
     # ==============================

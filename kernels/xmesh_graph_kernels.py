@@ -24,6 +24,7 @@ Design invariants:
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import time
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
@@ -38,11 +39,14 @@ except ImportError:  # pragma: no cover - CPU dev boxes without PyTorch
     torch = None  # type: ignore[assignment]
     HAS_TORCH = False
 
+_IS_ROCM = bool(HAS_TORCH and getattr(getattr(torch, "version", None), "hip", None))
+_HAS_TRITON_E4B8 = False
 try:
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
+    _HAS_TRITON_E4B8 = hasattr(tl, "float8e4b8")
 except ImportError:  # pragma: no cover
     triton = None  # type: ignore[assignment]
     tl = None  # type: ignore[assignment]
@@ -377,6 +381,7 @@ if HAS_TRITON:
         K_PAD: tl.constexpr,
         WIRE_DTYPE: tl.constexpr,
         NUM_BLK: tl.constexpr,
+        USE_HW_FNUZ: tl.constexpr,
     ):
         pid_t = tl.program_id(0)
         pid_f = tl.program_id(1)
@@ -420,7 +425,12 @@ if HAS_TRITON:
                 vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
                 amax = tl.max(tl.abs(vals), axis=0)
                 scale = tl.maximum(amax / 448.0, 1e-12)
-                q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
+                if USE_HW_FNUZ:
+                    # gfx942 native e4m3fnuz (bias=8): 0.5*clamp(x,-448,448) is bit-exact IEEE e4m3fn (bias=7)
+                    q_f = tl.minimum(tl.maximum(vals / scale, -448.0), 448.0) * 0.5
+                    q_u8 = q_f.to(tl.float8e4b8).to(tl.uint8, bitcast=True)
+                else:
+                    q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
                 tl.store(dst_base + offs, q_u8, mask=m)
                 scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
                 tl.store(scale_ptr, scale)
@@ -433,6 +443,112 @@ if HAS_TRITON:
         w_bits = masked_ws.to(tl.int32, bitcast=True)
         tl.store(meta_i32 + 1 + k_offs, masked_ids, mask=k_mask)
         tl.store(meta_i32 + 1 + K + k_offs, w_bits, mask=k_mask)
+
+    @triton.jit
+    def _a_pack_dispatch_v2_triton_kernel(
+        hidden_ptr,          # bf16/fp16/fp32 [B_max, H]
+        topk_ids_ptr,        # int32 [B_max, K]
+        topk_w_ptr,          # float32 [B_max, K]
+        e2f_ptr,             # int32 [E]
+        send_buf_ptr,        # uint8 [F, slot_bytes]
+        peer_tokens_ptr,     # int32 [F] (overwritten deterministically; no pre-zero needed)
+        tok_to_pos_ptr,      # int32 [B_max, F]
+        stride_h_row,
+        slot_bytes,
+        tok_wire_stride,
+        num_experts,
+        hidden_size,
+        B_max,
+        B_PAD: tl.constexpr,
+        K: tl.constexpr,
+        K_PAD: tl.constexpr,
+        NUM_F: tl.constexpr,
+        WIRE_DTYPE: tl.constexpr,
+        NUM_BLK: tl.constexpr,
+        USE_HW_FNUZ: tl.constexpr,
+    ):
+        """R19 Step 1A 2D-parallel A-side pack+quant kernel for decode batches (B_max <= 64).
+
+        Grid = (B_max, NUM_BLK + 1):
+          - b_idx in [0, NUM_BLK): quantize each 128-elem block ONCE (native gfx942 float8e4b8
+            when USE_HW_FNUZ=1) and scatter to all hit F peers using deterministic zero-atomic
+            prefix-sum positions.
+          - b_idx == NUM_BLK: write tok_to_pos, per-peer routing metadata, and (pid_t==0) peer_tokens.
+        """
+        pid_t = tl.program_id(0)
+        b_idx = tl.program_id(1)
+
+        t_offs = tl.arange(0, B_PAD)
+        k_offs = tl.arange(0, K_PAD)
+        t_mask = t_offs < B_max
+        k_mask = k_offs < K
+        bk_mask = t_mask[:, None] & k_mask[None, :]
+
+        eids_bk = tl.load(topk_ids_ptr + t_offs[:, None] * K + k_offs[None, :], mask=bk_mask, other=-1)
+        valid_bk = bk_mask & (eids_bk >= 0) & (eids_bk < num_experts)
+        tf_bk = tl.load(e2f_ptr + tl.where(valid_bk, eids_bk, 0), mask=valid_bk, other=-1)
+
+        before_mask = t_offs < pid_t
+        self_mask = t_offs == pid_t
+
+        if b_idx < NUM_BLK:
+            src_row = hidden_ptr + pid_t.to(tl.int64) * stride_h_row
+            h_lanes = tl.arange(0, 128)
+            offs = b_idx * 128 + h_lanes
+            m = offs < hidden_size
+            if WIRE_DTYPE == 0:
+                vals_u16 = tl.load(src_row + offs, mask=m, other=0.0).to(tl.bfloat16).to(tl.uint16, bitcast=True)
+                for f in tl.static_range(0, NUM_F):
+                    hit_b = tl.max((valid_bk & (tf_bk == f)).to(tl.int32), axis=1)
+                    is_hit = tl.sum(tl.where(self_mask, hit_b, 0), axis=0)
+                    if is_hit != 0:
+                        pos = tl.sum(tl.where(before_mask, hit_b, 0), axis=0)
+                        dst_base = send_buf_ptr + tl.full([], f, tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+                        dst_u16 = (dst_base + b_idx * 128 * 2).to(tl.pointer_type(tl.uint16))
+                        tl.store(dst_u16 + h_lanes, vals_u16, mask=m)
+            else:
+                vals = tl.load(src_row + offs, mask=m, other=0.0).to(tl.float32)
+                amax = tl.max(tl.abs(vals), axis=0)
+                scale = tl.maximum(amax / 448.0, 1e-12)
+                if USE_HW_FNUZ:
+                    q_f = tl.minimum(tl.maximum(vals / scale, -448.0), 448.0) * 0.5
+                    q_u8 = q_f.to(tl.float8e4b8).to(tl.uint8, bitcast=True)
+                else:
+                    q_u8 = _triton_f32_to_e4m3fn_u8(vals / scale)
+                for f in tl.static_range(0, NUM_F):
+                    hit_b = tl.max((valid_bk & (tf_bk == f)).to(tl.int32), axis=1)
+                    is_hit = tl.sum(tl.where(self_mask, hit_b, 0), axis=0)
+                    if is_hit != 0:
+                        pos = tl.sum(tl.where(before_mask, hit_b, 0), axis=0)
+                        dst_base = send_buf_ptr + tl.full([], f, tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+                        tl.store(dst_base + offs, q_u8, mask=m)
+                        scale_ptr = (dst_base + hidden_size + b_idx * 4).to(tl.pointer_type(tl.float32))
+                        tl.store(scale_ptr, scale)
+        else:
+            act_bytes = hidden_size * 2 if WIRE_DTYPE == 0 else (hidden_size + NUM_BLK * 4)
+            cur_eids = tl.load(topk_ids_ptr + pid_t * K + k_offs, mask=k_mask, other=-1)
+            cur_ws = tl.load(topk_w_ptr + pid_t * K + k_offs, mask=k_mask, other=0.0)
+            cur_valid = k_mask & (cur_eids >= 0) & (cur_eids < num_experts)
+            cur_tf = tl.load(e2f_ptr + tl.where(cur_valid, cur_eids, 0), mask=cur_valid, other=-1)
+            for f in tl.static_range(0, NUM_F):
+                hit_b = tl.max((valid_bk & (tf_bk == f)).to(tl.int32), axis=1)
+                is_hit = tl.sum(tl.where(self_mask, hit_b, 0), axis=0)
+                if is_hit != 0:
+                    pos = tl.sum(tl.where(before_mask, hit_b, 0), axis=0)
+                    tl.store(tok_to_pos_ptr + pid_t * NUM_F + f, pos)
+                    dst_base = send_buf_ptr + tl.full([], f, tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
+                    meta_i32 = (dst_base + act_bytes).to(tl.pointer_type(tl.int32))
+                    tl.store(meta_i32, pid_t)
+                    local_match = cur_valid & (cur_tf == f)
+                    masked_ids = tl.where(local_match, cur_eids, -1)
+                    masked_ws = tl.where(local_match, cur_ws, 0.0).to(tl.int32, bitcast=True)
+                    tl.store(meta_i32 + 1 + k_offs, masked_ids, mask=k_mask)
+                    tl.store(meta_i32 + 1 + K + k_offs, masked_ws, mask=k_mask)
+                else:
+                    tl.store(tok_to_pos_ptr + pid_t * NUM_F + f, -1)
+                if pid_t == 0:
+                    cnt_f = tl.sum(hit_b, axis=0)
+                    tl.store(peer_tokens_ptr + f, cnt_f)
 
     @triton.jit
     def _a_fused_epilogue_pack_dispatch_triton_kernel(
@@ -1084,28 +1200,26 @@ if HAS_TRITON:
         slot_bytes,
         tok_wire_stride,
         hidden_size,
+        combine_scale,       # float32 scale applied to combined routed output before adding residual
         WIRE_DTYPE: tl.constexpr,
         ZERO_INIT: tl.constexpr,
         HAS_RESIDUAL: tl.constexpr,
+        APPLY_SCALE: tl.constexpr,
         NUM_F: tl.constexpr,
         BLOCK_H: tl.constexpr,
+        USE_HW_FNUZ: tl.constexpr,
     ):
         pid_t = tl.program_id(0)
         pid_b = tl.program_id(1)
         offs = pid_b * BLOCK_H + tl.arange(0, BLOCK_H)
         m = offs < hidden_size
 
-        if HAS_RESIDUAL:
-            acc = tl.load(residual_ptr + pid_t.to(tl.int64) * stride_res_row + offs, mask=m, other=0.0).to(tl.float32)
-        elif not ZERO_INIT:
-            acc = tl.load(out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs, mask=m, other=0.0).to(tl.float32)
-        else:
-            acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_H], dtype=tl.float32)
 
-        for f in range(0, NUM_F):
+        for f in tl.static_range(0, NUM_F):
             pos = tl.load(tok_to_pos_ptr + pid_t * NUM_F + f)
             cnt_f = tl.load(peer_tokens_ptr + f)
-            if pos >= 0 and pos < cnt_f:
+            if (pos >= 0) & (pos < cnt_f):
                 src_base = recv_buf_ptr + tl.full([], f, tl.int64) * slot_bytes + pos.to(tl.int64) * tok_wire_stride
                 if WIRE_DTYPE == 0:
                     src_u16 = (src_base + offs * 2).to(tl.pointer_type(tl.uint16))
@@ -1115,7 +1229,20 @@ if HAS_TRITON:
                     q_u8 = tl.load(src_base + offs, mask=m, other=0)
                     scale_ptr = (src_base + hidden_size + pid_b * 4).to(tl.pointer_type(tl.float32))
                     scale = tl.load(scale_ptr)
-                    acc += _triton_e4m3fn_u8_to_f32(q_u8) * scale
+                    if USE_HW_FNUZ:
+                        # CRITICAL NaN guard: CUDA IEEE e4m3fn emits 0x80 (-0.0), which is NaN in gfx942 fnuz!
+                        safe_u8 = tl.where(q_u8 == 0x80, 0, q_u8).to(tl.uint8)
+                        acc += safe_u8.to(tl.float8e4b8, bitcast=True).to(tl.float32) * (2.0 * scale)
+                    else:
+                        acc += _triton_e4m3fn_u8_to_f32(q_u8) * scale
+
+        if APPLY_SCALE:
+            acc = acc * combine_scale
+
+        if HAS_RESIDUAL:
+            acc = acc + tl.load(residual_ptr + pid_t.to(tl.int64) * stride_res_row + offs, mask=m, other=0.0).to(tl.float32)
+        elif not ZERO_INIT:
+            acc = acc + tl.load(out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs, mask=m, other=0.0).to(tl.float32)
 
         out_ptr = out_res_ptr + pid_t.to(tl.int64) * stride_out_row + offs
         tl.store(out_ptr, acc.to(out_ptr.dtype.element_ty), mask=m)
@@ -1376,26 +1503,59 @@ def xmesh_a_pack_dispatch(
         if use_triton:
             num_blk = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
             k_pad = _next_pow2(K)
-            _a_pack_dispatch_triton_kernel[(B_max, F)](
-                hidden_states,
-                _as_contiguous_dtype(topk_ids, torch.int32),
-                _as_contiguous_dtype(topk_weights, torch.float32),
-                _as_contiguous_dtype(expert_to_f_rank, torch.int32),
-                send_mb,
-                out_peer_tokens,
-                out_tok_to_peer_pos,
-                hidden_states.stride(0),
-                slot_bytes,
-                tok_wire_stride,
-                E,
-                H,
-                F,
-                K=K,
-                K_PAD=k_pad,
-                WIRE_DTYPE=wire_dtype,
-                NUM_BLK=num_blk,
-                num_warps=2,
+            use_hw_fnuz = 1 if (_IS_ROCM and _HAS_TRITON_E4B8) else 0
+            pack_v2_en = os.environ.get("XMESH_R19_PACK_V2", "1").strip().lower() not in (
+                "0", "false", "no", "off"
             )
+            use_v2 = pack_v2_en and (B_max <= 64) and (F <= 16)
+            if use_v2:
+                b_pad = max(16, _next_pow2(B_max))
+                nw = 1 if _IS_ROCM else 2
+                _a_pack_dispatch_v2_triton_kernel[(B_max, num_blk + 1)](
+                    hidden_states,
+                    _as_contiguous_dtype(topk_ids, torch.int32),
+                    _as_contiguous_dtype(topk_weights, torch.float32),
+                    _as_contiguous_dtype(expert_to_f_rank, torch.int32),
+                    send_mb,
+                    out_peer_tokens,
+                    out_tok_to_peer_pos,
+                    hidden_states.stride(0),
+                    slot_bytes,
+                    tok_wire_stride,
+                    E,
+                    H,
+                    B_max,
+                    B_PAD=b_pad,
+                    K=K,
+                    K_PAD=k_pad,
+                    NUM_F=F,
+                    WIRE_DTYPE=wire_dtype,
+                    NUM_BLK=num_blk,
+                    USE_HW_FNUZ=use_hw_fnuz,
+                    num_warps=nw,
+                )
+            else:
+                _a_pack_dispatch_triton_kernel[(B_max, F)](
+                    hidden_states,
+                    _as_contiguous_dtype(topk_ids, torch.int32),
+                    _as_contiguous_dtype(topk_weights, torch.float32),
+                    _as_contiguous_dtype(expert_to_f_rank, torch.int32),
+                    send_mb,
+                    out_peer_tokens,
+                    out_tok_to_peer_pos,
+                    hidden_states.stride(0),
+                    slot_bytes,
+                    tok_wire_stride,
+                    E,
+                    H,
+                    F,
+                    K=K,
+                    K_PAD=k_pad,
+                    WIRE_DTYPE=wire_dtype,
+                    NUM_BLK=num_blk,
+                    USE_HW_FNUZ=use_hw_fnuz,
+                    num_warps=2,
+                )
             if not skip_nbytes_compute:
                 out_peer_nbytes.copy_(out_peer_tokens.to(torch.int64) * tok_wire_stride)
             return out_peer_tokens, out_peer_nbytes, out_tok_to_peer_pos
@@ -2891,6 +3051,7 @@ def xmesh_a_combine_scatter_add(
     out_residual: Any,
     *,
     residual: Optional[Any] = None,
+    combine_scale: float = 1.0,
     mb_id: int = 0,
     op_type: int = XMESH_OP_COMBINE,
     wire_dtype: int = XMESH_WIRE_BF16,
@@ -2900,8 +3061,10 @@ def xmesh_a_combine_scatter_add(
     """
     A-side static unpack + scatter_add reduction from recv_ring_buf[COMBINE, mb, f]
     directly into residual stream out_residual[B_max, H].
-    When `residual` is provided, initializes accumulator from `residual` and stores
-    `residual + combined` directly into `out_residual` in a single kernel.
+    When `combine_scale != 1.0`, multiplies the combined routed output by `combine_scale`
+    in FP32 before adding `residual` (fuses routed_scaling_factor + shared_output add).
+    When `residual` is provided, stores `residual + combine_scale * combined` directly
+    into `out_residual` in a single kernel.
     When `residual is None` and `zero_init=True`, directly overwrites `out_residual`
     without reading it or launching a prior `.zero_()` kernel.
     """
@@ -2911,6 +3074,8 @@ def xmesh_a_combine_scatter_add(
     B_max = int(out_residual.shape[0])
     H = int(out_residual.shape[1])
     tok_wire_stride = get_wire_token_stride(wire_dtype, H, meta_ints_per_token=0)
+    scale_f = float(combine_scale)
+    apply_scale = 1 if scale_f != 1.0 else 0
 
     if HAS_TORCH and isinstance(out_residual, torch.Tensor):
         if B_max == 0 or F == 0 or H == 0:
@@ -2931,6 +3096,8 @@ def xmesh_a_combine_scatter_add(
         ):
             grid_h = (H + XMESH_FP8_BLOCK_SIZE - 1) // XMESH_FP8_BLOCK_SIZE
             res_arg = residual if residual is not None else out_residual
+            use_hw_fnuz = 1 if (_IS_ROCM and _HAS_TRITON_E4B8) else 0
+            nw = 1 if _IS_ROCM else 4
             _a_combine_scatter_add_triton_kernel[(B_max, grid_h)](
                 recv_mb,
                 pt_i32,
@@ -2942,11 +3109,15 @@ def xmesh_a_combine_scatter_add(
                 slot_bytes,
                 tok_wire_stride,
                 H,
+                scale_f,
                 WIRE_DTYPE=wire_dtype,
                 ZERO_INIT=zero_init,
                 HAS_RESIDUAL=has_res,
+                APPLY_SCALE=apply_scale,
                 NUM_F=F,
                 BLOCK_H=XMESH_FP8_BLOCK_SIZE,
+                USE_HW_FNUZ=use_hw_fnuz,
+                num_warps=nw,
             )
             return out_residual
 
@@ -2967,6 +3138,8 @@ def xmesh_a_combine_scatter_add(
         gathered = decoded_fp[f_idx, safe_pos]  # [B_max, F, H]
         gathered = torch.where(valid_bf.unsqueeze(-1), gathered, torch.zeros_like(gathered))
         summed = gathered.sum(dim=1)  # [B_max, H] fp32
+        if apply_scale:
+            summed = summed * scale_f
         if residual is not None:
             out_residual.copy_((residual.to(torch.float32) + summed).to(out_residual.dtype))
         elif zero_init:
@@ -2980,15 +3153,7 @@ def xmesh_a_combine_scatter_add(
         return out_residual
     pt_np = np.asarray(peer_tokens, dtype=np.int32)
     t2p_np = np.asarray(tok_to_peer_pos, dtype=np.int32)
-    if residual is not None:
-        res_np = np.asarray(residual)
-        acc = _np_bf16_u16_to_f32(res_np) if res_np.dtype == np.uint16 else res_np.astype(np.float32, copy=True)
-    elif zero_init:
-        acc = np.zeros((B_max, H), dtype=np.float32)
-    elif out_residual.dtype == np.uint16:
-        acc = _np_bf16_u16_to_f32(out_residual)
-    else:
-        acc = out_residual.astype(np.float32, copy=True)
+    combined = np.zeros((B_max, H), dtype=np.float32)
 
     for f in range(F):
         cnt = int(pt_np[f])
@@ -2998,11 +3163,25 @@ def xmesh_a_combine_scatter_add(
                 off = pos * tok_wire_stride
                 raw = recv_mb[f, off : off + tok_wire_stride]
                 if wire_dtype == XMESH_WIRE_BF16:
-                    acc[t] += _np_bf16_u16_to_f32(raw.view(np.uint16))
+                    combined[t] += _np_bf16_u16_to_f32(raw.view(np.uint16))
                 else:
                     q_u8 = raw[:H]
                     sc_f32 = raw[H:].view(np.float32)
-                    acc[t] += dequantize_fp8_e4m3fn_blk128(q_u8, sc_f32)
+                    combined[t] += dequantize_fp8_e4m3fn_blk128(q_u8, sc_f32)
+
+    if apply_scale:
+        combined *= scale_f
+
+    if residual is not None:
+        res_np = np.asarray(residual)
+        base = _np_bf16_u16_to_f32(res_np) if res_np.dtype == np.uint16 else res_np.astype(np.float32, copy=False)
+        acc = base + combined
+    elif zero_init:
+        acc = combined
+    elif out_residual.dtype == np.uint16:
+        acc = _np_bf16_u16_to_f32(out_residual) + combined
+    else:
+        acc = out_residual.astype(np.float32, copy=False) + combined
 
     if out_residual.dtype == np.uint16:
         out_residual[:] = _np_f32_to_bf16_u16(acc)
@@ -3169,6 +3348,16 @@ def xmesh_prewarm_triton_kernels(
         _, _, dummy_t2p = xmesh_a_pack_dispatch(
             dummy_x, dummy_ids, dummy_w, dummy_e2f, dummy_send, mb_id=0, wire_dtype=wire_dtype
         )
+        # Pre-warm R19 Step 1A pack_v2 B_PAD specializations (16, 32, 64) + v1 fallback (65)
+        # so zero Triton JIT occurs inside HIPGraph/CUDAGraph capture for any decode batch size.
+        for warm_b in (32, 64, 65):
+            if warm_b * disp_stride <= slot_bytes:
+                wx = torch.zeros((warm_b, hidden_size), dtype=torch.bfloat16, device=dev)
+                wids = torch.full((warm_b, top_k), -1, dtype=torch.int32, device=dev)
+                ww = torch.zeros((warm_b, top_k), dtype=torch.float32, device=dev)
+                xmesh_a_pack_dispatch(
+                    wx, wids, ww, dummy_e2f, dummy_send, mb_id=0, wire_dtype=wire_dtype
+                )
         xmesh_a_fused_epilogue_pack_dispatch(
             dummy_x,
             dummy_ids,
@@ -3194,16 +3383,18 @@ def xmesh_prewarm_triton_kernels(
             xmesh_a_combine_scatter_add(
                 dummy_recv, dummy_pt, dummy_t2p, dummy_x, mb_id=0, wire_dtype=wire_dtype, zero_init=z_init
             )
-        xmesh_a_combine_scatter_add(
-            dummy_recv,
-            dummy_pt,
-            dummy_t2p,
-            dummy_x,
-            residual=torch.zeros_like(dummy_x),
-            mb_id=0,
-            wire_dtype=wire_dtype,
-            zero_init=True,
-        )
+        for warm_scale in (1.0, 2.5):
+            xmesh_a_combine_scatter_add(
+                dummy_recv,
+                dummy_pt,
+                dummy_t2p,
+                dummy_x,
+                residual=torch.zeros_like(dummy_x),
+                combine_scale=warm_scale,
+                mb_id=0,
+                wire_dtype=wire_dtype,
+                zero_init=True,
+            )
         for z_pt in (True, False):
             db_kernel[(1,)](
                 dummy_db_addr,
@@ -3219,6 +3410,20 @@ def xmesh_prewarm_triton_kernels(
                 ZERO_PEER_TOKENS=z_pt,
                 num_warps=1,
             )
+        # Pre-load R19 gfx942 DSA & Attention HIP ops & static workspaces BEFORE HIPGraph capture
+        if _IS_ROCM:
+            try:
+                import r19_dsa_ops  # type: ignore[import-not-found]
+
+                r19_dsa_ops.warmup_r19_dsa_ops(dev)
+            except Exception:
+                pass
+            try:
+                import r19_attn_ops  # type: ignore[import-not-found]
+
+                r19_attn_ops.warmup_r19_attn_ops(dev)
+            except Exception:
+                pass
         wr_kernel[(1,)](
             dummy_rf_addr,
             dummy_exp,
