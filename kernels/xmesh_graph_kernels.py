@@ -2786,6 +2786,58 @@ def xmesh_f_unpack_direct_to_nvfp4(
 
         if (
             prefer_triton
+            and is_nvidia_cuda
+            and recv_mb.is_contiguous()
+            and A > 0
+            and U_max > 0
+            and (H % 128) == 0
+            and (H // 16) <= 1024
+            and (slot_bytes % 4) == 0
+            and (tok_wire_stride % 4) == 0
+            and (recv_mb.data_ptr() % 4) == 0
+            and (out_x_fp4.data_ptr() % 8) == 0
+            and out_x_fp4.is_contiguous()
+            and out_x_sf.is_contiguous()
+            and out_unique_e.is_contiguous()
+            and out_unique_w.is_contiguous()
+            and out_peer_offsets.is_contiguous()
+            and out_num_unique.is_contiguous()
+        ):
+            _f_ops = _get_r20_sm100_f_ops()
+            _f_ext = None
+            if _f_ops is not None and _f_ops.is_native_f_glue_enabled():
+                _f_ext = _f_ops._EXT_MOD if _is_graph_capturing() else _f_ops.load_ext(fail_fast=False)
+            if _f_ext is not None:
+                _f_ext.launch_unpack_nvfp4(
+                    recv_mb,
+                    pt_i32.contiguous(),
+                    g2l_i32.contiguous(),
+                    gs_f32.contiguous(),
+                    out_x_fp4,
+                    out_x_sf,
+                    out_unique_e,
+                    out_unique_w,
+                    out_peer_offsets,
+                    out_num_unique,
+                    slot_bytes,
+                    tok_wire_stride,
+                    H,
+                    E,
+                    sentinel_slot,
+                    U_max,
+                    K,
+                )
+                return {
+                    "x_fp4": out_x_fp4,
+                    "x_sf": out_x_sf,
+                    "unique_e": out_unique_e,
+                    "unique_w": out_unique_w,
+                    "peer_offsets": out_peer_offsets,
+                    "num_unique": out_num_unique,
+                }
+
+        if (
+            prefer_triton
             and HAS_TRITON
             and is_nvidia_cuda
             and recv_mb.is_contiguous()
@@ -2907,6 +2959,39 @@ def xmesh_f_pack_combine_direct_v2(
             out_peer_nbytes = torch.zeros((A,), dtype=torch.int64, device=dev)
         if not skip_nbytes_compute:
             out_peer_nbytes.copy_(pt_i32.to(torch.int64) * tok_wire_stride)
+
+        if (
+            prefer_triton
+            and dev.type == "cuda"
+            and getattr(torch.version, "hip", None) is None
+            and wire_dtype == XMESH_WIRE_FP8_BLK128
+            and reduced_unique.dtype == torch.bfloat16
+            and send_mb.is_contiguous()
+            and reduced_unique.is_contiguous()
+            and A > 0
+            and U_max > 0
+            and (H % 128) == 0
+            and (H // 16) <= 1024
+            and (slot_bytes % 16) == 0
+            and (tok_wire_stride % 16) == 0
+            and (send_mb.data_ptr() % 16) == 0
+            and (reduced_unique.data_ptr() % 16) == 0
+            and ((reduced_unique.stride(0) * 2) % 16) == 0
+        ):
+            _f_ops = _get_r20_sm100_f_ops()
+            _f_ext = None
+            if _f_ops is not None and _f_ops.is_native_f_glue_enabled():
+                _f_ext = _f_ops._EXT_MOD if _is_graph_capturing() else _f_ops.load_ext(fail_fast=False)
+            if _f_ext is not None:
+                _f_ext.launch_pack_combine_fp8(
+                    reduced_unique,
+                    send_mb,
+                    pt_i32,
+                    slot_bytes,
+                    tok_wire_stride,
+                    H,
+                )
+                return pt_i32, out_peer_nbytes
 
         if (
             prefer_triton
@@ -3230,6 +3315,66 @@ def _is_graph_capturing() -> bool:
     return bool(fn()) if callable(fn) else False
 
 
+_R20_DOORBELL_OPS_MOD: Any = None
+_R20_DOORBELL_OPS_TRIED: bool = False
+_R20_SM100_F_OPS_MOD: Any = None
+_R20_SM100_F_OPS_TRIED: bool = False
+
+
+def _get_r20_sm100_f_ops() -> Any:
+    global _R20_SM100_F_OPS_MOD, _R20_SM100_F_OPS_TRIED
+    if _R20_SM100_F_OPS_TRIED:
+        return _R20_SM100_F_OPS_MOD
+    _R20_SM100_F_OPS_TRIED = True
+    try:
+        import r20_sm100_f_ops as mod  # type: ignore[import-not-found]
+        _R20_SM100_F_OPS_MOD = mod
+        return mod
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "r20_sm100_f_ops.py")
+        if os.path.isfile(mod_path):
+            spec = importlib.util.spec_from_file_location("r20_sm100_f_ops", mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["r20_sm100_f_ops"] = mod
+                spec.loader.exec_module(mod)
+                _R20_SM100_F_OPS_MOD = mod
+                return mod
+    except Exception:
+        pass
+    return None
+
+
+def _get_r20_doorbell_ops() -> Any:
+    global _R20_DOORBELL_OPS_MOD, _R20_DOORBELL_OPS_TRIED
+    if _R20_DOORBELL_OPS_TRIED:
+        return _R20_DOORBELL_OPS_MOD
+    _R20_DOORBELL_OPS_TRIED = True
+    try:
+        import r20_doorbell_ops as mod  # type: ignore[import-not-found]
+        _R20_DOORBELL_OPS_MOD = mod
+        return mod
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        mod_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "r20_doorbell_ops.py")
+        if os.path.isfile(mod_path):
+            spec = importlib.util.spec_from_file_location("r20_doorbell_ops", mod_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules["r20_doorbell_ops"] = mod
+                spec.loader.exec_module(mod)
+                _R20_DOORBELL_OPS_MOD = mod
+                return mod
+    except Exception:
+        pass
+    return None
+
+
 def xmesh_prewarm_proxy_slot_tensors(proxy_or_slot: Any, device: Any) -> None:
     """
     Pre-allocate all per-slot mapped-host pointer and sequence tensors on GPU
@@ -3249,6 +3394,9 @@ def xmesh_prewarm_proxy_slot_tensors(proxy_or_slot: Any, device: Any) -> None:
 
     if HAS_TRITON:
         _check_triton_scope_sys(dev)
+    _r20_db_ops = _get_r20_doorbell_ops()
+    if _r20_db_ops is not None:
+        _r20_db_ops.load_ext(fail_fast=False)
 
     db_gpu_base = int(getattr(arrays, "send_doorbells_gpu_ptr", 0))
     if db_gpu_base != 0:
@@ -3324,6 +3472,13 @@ def xmesh_prewarm_triton_kernels(
     p_cnt = max(1, int(num_peers))
 
     use_sys = _check_triton_scope_sys(dev)
+    _r20_db_ops = _get_r20_doorbell_ops()
+    if _r20_db_ops is not None:
+        _r20_db_ops.load_ext(fail_fast=False)
+    if role == "F":
+        _r20_f_ops = _get_r20_sm100_f_ops()
+        if _r20_f_ops is not None:
+            _r20_f_ops.load_ext(fail_fast=False)
     db_kernel = _gpu_ring_doorbell_triton_kernel if use_sys else _gpu_ring_doorbell_triton_kernel_noscope
     wr_kernel = _gpu_wait_ready_triton_kernel if use_sys else _gpu_wait_ready_triton_kernel_noscope
 
@@ -3642,6 +3797,35 @@ def xmesh_gpu_ring_doorbell(
             else _as_contiguous_dtype(peer_tokens, torch.int64)
         )
         pt_arg = _as_contiguous_dtype(peer_tokens, torch.int32)
+        num_peers_i = int(peer_tokens.shape[0])
+        _r20_db_ops = _get_r20_doorbell_ops()
+        _r20_ext = None
+        if (
+            _r20_db_ops is not None
+            and num_peers_i <= 64
+            and _r20_db_ops.is_native_doorbell_enabled()
+            and seq_counter.dtype == torch.int32
+            and seq_counter.is_contiguous()
+        ):
+            if not _is_graph_capturing():
+                _r20_ext = _r20_db_ops.load_ext(fail_fast=False)
+            else:
+                _r20_ext = _r20_db_ops._EXT_MOD
+        if _r20_ext is not None:
+            _r20_ext.launch_ring_doorbell(
+                addr_t,
+                pt_arg,
+                nbytes_arg,
+                seq_counter,
+                int(op_type),
+                int(mb_id),
+                int(layer_id),
+                int(wire_dtype),
+                num_peers_i,
+                int(tok_wire_stride),
+                bool(zero_peer_tokens_after_read),
+            )
+            return None
         db_kernel = (
             _gpu_ring_doorbell_triton_kernel
             if _check_triton_scope_sys(dev)
@@ -3656,7 +3840,7 @@ def xmesh_gpu_ring_doorbell(
             mb_id,
             layer_id,
             wire_dtype,
-            NUM_PEERS=int(peer_tokens.shape[0]),
+            NUM_PEERS=num_peers_i,
             TOK_WIRE_STRIDE=int(tok_wire_stride),
             ZERO_PEER_TOKENS=bool(zero_peer_tokens_after_read),
             num_warps=1,
@@ -3754,20 +3938,48 @@ def xmesh_gpu_wait_ready(
                     )
                 addr_t = torch.tensor([rf_gpu_ptr], dtype=torch.int64, device=dev)
                 addr_cache[(dev, slot_idx)] = addr_t
-            wr_kernel = (
-                _gpu_wait_ready_triton_kernel
-                if _check_triton_scope_sys(dev)
-                else _gpu_wait_ready_triton_kernel_noscope
-            )
-            wr_kernel[(1,)](
-                addr_t,
-                expected_seq,
-                out_peer_tokens,
-                out_error_code,
-                out_matched_layer,
-                NUM_PEERS=int(out_peer_tokens.shape[0]),
-                num_warps=1,
-            )
+            num_peers_i = int(out_peer_tokens.shape[0])
+            _r20_db_ops = _get_r20_doorbell_ops()
+            _r20_ext = None
+            if (
+                _r20_db_ops is not None
+                and num_peers_i <= 64
+                and _r20_db_ops.is_native_doorbell_enabled()
+                and out_peer_tokens.dtype == torch.int32
+                and out_peer_tokens.is_contiguous()
+                and expected_seq.dtype == torch.int32
+                and expected_seq.is_contiguous()
+                and out_error_code.dtype == torch.int32
+                and out_matched_layer.dtype == torch.int32
+            ):
+                if not _is_graph_capturing():
+                    _r20_ext = _r20_db_ops.load_ext(fail_fast=False)
+                else:
+                    _r20_ext = _r20_db_ops._EXT_MOD
+            if _r20_ext is not None:
+                _r20_ext.launch_wait_ready(
+                    addr_t,
+                    expected_seq,
+                    out_peer_tokens,
+                    out_error_code,
+                    out_matched_layer,
+                    num_peers_i,
+                )
+            else:
+                wr_kernel = (
+                    _gpu_wait_ready_triton_kernel
+                    if _check_triton_scope_sys(dev)
+                    else _gpu_wait_ready_triton_kernel_noscope
+                )
+                wr_kernel[(1,)](
+                    addr_t,
+                    expected_seq,
+                    out_peer_tokens,
+                    out_error_code,
+                    out_matched_layer,
+                    NUM_PEERS=num_peers_i,
+                    num_warps=1,
+                )
             host_err = 0
             if not _is_graph_capturing():
                 try:
