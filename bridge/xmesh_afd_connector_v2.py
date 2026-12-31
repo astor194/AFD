@@ -1401,6 +1401,15 @@ class XMeshAFDConnectorV2(XMeshAFDConnector):
                     f"[XMeshAFDConnectorV2] WARNING: r20_lmhead_ops hook install skipped: {exc}",
                     file=sys.stderr,
                 )
+            try:
+                import r21_mtp_ops  # type: ignore[import-not-found]
+
+                r21_mtp_ops.install_runtime_hooks()
+            except Exception as exc:
+                print(
+                    f"[XMeshAFDConnectorV2] WARNING: r21_mtp_ops hook install skipped: {exc}",
+                    file=sys.stderr,
+                )
         self._static_f_expert_map: torch.Tensor | None = None
         self._static_f_u_cap: int = 0
         self._static_f_m_cap: int = 0
