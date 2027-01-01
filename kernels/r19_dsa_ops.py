@@ -28,6 +28,7 @@ _HIP_SRC = _HERE / "r19_dsa_ops_gfx942.hip"
 _EXT_MOD: Any = None
 _LOAD_FAILED: bool = False
 _WORKSPACES: Dict[int, Tuple[Any, ...]] = {}
+_LAST_FP16_LOGITS: Dict[int, Tuple[int, int, int, int]] = {}
 _MAX_TOPK_ROWS = 64
 _PIVOT_CAP = 32768
 
@@ -218,6 +219,35 @@ def can_run_nextn4_mqa(
     return True
 
 
+def _dev_idx(tensor_or_dev: Any) -> int:
+    import torch
+
+    dev = tensor_or_dev.device if hasattr(tensor_or_dev, "device") else tensor_or_dev
+    return int(dev.index) if dev.index is not None else int(torch.cuda.current_device())
+
+
+def can_use_r22_fp16_dsa(
+    out_logits: Any,
+    num_rows: int,
+    max_model_len: int,
+    *,
+    min_len: int = 4096,
+) -> bool:
+    import torch
+
+    if num_rows <= 0 or num_rows > _MAX_TOPK_ROWS or max_model_len < min_len:
+        return False
+    if out_logits.dim() != 2 or out_logits.dtype != torch.float32:
+        return False
+    if out_logits.stride(1) != 1 or (out_logits.stride(0) & 7) != 0:
+        return False
+    if out_logits.stride(0) < max_model_len:
+        return False
+    if out_logits.shape[0] < num_rows or out_logits.shape[1] < max_model_len:
+        return False
+    return True
+
+
 def nextn4_shared_k_paged_mqa(
     q_fp8: Any,
     kv_cache_fp8: Any,
@@ -228,8 +258,14 @@ def nextn4_shared_k_paged_mqa(
     max_model_len: int,
     *,
     target_ctas: int = 1824,
+    use_fp16: bool = False,
 ) -> bool:
-    """Run CDNA3 MFMA Shared-K Paged MQA for both native next_n=4 and flattened next_n=1."""
+    """Run CDNA3 MFMA Shared-K Paged MQA for both native next_n=4 and flattened next_n=1.
+
+    When use_fp16=True (R22 Track 2), writes packed 32-bit non-temporal FP16 scratch logits
+    into the first half of out_logits (zero extra HBM allocation) and arms the per-device
+    handshake consumed immediately by topk2048_304cu_decode.
+    """
     import torch
 
     ext = load_ext(fail_fast=False)
@@ -242,9 +278,17 @@ def nextn4_shared_k_paged_mqa(
     kv_flat = kv_cache_fp8.view(num_blocks, -1)
     kv_val = kv_flat[:, : block_size * D].view(q_fp8.dtype)
     kv_scale = kv_flat[:, block_size * D :].view(torch.float32)
+    dev_idx = _dev_idx(out_logits)
+    fp16_ok = (
+        use_fp16
+        and hasattr(ext, "nextn4_shared_k_mqa_preshuffle_fp16")
+        and hasattr(ext, "flat_shared_k_mqa_preshuffle_fp16")
+        and (out_logits.stride(0) & 7) == 0
+    )
     if next_n == 4:
         split_kv = max(1, min(1824, (target_ctas + B - 1) // B))
-        ext.nextn4_shared_k_mqa_preshuffle(
+        fn = ext.nextn4_shared_k_mqa_preshuffle_fp16 if fp16_ok else ext.nextn4_shared_k_mqa_preshuffle
+        fn(
             q_fp8,
             kv_val,
             kv_scale,
@@ -255,11 +299,21 @@ def nextn4_shared_k_paged_mqa(
             int(max_model_len),
             int(split_kv),
         )
+        if fp16_ok:
+            _LAST_FP16_LOGITS[dev_idx] = (
+                int(out_logits.data_ptr()),
+                int(out_logits.shape[0]),
+                int(out_logits.shape[1]),
+                int(out_logits.stride(0)),
+            )
+        else:
+            _LAST_FP16_LOGITS.pop(dev_idx, None)
         return True
     if next_n == 1:
         G = (B + 3) // 4
         split_kv = max(1, min(1824, (target_ctas + G - 1) // G))
-        ext.flat_shared_k_mqa_preshuffle(
+        fn = ext.flat_shared_k_mqa_preshuffle_fp16 if fp16_ok else ext.flat_shared_k_mqa_preshuffle
+        fn(
             q_fp8,
             kv_val,
             kv_scale,
@@ -270,6 +324,15 @@ def nextn4_shared_k_paged_mqa(
             int(max_model_len),
             int(split_kv),
         )
+        if fp16_ok:
+            _LAST_FP16_LOGITS[dev_idx] = (
+                int(out_logits.data_ptr()),
+                int(out_logits.shape[0]),
+                int(out_logits.shape[1]),
+                int(out_logits.stride(0)),
+            )
+        else:
+            _LAST_FP16_LOGITS.pop(dev_idx, None)
         return True
     return False
 
@@ -280,8 +343,10 @@ def topk2048_304cu_decode(
     seq_lens: Any,
     out_indices: Any,
     topk_tokens: int = 2048,
+    *,
+    force_fp16: Optional[bool] = None,
 ) -> bool:
-    """Run 304-CU V4 Exact Top-2048 Decode. Returns True if executed, False to fallback."""
+    """Run 304-CU Exact Top-2048 Decode (FP32 or R22 FP16 scratch). Returns True if executed."""
     import torch
 
     if topk_tokens != 2048 or logits.dim() != 2:
@@ -289,14 +354,36 @@ def topk2048_304cu_decode(
     num_rows = int(logits.shape[0])
     if num_rows <= 0 or num_rows > _MAX_TOPK_ROWS:
         return False
+    dev_idx = _dev_idx(logits)
+    tag = _LAST_FP16_LOGITS.pop(dev_idx, None)
+    if force_fp16 is True:
+        use_fp16 = True
+    elif force_fp16 is False:
+        use_fp16 = False
+    else:
+        use_fp16 = (
+            tag is not None
+            and tag[0] == int(logits.data_ptr())
+            and tag[1] >= num_rows
+            and tag[2] == int(logits.shape[1])
+            and tag[3] == int(logits.stride(0))
+        )
+
+    valid_dtype = (
+        logits.dtype in (torch.float32, torch.float16)
+        if use_fp16
+        else logits.dtype == torch.float32
+    )
     if (
-        logits.dtype != torch.float32
+        not valid_dtype
         or logits.stride(1) != 1
         or out_indices.dtype != torch.int32
         or not out_indices.is_contiguous()
         or out_indices.shape[1] != 2048
         or seq_lens.dtype != torch.int32
     ):
+        return False
+    if use_fp16 and (logits.stride(0) & 7) != 0:
         return False
     ext = load_ext(fail_fast=False)
     if ext is None:
@@ -311,7 +398,23 @@ def topk2048_304cu_decode(
         eff_next_n = max(1, int(next_n))
 
     g_hist, row_meta, pivot_buf, out_cnt, piv_cnt = _get_topk_workspace(logits.device)
-    # 768 CTAs total for num_rows=16 -> splits=48 (exact gfx942 sweet spot: 49.3us/L)
+    if use_fp16 and hasattr(ext, "topk2048_304cu_decode_fp16"):
+        # 512 CTAs total for num_rows=16 -> splits=32 (verified gfx942 FP16 sweet spot: 49.99 us/L)
+        num_splits = max(8, min(64, 512 // num_rows))
+        ext.topk2048_304cu_decode_fp16(
+            logits,
+            sl,
+            out_indices,
+            g_hist,
+            row_meta,
+            pivot_buf,
+            out_cnt,
+            piv_cnt,
+            int(eff_next_n),
+            int(num_splits),
+        )
+        return True
+    # 768 CTAs total for num_rows=16 -> splits=48 (exact gfx942 FP32 sweet spot: 49.3us/L)
     num_splits = max(8, min(96, 768 // num_rows))
     ext.topk2048_304cu_decode(
         logits,
@@ -354,7 +457,9 @@ def install_runtime_hooks(device: Optional[Any] = None) -> Dict[str, bool]:
 
     en_mqa = _is_truthy_env("XMESH_R19_NEXTN4_MQA", default="1")
     en_topk = _is_truthy_env("XMESH_R19_304CU_TOPK", default="1")
-    out = {"mqa_patched": False, "topk_patched": False}
+    en_fp16 = _is_truthy_env("XMESH_R22_FP16_DSA", default="1")
+    fp16_min_len = int(os.environ.get("XMESH_R22_FP16_DSA_MIN_LEN", "4096") or "4096")
+    out = {"mqa_patched": False, "topk_patched": False, "fp16_enabled": bool(en_fp16 and en_mqa and en_topk)}
     if not (en_mqa or en_topk) or not is_gfx942_rocm():
         return out
     if not warmup_r19_dsa_ops(device=device):
@@ -362,6 +467,7 @@ def install_runtime_hooks(device: Optional[Any] = None) -> Dict[str, bool]:
 
     if en_mqa:
         _mqa_logged = [False]
+        _mqa_fp16_logged = [False]
         _mqa_fb_logged = [False]
         mqa_mods = []
         try:
@@ -407,6 +513,17 @@ def install_runtime_hooks(device: Optional[Any] = None) -> Dict[str, bool]:
                                 preshuffle=preshuffle,
                                 kv_block_size=kv_bs,
                             ):
+                                num_q_rows = int(q_fp8.shape[0]) * int(q_fp8.shape[1])
+                                want_fp16 = (
+                                    en_fp16
+                                    and en_topk
+                                    and can_use_r22_fp16_dsa(
+                                        out_logits,
+                                        num_q_rows,
+                                        int(max_model_len),
+                                        min_len=fp16_min_len,
+                                    )
+                                )
                                 if nextn4_shared_k_paged_mqa(
                                     q_fp8,
                                     kv_cache_fp8,
@@ -415,8 +532,18 @@ def install_runtime_hooks(device: Optional[Any] = None) -> Dict[str, bool]:
                                     context_lens,
                                     block_tables,
                                     max_model_len,
+                                    use_fp16=want_fp16,
                                 ):
-                                    if not _mqa_logged[0]:
+                                    if want_fp16 and not _mqa_fp16_logged[0]:
+                                        _mqa_fp16_logged[0] = True
+                                        print(
+                                            f"[XMESH_R22_DSA] MQA FP16 active: q={tuple(q_fp8.shape)} "
+                                            f"bt={tuple(block_tables.shape)} bt_stride={block_tables.stride()} "
+                                            f"max_len={max_model_len}",
+                                            file=sys.stderr,
+                                            flush=True,
+                                        )
+                                    elif (not want_fp16) and not _mqa_logged[0]:
                                         _mqa_logged[0] = True
                                         print(
                                             f"[XMESH_R19_DSA] MQA NextN4 active: q={tuple(q_fp8.shape)} "
@@ -435,6 +562,7 @@ def install_runtime_hooks(device: Optional[Any] = None) -> Dict[str, bool]:
                                     file=sys.stderr,
                                     flush=True,
                                 )
+                            _LAST_FP16_LOGITS.pop(_dev_idx(out_logits), None)
                             return orig_fn(
                                 q_fp8,
                                 kv_cache_fp8,
